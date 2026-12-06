@@ -1,0 +1,403 @@
+"""Real zipfile/temporary-workspace oracles; requires pinned runtime + File slices."""
+
+import base64
+from hashlib import sha256
+from io import BytesIO
+from itertools import repeat
+from pathlib import Path
+import sqlite3
+import stat
+import struct
+import warnings
+import zipfile
+import zlib
+
+import pytest
+
+from plaina.archives import (Archive, ArchiveError, Limits, PublicationError, archive_definition,
+                             decode_text, export_archive, list_members, open_archive,
+                             publish_text, read_archive, select_members)
+from plaina.runtime import open_workspace
+import plaina.archives as archive_module
+
+
+def zipped(entries, *, compression=zipfile.ZIP_STORED):
+    stream = BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with zipfile.ZipFile(stream, "w", compression=compression) as archive:
+            for name, body in entries:
+                if isinstance(name, str):
+                    info = zipfile.ZipInfo(name)
+                    # Preserve hostile names rather than Windows ZipInfo's
+                    # convenience conversion of backslashes to separators.
+                    info.filename = info.orig_filename = name
+                    info.compress_type = compression
+                    name = info
+                archive.writestr(name, body)
+    return stream.getvalue()
+
+
+def accepted(runtime, command_id, operation, args):
+    receipt = runtime.invoke({"id": command_id, "op": operation, "args": args})
+    assert receipt["disposition"] == "accepted", receipt
+    return receipt
+
+
+@pytest.fixture
+def workspace(tmp_path):
+    with open_workspace(tmp_path / "workspace") as runtime:
+        owner = accepted(runtime, "page", "composition.create", {"name": "Research"})["refs"]["composition"]
+        yield runtime, owner
+
+
+def captured(runtime, owner, text, command_id="input"):
+    return accepted(runtime, command_id, "file.create", {
+        "owner": owner, "relative_path": command_id + ".txt", "content": text,
+        "encoding": "utf-8", "immutable": True})["refs"]["capture"]
+
+
+def test_safe_roundtrip_independent_zipfile_crc_exact_bytes_and_selected_revision(workspace, tmp_path):
+    runtime, owner = workspace
+    source = tmp_path / "notes.txt"
+    source.write_bytes("a😀e\u0301\r\nβeta\n".encode("utf-8"))
+    file_ref = accepted(runtime, "link", "file.reference", {"owner": owner, "path": str(source)})["refs"]["file"]
+    capture = accepted(runtime, "capture", "source.capture", {
+        "file": file_ref, "selection": {"start": 1, "end": 4}})["refs"]["capture"]
+    old_digest = sha256(source.read_bytes()).hexdigest()
+    source.write_text("later", encoding="utf-8")
+    second = captured(runtime, owner, "{\"β\": 1}\r\n", "json")
+    exported = export_archive(runtime, [("研究/片段.txt", capture), ("record.json", second)])
+    expected = {"研究/片段.txt": "😀e\u0301".encode(), "record.json": '{"β": 1}\r\n'.encode()}
+    with zipfile.ZipFile(BytesIO(exported.data)) as independent:
+        assert independent.namelist() == list(expected)
+        assert independent.testzip() is None
+        for name, body in expected.items():
+            assert independent.read(name) == body
+            assert independent.getinfo(name).CRC == zlib.crc32(body)
+    assert exported.sources[0]["sha256"] == old_digest
+    assert exported.sources[0]["selection"] == {"start": 1, "end": 4}
+    assert exported.sources[0]["ref"] == capture
+    assert decode_text(exported, "研究/片段.txt", selection={"start": 0, "end": 1}) == "😀"
+    assert [m.name for m in select_members(exported, ["record.json", "研究/片段.txt"])] == ["record.json", "研究/片段.txt"]
+
+
+def test_public_retained_base64_read_survives_external_delete(workspace, tmp_path):
+    runtime, owner = workspace
+    data = zipped([("β.txt", "old😀\r\n".encode())])
+    path = tmp_path / "archive.zip.b64"
+    path.write_bytes(base64.b64encode(data))
+    file_ref = accepted(runtime, "link", "file.reference", {"owner": owner, "path": str(path)})["refs"]["file"]
+    capture = accepted(runtime, "capture", "source.capture", {"file": file_ref})["refs"]["capture"]
+    path.unlink()
+    archive = read_archive(runtime, capture)
+    assert archive.data == data
+    assert archive.sha256 == sha256(data).hexdigest()
+    assert archive.sources[0]["ref"] == capture
+    assert archive.sources[0]["sha256"] == sha256(base64.b64encode(data)).hexdigest()
+    assert decode_text(archive, "β.txt") == "old😀\r\n"
+
+
+def test_public_publication_receipts_durable_bytes_and_idempotency(workspace):
+    runtime, owner = workspace
+    archive = open_archive(zipped([("a.txt", b"alpha\r\n"), ("研究/b.txt", "β😀".encode())]))
+    receipts = publish_text(runtime, archive, ["a.txt", "研究/b.txt"], owner=owner,
+                            prefix="Research/import", command_id="extract")
+    assert len(receipts) == 2
+    assert publish_text(runtime, archive, ["a.txt", "研究/b.txt"], owner=owner,
+                        prefix="Research/import", command_id="extract") == receipts
+    root = runtime.workspace.path
+    assert (root / ".plaina/files/Research/import/a.txt").read_bytes() == b"alpha\r\n"
+    assert (root / ".plaina/files/Research/import/研究/b.txt").read_bytes() == "β😀".encode()
+    with sqlite3.connect(root / ".plaina/workspace.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM source_files WHERE owned=1").fetchone()[0] == 2
+    runtime.close()
+    with open_workspace(root) as reopened:
+        for item, expected in zip(receipts, ["alpha\r\n", "β😀"]):
+            receipt = item["receipt"]
+            assert receipt["disposition"] == "accepted"
+            assert receipt["error"] is None
+            assert reopened.inspect(receipt["refs"]["file"])["body"]["immutable"] is True
+            assert reopened.read({"kind": "capture", "capture": receipt["refs"]["capture"]})["value"]["value"] == expected
+
+
+@pytest.mark.parametrize("entries", [
+    [("../escape.txt", b"bad")], [("/absolute", b"bad")], [("C:/drive", b"bad")],
+    [("\\\\host\\share", b"bad")], [("folder\\escape", b"bad")], [("a/./b", b"bad")],
+    [("a//b", b"bad")], [("a/../../escape", b"bad")], [("CON.txt", b"bad")],
+    [("file:stream", b"bad")], [("trailing. ", b"bad")], [("a.txt", b"a"), ("a.txt", b"b")],
+    [("a.txt", b"a"), ("A.TXT", b"b")], [("Dir/a", b"a"), ("dir/b", b"b")],
+    [("a", b"a"), ("a/b", b"b")], [("é", b"a"), ("e\u0301", b"b")],
+])
+def test_unsafe_archives_reject_before_any_publication(workspace, entries):
+    runtime, owner = workspace
+    before = sorted(str(p) for p in runtime.workspace.path.rglob("*"))
+    with pytest.raises(ArchiveError):
+        publish_text(runtime, Archive(zipped(entries), ()), [], owner=owner,
+                     prefix="import", command_id="unsafe")
+    assert sorted(str(p) for p in runtime.workspace.path.rglob("*")) == before
+    assert not (runtime.workspace.path.parent / "escape.txt").exists()
+
+
+def test_links_special_files_nul_and_directory_payload_reject():
+    for mode in [stat.S_IFLNK, stat.S_IFIFO, stat.S_IFSOCK]:
+        info = zipfile.ZipInfo("link")
+        info.create_system = 3
+        info.external_attr = (mode | 0o777) << 16
+        with pytest.raises(ArchiveError, match="links and special"):
+            open_archive(zipped([(info, b"target")]))
+    data = zipped([("abc", b"data")]).replace(b"abc", b"a\x00c")
+    with pytest.raises(ArchiveError):
+        open_archive(data)
+    with pytest.raises(ArchiveError, match="directories must be empty"):
+        open_archive(zipped([("folder/", b"data")]))
+
+
+def test_directories_empty_archive_and_binary_library_members():
+    archive = open_archive(zipped([("folder/", b""), ("folder/a.bin", b"\xff\x00")]))
+    assert list_members(archive)[0] == {"name": "folder/", "directory": True, "bytes": 0, "crc32": 0}
+    assert select_members(archive, ["folder/a.bin"])[0].data == b"\xff\x00"
+    with pytest.raises(ArchiveError, match="UTF-8"):
+        decode_text(archive, "folder/a.bin")
+    assert open_archive(zipped([])).members == ()
+
+
+@pytest.mark.parametrize("limit,entries", [
+    (Limits(entries=1), [("a", b"a"), ("b", b"b")]),
+    (Limits(member_bytes=3), [("a", b"abcd")]),
+    (Limits(total_bytes=3), [("a", b"ab"), ("b", b"cd")]),
+    (Limits(depth=1), [("a/b", b"a")]),
+    (Limits(path_chars=3), [("abcd", b"a")]),
+    (Limits(component_chars=3), [("abcd", b"a")]),
+    (Limits(archive_bytes=20), []),
+])
+def test_each_resource_bound(limit, entries):
+    with pytest.raises(ArchiveError):
+        open_archive(zipped(entries), limits=limit)
+
+
+def test_bomb_ratio_and_forged_directory_count_reject():
+    data = zipped([("bomb.txt", b"0" * 100_000)], compression=zipfile.ZIP_DEFLATED)
+    with pytest.raises(ArchiveError, match="ratio"):
+        open_archive(data)
+    forged = bytearray(zipped([("a", b"a"), ("b", b"b")]))
+    position = forged.rfind(b"PK\x05\x06")
+    struct.pack_into("<HH", forged, position + 8, 1, 1)
+    with pytest.raises(ArchiveError, match="entry count"):
+        open_archive(bytes(forged), limits=Limits(entries=1))
+
+
+@pytest.mark.parametrize("damage", ["stored_size", "entry_volume", "empty_prefix"])
+def test_inconsistent_archive_metadata_rejects_before_publication(workspace, damage):
+    runtime, owner = workspace
+    data = bytearray(zipped([("a", b"data")]))
+    central = data.index(b"PK\x01\x02")
+    if damage == "stored_size":
+        # A matching prefix CRC must not hide trailing stored member bytes.
+        struct.pack_into("<I", data, central + 24, 1)
+        struct.pack_into("<I", data, central + 16, zlib.crc32(b"d"))
+    elif damage == "entry_volume":
+        struct.pack_into("<H", data, central + 34, 1)
+    else:
+        data = bytearray(b"prefix" + zipped([]))
+        struct.pack_into("<I", data, data.index(b"PK\x05\x06") + 16, 6)
+    with pytest.raises(ArchiveError):
+        publish_text(runtime, Archive(bytes(data), ()), [], owner=owner,
+                     prefix="import", command_id="inconsistent")
+    assert not (runtime.workspace.path / ".plaina/files/import").exists()
+
+
+def test_compression_encryption_zip64_and_split_reject():
+    with pytest.raises(ArchiveError, match="compression"):
+        open_archive(zipped([("a", b"a")], compression=zipfile.ZIP_BZIP2))
+    data = zipped([("a", b"a")])
+    for offset, value in [(6, 1), (4, 1), (10, 65_535)]:
+        forged = bytearray(data)
+        if offset == 6:
+            struct.pack_into("<H", forged, 6, value)
+            struct.pack_into("<H", forged, forged.index(b"PK\x01\x02") + 8, value)
+        else:
+            struct.pack_into("<H", forged, forged.rfind(b"PK\x05\x06") + offset, value)
+        with pytest.raises(ArchiveError):
+            open_archive(bytes(forged))
+    stream = BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        with archive.open("forced64", "w", force_zip64=True) as member:
+            member.write(b"data")
+    with pytest.raises(ArchiveError):
+        open_archive(stream.getvalue())
+
+
+@pytest.mark.parametrize("damage", ["crc", "truncated_body", "truncated_directory", "garbage", "offset", "local_name"])
+def test_corrupt_archive_rejects_all_members_even_if_bad_member_unselected(workspace, damage):
+    runtime, owner = workspace
+    data = zipped([("good", b"hello"), ("bad", b"original")])
+    if damage == "crc":
+        data = data.replace(b"original", b"modified")
+    elif damage == "truncated_body":
+        position = data.index(b"original")
+        data = data[:position] + data[position + 3:]
+    elif damage == "truncated_directory":
+        data = data[:-5]
+    elif damage == "garbage":
+        data += b"junk"
+    elif damage == "offset":
+        forged = bytearray(data)
+        struct.pack_into("<I", forged, data.rfind(b"PK\x05\x06") + 16, 0)
+        data = bytes(forged)
+    else:
+        data = data.replace(b"good", b"evil", 1)
+    with pytest.raises(ArchiveError):
+        publish_text(runtime, Archive(data, ()), ["good"], owner=owner,
+                     prefix="import", command_id="corrupt")
+    assert not (runtime.workspace.path / ".plaina/files/import/good").exists()
+
+
+@pytest.mark.parametrize("selection", [{"start": True, "end": 1}, {"start": -1, "end": 1},
+                                       {"start": 0, "end": 99}, {"start": 2, "end": 1},
+                                       {"start": 0.0, "end": 1}])
+def test_codepoint_selection_validation(selection):
+    archive = open_archive(zipped([("a", "😀e\u0301".encode())]))
+    with pytest.raises(ArchiveError, match="code-point"):
+        decode_text(archive, "a", selection=selection)
+
+
+def test_bounded_iterables_invalid_selections_export_paths_and_bytes(workspace):
+    runtime, owner = workspace
+    capture = captured(runtime, owner, "alpha")
+    archive = open_archive(zipped([("a", b"a")]))
+    for names in [["missing"], ["a", "a"], repeat("a")]:
+        with pytest.raises(ArchiveError):
+            select_members(archive, names)
+    with pytest.raises(ArchiveError, match="Too many"):
+        export_archive(runtime, repeat(("a", capture)), limits=Limits(entries=2))
+    with pytest.raises(ArchiveError, match="relative"):
+        export_archive(runtime, [("../escape", capture)])
+    with pytest.raises(ArchiveError, match="byte limit"):
+        export_archive(runtime, [("a", capture)], limits=Limits(member_bytes=4))
+
+
+@pytest.mark.parametrize("text", ["not base64", "UEs=\n", "UEt=", "", "😀"])
+def test_unsupported_or_malformed_capture_transport(workspace, text):
+    runtime, owner = workspace
+    capture = captured(runtime, owner, text)
+    with pytest.raises(ArchiveError):
+        read_archive(runtime, capture)
+
+
+def test_validation_of_all_selected_text_and_targets_precedes_publication(workspace):
+    runtime, owner = workspace
+    archive = open_archive(zipped([("a.txt", b"good"), ("b.bin", b"\xff")]))
+    with pytest.raises(ArchiveError, match="UTF-8"):
+        publish_text(runtime, archive, ["a.txt", "b.bin"], owner=owner, prefix="import", command_id="extract")
+    assert not (runtime.workspace.path / ".plaina/files/import/a.txt").exists()
+    with pytest.raises(ArchiveError):
+        publish_text(runtime, archive, ["a.txt"], owner=owner, prefix="../outside", command_id="extract")
+
+
+def test_partial_publication_retains_each_receipt_and_no_rollback(workspace):
+    runtime, owner = workspace
+    accepted(runtime, "existing", "file.create", {"owner": owner, "relative_path": "import/b.txt",
+        "content": "existing", "encoding": "utf-8", "immutable": True})
+    archive = open_archive(zipped([("a.txt", b"new"), ("b.txt", b"replace")]))
+    with pytest.raises(PublicationError) as caught:
+        publish_text(runtime, archive, ["a.txt", "b.txt"], owner=owner, prefix="import", command_id="extract")
+    error = caught.value
+    assert not error.unknown
+    assert error.member == "b.txt"
+    assert [r["receipt"]["disposition"] for r in error.receipts] == ["accepted", "rejected"]
+    assert (runtime.workspace.path / ".plaina/files/import/a.txt").read_bytes() == b"new"
+    assert (runtime.workspace.path / ".plaina/files/import/b.txt").read_bytes() == b"existing"
+
+
+def test_lost_publication_ack_preserves_prior_receipts_and_unknown(workspace):
+    runtime, owner = workspace
+    archive = open_archive(zipped([("a", b"first"), ("b", b"second")]))
+
+    class LostAcknowledgement:
+        def __init__(self):
+            self.count = 0
+
+        def invoke(self, command):
+            receipt = runtime.invoke(command)
+            self.count += 1
+            if self.count == 2:
+                raise OSError("simulated lost acknowledgement after real publication")
+            return receipt
+
+    with pytest.raises(PublicationError) as caught:
+        publish_text(LostAcknowledgement(), archive, ["a", "b"], owner=owner, prefix="import", command_id="extract")
+    assert caught.value.unknown
+    assert len(caught.value.receipts) == 1
+    assert (runtime.workspace.path / ".plaina/files/import/b").read_bytes() == b"second"
+    assert len(publish_text(runtime, archive, ["a", "b"], owner=owner,
+                            prefix="import", command_id="extract")) == 2
+
+
+@pytest.mark.parametrize("operation", ["text", "list"])
+def test_installed_public_read_leaf_source_artifact_capture_and_reopen(workspace, operation):
+    runtime, owner = workspace
+    artifact = runtime.describe()["artifact_sha256"]
+    assert artifact is not None, "Install the assembled pinned wheel; source-only tests cannot prove artifact binding"
+    module_path = Path(archive_module.__file__).resolve()
+    source = module_path.read_bytes()
+    assert source == (Path(__file__).resolve().parents[1] / "src/plaina/archives.py").read_bytes(), \
+        "Installed archive implementation must match this candidate"
+    code_file = accepted(runtime, "code-file", "file.reference", {"owner": owner, "path": str(module_path)})["refs"]["file"]
+    code_capture = accepted(runtime, "code-capture", "source.capture", {"file": code_file})["refs"]["capture"]
+    code = {"source": code_capture, "sha256": sha256(source).hexdigest(),
+            "entrypoint": "execute_" + operation, "artifact_sha256": artifact}
+    data = zipped([("note.txt", "alpha😀\r\n".encode())])
+    capture = captured(runtime, owner, base64.b64encode(data).decode())
+    body = archive_definition(code, operation)
+    definition = accepted(runtime, "definition", "definition.put", {"body": body})["refs"]["definition"]
+    assert runtime.inspect(definition)["body"]["implementation"]["code"] == code
+    settings = {"archive": {"kind": "capture", "value": capture}}
+    if operation == "text":
+        settings["member"] = {"kind": "text", "value": "note.txt"}
+    snapshot = runtime.inspect(owner)
+    node = accepted(runtime, "add", "graph.edit", {"composition": owner,
+        "expected_revision": snapshot["body"]["graph_revision"], "edits": [{"kind": "add", "child": {
+            "key": "archive", "definition": {"ref": definition, "revision": runtime.inspect(definition)["revision"]},
+            "settings": settings}}]})["refs"]["archive"]
+    expected = "alpha😀\r\n" if operation == "text" else [
+        {"name": "note.txt", "directory": False, "bytes": 11, "crc32": zlib.crc32("alpha😀\r\n".encode())}]
+    before = runtime.changes()["cursor"]
+    result = runtime.evaluate({"node": node, "port": "value"})
+    assert "error" not in result, result
+    assert result["value"]["value"] == expected
+    assert any(s["kind"] == "capture" and s["ref"] == capture for s in result["sources"])
+    assert runtime.changes(before)["changes"] == []
+    root = runtime.workspace.path
+    runtime.close()
+    with open_workspace(root) as reopened:
+        assert reopened.evaluate({"node": node, "port": "value"})["value"]["value"] == expected
+        assert reopened.changes(before)["changes"] == []
+
+
+def test_full_entry_budget_roundtrip_and_overflow(workspace):
+    runtime, owner = workspace
+    capture = captured(runtime, owner, "retained\r\n")
+    archive = export_archive(runtime, [(f"notes/{index}.txt", capture) for index in range(128)])
+    with zipfile.ZipFile(BytesIO(archive.data)) as independent:
+        assert len(independent.infolist()) == 128
+        assert sum(info.file_size for info in independent.infolist()) == 1280
+        assert independent.testzip() is None
+        assert independent.read("notes/127.txt") == b"retained\r\n"
+    with pytest.raises(ArchiveError, match="entry count"):
+        open_archive(zipped([(str(index), b"a") for index in range(129)]))
+
+
+def test_read_leaf_reports_actionable_transport_error(workspace):
+    runtime, owner = workspace
+    capture = captured(runtime, owner, "not base64")
+    from plaina.archives import execute_text
+    from plaina.api import ApiError
+    from types import SimpleNamespace
+
+    with pytest.raises(ApiError) as caught:
+        execute_text(SimpleNamespace(runtime=runtime), {
+            "archive": {"value": {"kind": "capture", "value": capture}},
+            "member": {"value": {"kind": "text", "value": "a"}}})
+    assert caught.value.error["code"] == "unsupported_operation"
+    assert "base64" in caught.value.error["message"]
