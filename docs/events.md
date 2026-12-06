@@ -7,8 +7,8 @@ There is no polling loop, background process or automatic continuation.
 
 ## Run the example
 
-Use Python 3.13+ with an installed wheel containing `plaina.events`, the pinned
-core, Text and File modules. From the repository root:
+Use Python 3.13+ with an installed wheel containing `plaina.events`, the runtime,
+Text and File modules. From the repository root:
 
 ```powershell
 python examples/events.py ./scratch-events
@@ -29,10 +29,10 @@ read its saved output to establish the outcome.
 The example creates ordinary Text, Output, Select, Match, Project, Inspector and
 Tick instances through public commands. Opening their definitions shows the
 actual Python entrypoints, retained source capture/digest, installed wheel hash,
-ports, effect declaration and state schema. Output is a trusted native Python
-local sink. Tick is a native library boundary exposed as an explicit leaf;
-its dynamic root submissions are **not** declared composition child routes or
-charged as runtime descendants. It does not claim graph scheduler acceptance.
+ports, effect declaration and state schema. Output writes to a local file.
+Tick calls the trigger library and submits targets as separate root executions.
+Composition descendant budgets do not cover these submissions; the adapter
+applies its own bounds.
 
 ## Selection and current truth
 
@@ -77,11 +77,10 @@ request = {
 
 The same implementation can be called directly as
 `tick(runtime, owner_ref, selector, authorizations, bounds=...)`. The owner must
-have `STATE_SCHEMA` and `initial_state()` in its ordinary declared state cell.
-Use the Tick instance as its owner when executing through a node. No private
-Runtime, FileStore, transport or persistent manager is created.
+have `STATE_SCHEMA` and `initial_state()` in its declared state cell.
+Use the Tick instance as its owner when executing through a node.
 
-A tick first checks the exact interface pin and required command capabilities,
+A tick first checks runtime interface compatibility and required commands,
 calls `changes(cursor, limit)` once, then reinspects selected refs. State
 and graph hints compare against their corresponding cell revisions, rather than
 the general object revision. Stale hints cannot authorize a submission. Before
@@ -105,7 +104,8 @@ full-command SHA256 fingerprint, status and nullable receipt. IDs come from
 the caller, never from event order, cursor or a guessed occurrence count.
 Changing the contents of an existing identity gives `command_conflict`.
 
-Each fresh attempt crosses these **separate commits**:
+Each fresh attempt crosses these separate commits. Compare-and-set (CAS)
+requires the state revision read by the caller to still be current:
 
 1. CAS the cursor and merged observations. This records inspection only.
 2. CAS a `pending` command fingerprint before calling `invoke`.
@@ -143,9 +143,9 @@ The crash command exits 23 after flushing one sink line. Reopening prints a
 pending command and adds no line. The runtime marks unfinished executions
 interrupted/unknown. Use `inspect`, bounded `changes`, and
 `read(execution_output)` for succeeded executions to reconcile with independently
-observed effects. Pending records intentionally do not contain a fabricated
-execution ref when no acknowledgement was observed. There is no automatic
-resume, atomic schedule/wake or safe automatic retry of an unknown consequence.
+observed effects. Pending records have no execution reference until an
+acknowledgement is saved. Automatic resume and atomic schedule/wake are not
+supported; an unknown consequence cannot be retried automatically with safety.
 
 ## Bounds and recursion
 
@@ -157,8 +157,7 @@ resume, atomic schedule/wake or safe automatic retry of an unknown consequence.
 | Admission deadline, milliseconds | 1,000 | 30,000 |
 | Synchronous nested tick depth | 1 | 4 |
 
-The example and filesystem tests explicitly choose 30 seconds for durable local
-I/O. Tests of deadline refusal use an injected monotonic clock. Bounds must be
+The example chooses 30 seconds to allow durable disk writes. Bounds must be
 positive integers. Pure selection separately limits batches to 64 hints and
 262,144 encoded bytes. The cell has at most 64 observed refs, 128 command records
 and 65,536 encoded bytes; capacity exhaustion is an explicit refusal.
@@ -177,53 +176,19 @@ explicit calls are separate occurrences; these protections are not a durable
 cross-process cycle detector. Ordinary runtime action graphs retain their own
 acyclic declaration checks.
 
-## Verification and source bindings
+## Run the tests
 
-Run against the installed assembled wheel, without sibling source imports:
+From the repository root, with plainA and pytest installed:
 
 ```powershell
 python -m pytest tests/test_events.py -q
 ```
 
-The suite uses an independent fake world with **no effect idempotency** to count
-actual target invokes, alongside real public-runtime/File/Text tests and a
-fresh-process crash/reopen sink witness. Fake tests are unit evidence; the real
-checks are installed disposable-assembly/native-library evidence. This slice
-does not qualify a merged plainA/plainO pair, browser actions, live inference,
-streams, external writes, Work/wake, interrupt/resume, multi-owner transactions
-or cross-owner draft clearing.
+The tests count target calls under duplicate, reordered, stale and reset hints;
+check bounds and state conflicts; and exercise the installed runtime with real
+files. A subprocess exits after a sink write to check pending state and reopen
+without replay. The tests do not call a live inference provider.
 
-This candidate starts from `64bf691c8fc12185176c16e43641b556878e6b0e`.
-For a disposable source assembly, extract `src/`, `pyproject.toml` and `README.md`
-from these exact commits, then overlay this candidate's `src/plaina/events.py`:
-
-| Component | Commit |
-| --- | --- |
-| Core | `f95e102aa6d83034adb89fab0897ae4f52160c0a` |
-| Package/Text | `81449a00b65ca14216f10a031326c178efa7358f` |
-| File | `e5e23aca2c6faf4b20c64bd459bdb80119b1224a` |
-
-Build/install that assembly in a task-local venv with setuptools 80.9.0 and
-pytest 9.1.1, using `python -m pip wheel --no-build-isolation --no-deps` and
-`python -m pip install --no-deps <wheel>`. Keep source pins, wheel SHA256 and
-first failures in local evidence. This assembly is not a reviewed merged tree;
-the original package and File pins have separate correction/review work pending. No package
-metadata or exports are changed here; the package owner must include the new
-module in the eventual qualified artifact. Import it as `plaina.events`.
-
-The accepted ABI is `plaina.local/1`, interface SHA256
-`e30c041e48703339a64c84fc817d5ed79d9ce14004eb0f98ff8e048f7c88dfa3`.
-Engineering's minimal-public-contract `contract-delta.md`, `examples.json` and
-`acceptance.json` distinguish the accepted bounded seam from unrun product
-witnesses; the independent public-seam rereview is SHA256
-`bfe57d72c52cdf44a36d34603f5b38dab0e69f63eb82699b989a6e880adf1ab3`.
-
-Requirement provenance is Engineering's frozen `conversation.verbatim.json`
-SHA256 `f99450d8e39045037c663fbc4c28cfe795cb7dbe70a7749aeb18ab4f62218146`:
-M033/R028 explicitly asks for one node's observations to trigger another; M069
-accepts available-versus-sent (R030) and requests selectable raw output (R050).
-M069's rolling queues, clear-after-send and output storage/UI alternatives are
-not implemented by this slice. The inherited requirement locator SHA256 is
-`43b71937f78404434a1b220b759db541b707d0d7218925cca3b456dce7232f92`,
-not wholesale accepted semantics. Those sources are provenance, never runtime
-dependencies or packaged private conversation archives.
+Automatic scheduling, durable wake delivery, streaming, external writes,
+interrupt/resume, multi-owner transactions and cross-owner draft clearing are
+not supported.
