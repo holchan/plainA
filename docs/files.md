@@ -61,6 +61,15 @@ rename. Create requires `encoding="utf-8"` and `immutable=True`. It publishes an
 initial capture with the File; no later append/overwrite/delete API is enabled.
 External rename is refused. Rename checks `expected_revision`, does not replace a
 destination and changes only File metadata/locator, retaining all capture refs.
+Invalid destination names reject with `invalid_command` before staging or
+journaling, so retained reads and fresh workspace opens remain usable. Each path
+component allows at most 255 UTF-16 code units on Windows (a supplementary
+character uses two), or 255 filesystem-encoded bytes on other platforms. Owned
+relative paths also retain their 1024-character limit. Windows absolute owned
+paths must be shorter than 32767 UTF-16 code units; long-path-capable Python and a
+local filesystem supporting these limits are required. Reserved device names,
+including superscript COM/LPT aliases, trailing dots/spaces and invalid punctuation
+are refused. Shorten or change the name, then submit again.
 
 Runtime owns owner existence/authority checks, its object namespace, global command
 identity/fingerprints, receipts, change hints, Snapshot cursors and all state CAS.
@@ -140,14 +149,25 @@ File, initial capture and result refs in one SQLite transaction. The stage is
 unlinked after commit. A hard-link-capable local filesystem is required; failure
 is explicit, with no copy/overwrite fallback.
 
-Rename journals relative old/new paths and the expected digest. Windows uses
+Rename journals relative old/new paths, the expected digest and the original
+filesystem device/file identity. Windows uses
 native non-overwriting rename; other platforms use no-clobber link/unlink. Recovery
-recognizes a completed physical move, verifies exact bytes and commits the locator
-and metadata revision. Existing different destinations are conflicts; case-only
+recognizes a completed physical move by that identity, verifies exact bytes and
+commits the locator and metadata revision. Creation requires its original staging
+file; an already published target must be the same physical file as that stage.
+Missing staging files or changed rename identities give `conflict` with unknown
+publication ownership, even if destination bytes match. Recovery preserves the
+journal, destination and retained captures for explicit reconciliation. Existing
+different destinations are conflicts; case-only
 rename/case collisions, portable reserved names, path escapes, symlinks and
 junctions in owned paths are refused. These are checks within a trusted local
 workspace, not protection against hostile processes racing filesystem components.
-Paths in journals are relative so an offline workspace relocation can recover.
+Paths in journals are relative so an offline directory move preserving filesystem
+identity can recover. Copying a pending rename workspace changes identity and
+requires reconciliation; finish recovery before copying. Pending rename journals
+from the earlier format have no identity evidence: they can recover while the
+original source remains, but a missing source requires reconciliation. No schema
+rewrite or automatic adoption of an unverified destination is performed.
 
 All ordinary File operations are fenced while a journal remains. Recovery uses
 the local SQLite writer lock while checking/moving the bounded file and publishing
@@ -158,6 +178,15 @@ not a network/UI transaction and should be called off the UI event loop. Windows
 sharing denial leaves the pending record and original bytes intact. Release the
 handle/access conflict, then explicitly reopen/recover. Never blindly delete a
 pending record or overwrite its destination.
+
+If an older writer already journaled an invalid destination, this reader refuses
+that name and preserves the journal. Preserve a backup of the workspace, stage,
+source and destination before repair. Have the owning runtime/operator reconcile
+the recorded operation and filesystem evidence; this module supplies no journal
+editing/cancellation API. Restoring a verified original stage/source or removing
+a separately identified foreign obstruction can allow `recover()` to proceed.
+Equal bytes alone are insufficient to identify an original. Do not delete a
+journal or recreate its source from retained bytes merely to bypass the fence.
 
 The filesystem operation and SQLite commit are **not** one atomic transaction.
 Process-exit tests cover before/after journal, physical publication and metadata
@@ -175,7 +204,9 @@ lost staging files or hostile filesystem edits can require manual recovery.
 
 ## Verification boundary
 
-Tests use real temporary UTF-8 files, direct independent SQLite byte readback,
+Tests use real temporary UTF-8 files, native component-limit refusals and positive
+controls, missing stages and equal-byte foreign destinations, independent SQLite
+byte readback,
 fresh hidden child processes, process-exit barriers, an actual Windows deny-delete
 handle, same-size edits, and a positive-control SQLite writer lock. The exact
 expected Unicode/CRLF bytes and selections are independent literals. Damaged body

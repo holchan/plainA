@@ -75,12 +75,16 @@ def _relative(value):
         raise SourceError("size_limit", "Owned path exceeds 1024 characters")
     parts = value.split("/")
     for part in parts:
+        units = len(part.encode("utf-16-le")) // 2 if os.name == "nt" else len(os.fsencode(part))
+        if units > 255:
+            unit = "UTF-16 code units" if os.name == "nt" else "filesystem bytes"
+            raise SourceError("invalid_command", f"Shorten each owned path component to at most 255 {unit}")
         if (not part or part in {".", ".."} or part[-1] in " ."
                 or re.search(r'[<>:"/\\|?*\x00-\x1f]', part)
-                or part.split(".")[0].upper() in {
-                    "CON", "PRN", "AUX", "NUL",
-                    *(f"COM{i}" for i in range(1, 10)),
-                    *(f"LPT{i}" for i in range(1, 10)),
+                or part.split(".")[0].rstrip(" ").upper() in {
+                    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+                    *(f"COM{i}" for i in "123456789\u00b9\u00b2\u00b3"),
+                    *(f"LPT{i}" for i in "123456789\u00b9\u00b2\u00b3"),
                 }):
             raise SourceError("invalid_command", "Use a portable relative owned path")
     return "/".join(parts)
@@ -143,7 +147,17 @@ class FileStore:
         return path
 
     def _owned_path(self, relative):
-        return self._contained(self.storage / "files" / _relative(relative))
+        path = self.storage / "files" / _relative(relative)
+        if os.name == "nt" and len(str(path).encode("utf-16-le")) // 2 >= 32767:
+            raise SourceError("invalid_command", "Shorten the workspace root or owned path below 32767 UTF-16 code units")
+        return self._contained(path)
+
+    @staticmethod
+    def _physical_identity(path):
+        info = path.stat()
+        if not info.st_ino:
+            raise SourceError("conflict", "Filesystem identity unavailable; preserve files and reconcile")
+        return [info.st_dev, info.st_ino]
 
     def _connect(self):
         db = sqlite3.connect(self.database, timeout=2)
@@ -514,7 +528,8 @@ class FileStore:
             relative = (Path(row["path"]).parent / args["name"]).as_posix()
             self._collision(db, relative, exclude=identity)
             details = {"file": identity, "old": row["path"], "path": relative,
-                       "revision": uuid4().hex, "digest": row["digest"]}
+                       "revision": uuid4().hex, "digest": row["digest"],
+                       "identity": self._physical_identity(self._owned_path(row["path"]))}
             db.execute("INSERT INTO source_pending VALUES (?, ?, 'rename', ?)",
                        (operation_id, fingerprint, _json(details)))
         self._barrier("journaled")
@@ -541,14 +556,21 @@ class FileStore:
             source = (self._contained(self.storage / details["stage"]) if kind == "create"
                       else self._owned_path(details["old"]))
             try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if source.exists() and target.exists() and not os.path.samefile(source, target):
+                source_exists = source.exists()
+                if not source_exists and (kind == "create" or "identity" not in details):
+                    raise SourceError("conflict", "Pending source is missing; publication ownership is unknown; preserve files and reconcile")
+                target_exists = target.exists()
+                if source_exists and target_exists and not os.path.samefile(source, target):
                     raise SourceError("path_collision", "Pending destination is occupied; preserve files and reconcile")
-                candidate = source if source.exists() else target
+                candidate = source if source_exists else target
+                if (kind == "rename" and "identity" in details
+                        and self._physical_identity(candidate) != details["identity"]):
+                    raise SourceError("conflict", "Pending file identity differs; publication ownership is unknown; preserve files and reconcile")
                 data = self._read_path(candidate)
                 if sha256(data).hexdigest() != details["digest"]:
                     raise SourceError("integrity_error", "Pending file bytes differ; preserve files and reconcile")
-                if source.exists() and not target.exists():
+                if source_exists and not target_exists:
+                    target.parent.mkdir(parents=True, exist_ok=True)
                     if kind == "create" or os.name != "nt":
                         os.link(source, target)  # Atomic no-clobber publication.
                     else:

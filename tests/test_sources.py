@@ -376,6 +376,69 @@ def test_rename_case_collision_and_external_rename_leave_sources_untouched(store
     assert path.read_bytes() == b"external"
 
 
+@pytest.mark.parametrize("operation", ["create", "rename"])
+@pytest.mark.parametrize("name", ["x" * 256, "x" * 270, "\U0001f9ed" * 128,
+                                  "CON .txt", "COM\u00b9.txt", "CONIN$", "bad?.json"])
+def test_invalid_destination_leaves_no_publication_and_retained_reads_reopen(store, tmp_path, operation, name):
+    refs = create(store, content="prior\r\n\U0001f9ed")
+    before = persistent_bytes(store.root)
+    if len(name) >= 128:
+        with pytest.raises(OSError):
+            (tmp_path / name).write_bytes(b"native boundary control")
+    with pytest.raises(SourceError) as exc:
+        if operation == "create":
+            create(store, path="Research/messages/" + name, operation_id="invalid")
+        else:
+            store.handle("object.rename", {"target": refs["file"],
+                         "expected_revision": store.inspect(refs["file"])[0], "name": name},
+                         operation_id="invalid")
+    assert exc.value.error["code"] == "invalid_command"
+    assert persistent_bytes(store.root) == before
+    assert sql(store, "SELECT count(*) FROM source_pending") == [(0,)]
+    assert sql(store, "SELECT count(*) FROM source_results WHERE operation_id='invalid'") == [(0,)]
+    assert captured(store, refs["capture"])["value"]["value"] == "prior\r\n\U0001f9ed"
+    reopened = FileStore(store.root, "notes")
+    create(reopened, path="Research/next.json", content="next", operation_id="next")
+    result = child("""
+import json,sys
+from plaina.sources import FileStore
+s=FileStore(sys.argv[1], 'notes')
+print(json.dumps(s.read({'kind':'capture','capture':json.loads(sys.argv[2])})['value']))
+""", store.root, json.dumps(refs["capture"]))
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"kind": "text", "value": "prior\r\n\U0001f9ed"}
+    print(json.dumps({"operation": operation, "name_codepoints": len(name),
+                      "error": exc.value.error, "pending": 0, "fresh_read": json.loads(result.stdout)}))
+
+
+@pytest.mark.parametrize("operation", ["create", "rename"])
+@pytest.mark.parametrize("name", ["x" * 255,
+                                  "\u00e9" * (255 if os.name == "nt" else 127),
+                                  "\U0001f9ed" * (127 if os.name == "nt" else 63) + "x"])
+def test_native_component_boundary_unicode_bytes_and_codepoints_recover(store, operation, name):
+    refs = create(store, path="Research/" + (name if operation == "create" else "prior.txt"),
+                  content="alpha\n\u03b2eta\r\n\U0001f9ed")
+    if operation == "rename":
+        store.handle("object.rename", {"target": refs["file"],
+                     "expected_revision": store.inspect(refs["file"])[0], "name": name},
+                     operation_id="rename")
+    assert (store.storage / "files/Research" / name).read_bytes() == RAW
+    reopened = FileStore(store.root, "notes")
+    assert captured(reopened, refs["capture"], selection={"start": 12, "end": 13})["value"] == {
+        "kind": "text", "value": "\U0001f9ed"}
+    assert sql(store, "SELECT body FROM source_bodies") == [(RAW,)]
+    assert sql(store, "SELECT count(*) FROM source_pending") == [(0,)]
+
+
+def test_overlong_parent_component_does_not_stage_or_fence(store):
+    refs = create(store, content="prior")
+    before = persistent_bytes(store.root)
+    with pytest.raises(SourceError, match="255"):
+        create(store, path="x" * 256 + "/valid.txt", operation_id="invalid-parent")
+    assert persistent_bytes(store.root) == before
+    assert captured(FileStore(store.root, "notes"), refs["capture"])["value"]["value"] == "prior"
+
+
 def test_owned_out_of_band_tamper_is_not_new_history(store):
     refs = create(store, content="original")
     (store.storage / "files/Research/messages/question.json").write_bytes(b"tampered")
@@ -507,12 +570,13 @@ def test_create_process_exit_and_publication_recovery(store, point):
     assert sql(store, "PRAGMA quick_check") == [("ok",)]
 
 
-def test_pending_create_never_overwrites_an_unrelated_destination(store):
+@pytest.mark.parametrize("foreign_bytes", [b"unrelated", b"crash-safe\r\n"])
+def test_pending_create_never_overwrites_an_unrelated_destination(store, foreign_bytes):
     result = child(CREATE_CHILD, store.root, "journaled")
     assert result.returncode == 89, result.stderr
     target = store.storage / "files/Research/messages/question.json"
     target.parent.mkdir(parents=True)
-    target.write_bytes(b"unrelated")
+    target.write_bytes(foreign_bytes)
     before = persistent_bytes(store.root)
     with pytest.raises(SourceError) as exc:
         FileStore(store.root, "notes")
@@ -525,6 +589,35 @@ def test_pending_create_never_overwrites_an_unrelated_destination(store):
     assert target.read_bytes() == b"crash-safe\r\n"
     refs = create(reopened, content="crash-safe\r\n")
     assert captured(reopened, refs["capture"])["value"]["value"] == "crash-safe\r\n"
+
+
+@pytest.mark.parametrize("point", ["journaled", "published"])
+def test_missing_create_stage_never_adopts_equal_byte_destination(store, point):
+    prior = store.retain(b"prior\r\n")
+    result = child(CREATE_CHILD, store.root, point)
+    assert result.returncode == 89, result.stderr
+    details = json.loads(sql(store, "SELECT details FROM source_pending")[0][0])
+    stage = store.storage / details["stage"]
+    assert stage.read_bytes() == b"crash-safe\r\n"
+    target = store.storage / "files/Research/messages/question.json"
+    if target.exists():
+        target.unlink()
+    stage.unlink()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"crash-safe\r\n")
+    before = persistent_bytes(store.root)
+    with pytest.raises(SourceError, match="ownership is unknown") as exc:
+        FileStore(store.root, "notes")
+    assert exc.value.error["code"] == "conflict"
+    assert persistent_bytes(store.root) == before
+    assert target.read_bytes() == b"crash-safe\r\n"
+    assert sql(store, "SELECT count(*) FROM source_pending") == [(1,)]
+    assert sql(store, "SELECT count(*) FROM source_files") == [(0,)]
+    assert sql(store, "SELECT count(*) FROM source_results") == [(0,)]
+    assert sql(store, "SELECT digest FROM source_captures WHERE id=?", (prior["object"],)) == [
+        (sha256(b"prior\r\n").hexdigest(),)]
+    print(json.dumps({"point": point, "error": exc.value.error, "pending": 1,
+                      "foreign_hex": target.read_bytes().hex(), "prior_capture_retained": True}))
 
 
 RENAME_CHILD = """
@@ -546,13 +639,75 @@ def test_rename_process_exit_relocate_and_recover(store, tmp_path, point):
     result = child(RENAME_CHILD, store.root, point, json.dumps(refs["file"]), revision)
     assert result.returncode == 89, result.stderr
     copied = tmp_path / "relocated"
-    shutil.copytree(store.root, copied)
+    # Moving the workspace preserves filesystem identity; copying does not.
+    shutil.move(store.root, copied)
     reopened = FileStore(copied, "notes")
     assert not (copied / ".plaina/files/Research/messages/question.json").exists()
     assert (copied / ".plaina/files/Research/messages/renamed.json").read_bytes() == b"original\n"
     assert captured(reopened, refs["capture"])["value"]["value"] == "original\n"
     assert reopened.inspect(refs["file"])[1]["path"] == "Research/messages/renamed.json"
     assert sql(reopened, "SELECT count(*) FROM source_pending") == [(0,)]
+
+
+def test_rename_recovery_requires_original_identity_even_for_equal_bytes(store):
+    refs = create(store, content="original\r\n")
+    revision = store.inspect(refs["file"])[0]
+    result = child(RENAME_CHILD, store.root, "published", json.dumps(refs["file"]), revision)
+    assert result.returncode == 89, result.stderr
+    target = store.storage / "files/Research/messages/renamed.json"
+    held = target.with_name("held-original.json")
+    target.rename(held)  # Keep the original alive so the OS cannot reuse its identity.
+    target.write_bytes(b"original\r\n")
+    assert not os.path.samefile(held, target)
+    before = persistent_bytes(store.root)
+    with pytest.raises(SourceError, match="identity differs") as exc:
+        FileStore(store.root, "notes")
+    assert exc.value.error["code"] == "conflict"
+    assert persistent_bytes(store.root) == before
+    assert target.read_bytes() == held.read_bytes() == b"original\r\n"
+    assert sql(store, "SELECT count(*) FROM source_pending") == [(1,)]
+    assert sql(store, "SELECT count(*) FROM source_results WHERE operation_id='rename'") == [(0,)]
+    target.unlink()  # Explicit reconciliation of this fixture's foreign destination.
+    held.rename(target)
+    reopened = FileStore(store.root, "notes")
+    assert reopened.inspect(refs["file"])[1]["path"].endswith("/renamed.json")
+    assert captured(reopened, refs["capture"])["value"]["value"] == "original\r\n"
+
+
+@pytest.mark.parametrize("point", ["journaled", "published"])
+def test_copied_pending_rename_requires_identity_reconciliation(store, tmp_path, point):
+    refs = create(store, content="original\n")
+    result = child(RENAME_CHILD, store.root, point, json.dumps(refs["file"]), store.inspect(refs["file"])[0])
+    assert result.returncode == 89, result.stderr
+    copied = tmp_path / "copied"
+    shutil.copytree(store.root, copied)
+    before = persistent_bytes(copied)
+    with pytest.raises(SourceError, match="identity differs"):
+        FileStore(copied, "notes")
+    assert persistent_bytes(copied) == before
+    assert captured(FileStore(store.root, "notes"), refs["capture"])["value"]["value"] == "original\n"
+
+
+@pytest.mark.parametrize("point", ["journaled", "published"])
+def test_earlier_rename_journal_requires_source_when_identity_is_unavailable(store, point):
+    refs = create(store, content="original\n")
+    result = child(RENAME_CHILD, store.root, point, json.dumps(refs["file"]), store.inspect(refs["file"])[0])
+    assert result.returncode == 89, result.stderr
+    details = json.loads(sql(store, "SELECT details FROM source_pending")[0][0])
+    del details["identity"]  # Reconstruct the earlier persisted journal format.
+    with sqlite3.connect(store.database) as db:
+        db.execute("UPDATE source_pending SET details=?", (json.dumps(details),))
+    if point == "published":
+        before = persistent_bytes(store.root)
+        with pytest.raises(SourceError, match="ownership is unknown"):
+            FileStore(store.root, "notes")
+        assert persistent_bytes(store.root) == before
+        assert sql(store, "SELECT count(*) FROM source_pending") == [(1,)]
+    else:
+        reopened = FileStore(store.root, "notes")
+        assert captured(reopened, refs["capture"])["value"]["value"] == "original\n"
+        assert sql(store, "SELECT count(*) FROM source_pending") == [(0,)]
+    assert (store.storage / "files/Research/messages/renamed.json").read_bytes() == b"original\n"
 
 
 @contextmanager

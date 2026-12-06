@@ -3,7 +3,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from plaina.sources import FileStore
+from plaina.sources import FileStore, SourceError
 
 
 def main():
@@ -28,6 +28,15 @@ def main():
             "encoding": "utf-8", "immutable": True,
         }, operation_id="answer")
         print("Owned:", store.inspect(message["file"])[1]["path"])
+        # A permanently invalid rename never leaves a publication to recover.
+        try:
+            store.handle("object.rename", {"target": message["file"],
+                         "expected_revision": store.inspect(message["file"])[0],
+                         "name": "x" * 270}, operation_id="invalid-name")
+        except SourceError as exc:
+            assert exc.error["code"] == "invalid_command"
+        else:
+            raise AssertionError("An overlong component must be rejected")
         external.unlink()
         reopened = FileStore(workspace, "notes")
         passage = reopened.read({"kind": "capture", "capture": old})["value"]["value"]
