@@ -1,6 +1,7 @@
 """Policy oracles and injected claim-port witnesses, not raw queue conformance."""
 
 from dataclasses import FrozenInstanceError
+from copy import deepcopy
 from fractions import Fraction
 from itertools import count, permutations
 
@@ -210,6 +211,150 @@ def test_malformed_ack_is_unknown_and_does_not_hide_prior_receipts(bad):
         release(("a", "b", "c"), claim)
     assert caught.value.result.claimed == ("a",)
     assert caught.value.unknown_item == "b"
+
+
+@pytest.mark.parametrize("bad", [
+    {**receipt("b"), "refs": {"instance": None}},
+    {**receipt("b", False), "error": {}},
+    {**receipt("b", False), "refs": {"instance": {"workspace": "w", "object": "q"}}},
+    {**receipt("b", False), "error": {
+        "code": "invented", "message": "Unavailable", "refs": [], "evidence": []}},
+    {**receipt("b"), "unexpected": "field"},
+    {**receipt("b"), "refs": {"instance": {"workspace": "w", "object": ""}}},
+    {**receipt("b"), "refs": {"instance": {"workspace": "w", "object": "q", "extra": 1}}},
+    {**receipt("b", False), "error": {
+        "code": "conflict", "message": "Unavailable", "refs": [None], "evidence": []}},
+    {**receipt("b", False), "error": {
+        "code": "conflict", "message": "Unavailable", "refs": [], "evidence": [{}]}},
+    {**receipt("b", False), "error": {
+        "code": "conflict", "message": "Unavailable", "refs": [], "evidence": [], "extra": 1}},
+])
+def test_invalid_complete_receipt_fences_attempt_and_preserves_confirmed_prefix(bad):
+    calls = []
+    world = []
+    prior = receipt("a")
+    prior["refs"] = {"instance": {"workspace": "w", "object": "q"}}
+    saved = deepcopy(prior)
+
+    def claim(ids):
+        calls.append(ids)
+        world.extend(ids)  # The effect may already exist despite an invalid response.
+        return prior if ids == ("a",) else bad
+
+    with pytest.raises(ClaimError) as caught:
+        release(plan("drain", ("a", "b", "c")), claim)
+    error = caught.value
+    prior["refs"]["instance"]["object"] = "changed"
+    assert error.result.claimed == ("a",)
+    assert error.result.remaining == ("b", "c")
+    assert error.result.receipts == (saved,)
+    assert error.result.refusal is None
+    assert error.unknown_item == "b"
+    assert calls == [("a",), ("b",)]
+    assert world == ["a", "b"]
+    assert error.__cause__ is not None
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+@pytest.mark.parametrize("wrong_command", ["claim-a", "another-occurrence-b"])
+def test_mismatched_command_receipt_is_unknown_even_if_schema_valid(accepted, wrong_command):
+    calls = []
+    commands = {item: "claim-" + item for item in ("a", "b", "c")}
+
+    def claim(ids):
+        calls.append(ids)
+        if ids == ("b",):
+            return {**receipt("b", accepted), "command_id": wrong_command}
+        return receipt(ids[0])
+
+    with pytest.raises(ClaimError) as caught:
+        release(("a", "b", "c"), claim, command_ids=commands)
+    assert caught.value.result.claimed == ("a",)
+    assert caught.value.result.remaining == ("b", "c")
+    assert caught.value.result.receipts == (receipt("a"),)
+    assert caught.value.result.refusal is None
+    assert caught.value.unknown_item == "b"
+    assert calls == [("a",), ("b",)]
+
+
+def test_reused_command_receipt_cannot_confirm_another_item():
+    calls = []
+
+    def claim(ids):
+        calls.append(ids)
+        return receipt("a")
+
+    with pytest.raises(ClaimError) as caught:
+        release(("a", "b", "c"), claim)
+    assert caught.value.result.receipts == (receipt("a"),)
+    assert caught.value.result.claimed == ("a",)
+    assert caught.value.result.remaining == ("b", "c")
+    assert caught.value.unknown_item == "b"
+    assert calls == [("a",), ("b",)]
+
+
+@pytest.mark.parametrize("refs", [
+    {}, {"instance": {"workspace": "other", "object": "q"}},
+    {"instance": {"workspace": "w", "object": "other"}},
+    {"execution": {"workspace": "w", "object": "submission"}},
+])
+def test_wrong_owner_or_submission_receipt_cannot_confirm_a_claim(refs):
+    owner = {"workspace": "w", "object": "q"}
+    prior = {**receipt("a"), "refs": {"instance": owner}}
+    calls = []
+
+    def claim(ids):
+        calls.append(ids)
+        return prior if ids == ("a",) else {**receipt("b"), "refs": refs}
+
+    with pytest.raises(ClaimError) as caught:
+        release(("a", "b", "c"), claim, owner=owner)
+    assert caught.value.result.claimed == ("a",)
+    assert caught.value.result.receipts == (prior,)
+    assert caught.value.result.remaining == ("b", "c")
+    assert caught.value.result.refusal is None
+    assert caught.value.unknown_item == "b"
+    assert calls == [("a",), ("b",)]
+
+
+@pytest.mark.parametrize("expectations", [
+    {"command_ids": {}}, {"command_ids": {"a": "claim-a"}},
+    {"command_ids": {"a": "same", "b": "same"}},
+    {"command_ids": {"a": "claim-a", "b": ""}},
+    {"command_ids": {"a": "claim-a", "b": True}},
+    {"owner": {"workspace": "w", "object": ""}},
+    {"owner": {"workspace": "w", "object": "q", "extra": 1}},
+])
+def test_validate_identity_expectations_before_any_claim(expectations):
+    calls = []
+    with pytest.raises(ValueError):
+        release(("a", "b"), lambda ids: calls.append(ids), **expectations)
+    assert calls == []
+
+
+def test_identity_expectations_are_frozen_and_valid_nested_refusal_is_retained():
+    owner = {"workspace": "w", "object": "q"}
+    commands = {"a": "claim-a", "b": "claim-b"}
+    saved_owner = owner.copy()
+    prior = {**receipt("a"), "refs": {"instance": saved_owner}}
+    refused = receipt("b", False)
+    refused["error"].update(refs=[saved_owner], evidence=[{"workspace": "w", "object": "e"}])
+    saved_refusal = deepcopy(refused)
+    calls = []
+
+    def claim(ids):
+        calls.append(ids)
+        commands["b"] = "changed"
+        owner["object"] = "changed"
+        return prior if ids == ("a",) else refused
+
+    result = release(("a", "b"), claim, command_ids=commands, owner=owner)
+    refused["error"]["evidence"].clear()
+    assert result.claimed == ("a",)
+    assert result.remaining == ("b",)
+    assert result.receipts == (prior,)
+    assert result.refusal == saved_refusal
+    assert calls == [("a",), ("b",)]
 
 
 def test_receipts_are_detached_from_a_reused_adapter_buffer():

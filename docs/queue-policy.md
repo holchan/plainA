@@ -1,9 +1,10 @@
 # Queue ordering and explicit release plans
 
 `plaina.queue_policy` separates pure ordering and finite release selection from
-raw queue storage and atomic claims. It implements a Python library boundary and
-a pure planner leaf declaration. Raw queue composition, installed combined
-qualification, browser Play controls and continuous operation are pending.
+raw queue storage and atomic claims. Use it directly in Python or declare the
+planner as a pure node. Releasing a plan requires an explicit call and a queue
+adapter. Browser queue controls and continuous operation are not implemented by
+this module.
 
 ## Use the library
 
@@ -67,19 +68,52 @@ validates and freezes all IDs before invoking the injected port once per ID, wit
 a one-element tuple of selected IDs. It stops at the first refusal. It does not
 substitute another candidate to fill a batch.
 
-The port binds the prerequisite queue function
+The port binds the raw queue function
 `claim(runtime, owner, ordered_ids, claimant, command_id, now, lease_seconds)`.
-It returns the raw public **claim receipt**, after checking the requested item's
-committed claim where necessary. An execution submission receipt alone does not
-establish a claim. The port must preserve original claim tokens in the raw owner
-state and must not return accepted for a missing/unclaimed item. The exact return
-extraction from the prerequisite remains an adapter obligation until that source
-is available. Tests and the example inject a receipt fixture, not a queue store.
+That function returns a dictionary containing `receipt`, `snapshot` and `claims`;
+the port returns its `receipt` field. Convert the selected tuple to a list for
+the raw queue. For example, with an existing runtime, queue owner, claimant and
+caller-selected timestamp:
+
+```python
+from plaina import queue
+from plaina.queue_policy import release
+
+commands = {item_id: "run-42/" + item_id for item_id in frozen}
+
+def claim_selected(ids):
+    outcome = queue.claim(runtime, owner, list(ids), claimant,
+                          commands[ids[0]], now, lease_seconds=60)
+    return outcome["receipt"]
+
+result = release(frozen, claim_selected, command_ids=commands, owner=owner)
+```
+
+Use a new occurrence prefix for a deliberate new release. Keep the same command
+identities when inspecting or reconciling that occurrence. Retain the raw queue's
+claim tokens for settlement. An execution submission receipt alone does not
+establish a claim; the adapter must return the receipt for the actual queue
+state update.
+
+Before interpreting disposition, `release` validates the complete public
+`Receipt`, including nested `Ref` and `Error` records. Extra fields, invalid refs,
+unknown error codes, an accepted receipt with an error, and a rejected receipt
+with nonempty refs are invalid. A command already confirmed for another item
+cannot confirm a later item.
+
+Optional `command_ids` maps every planned item to a unique, nonempty command ID.
+Optional `owner` is the queue's public `Ref`. When supplied, each receipt must
+match the expected command, and an accepted receipt must have exactly
+`refs={"instance": owner}`. These inputs are copied and validated before any
+claim. Without these arguments, the adapter must check command and owner
+correlation itself; schema validity alone cannot establish them. A receipt
+cannot independently prove that the adapter submitted the selected item.
 
 `ReleaseResult` exposes confirmed IDs, detached accepted receipts, remaining IDs,
 and the first rejection receipt if any. A rejection leaves all earlier claims
 intact and stops before later IDs. No automatic rollback or retry occurs.
-Runtime/adapter exceptions and malformed acknowledgements raise `ClaimError`:
+Runtime/adapter exceptions, malformed receipts and identity mismatches raise
+`ClaimError`:
 `error.result` retains the confirmed prefix and `error.unknown_item` identifies
 the attempted item whose outcome needs inspection. `remaining` includes that
 unknown item and the unattempted suffix; it is **not** automatic retry permission.
@@ -94,11 +128,11 @@ not an idempotency guarantee. Process death inside this helper can lose its
 in-memory result: inspect the raw durable owner/receipts, rather than replaying
 the plan blindly. The helper stores no durable continuation or scheduling state.
 
-## Ordinary leaf and pending composition
+## Use the planner as a node
 
 `definition(code)` declares the pure planner with one JSON `request` value input
 and JSON `plan` value output, no effects and empty declared state.
-`execute(context, inputs)` uses the accepted leaf ABI and never accesses context.
+`execute(context, inputs)` uses the leaf ABI and never accesses context.
 The input is an Observation whose JSON value contains `items`, `now`,
 `aging_seconds`, `max_items`, `action` and `batch_size`. Each item explicitly
 contains `id`, `priority`, `queued_at`, `sequence` and `eligible`.
@@ -110,21 +144,19 @@ The caller supplies the actual `Code` binding: a retained source capture ref,
 its byte SHA256 and the installed wheel artifact SHA256. The factory selects
 entrypoint `execute`. Use existing `file.reference`/`source.capture`,
 `definition.put`, `graph.edit` and `evaluate` operations; the runtime validates
-bindings. No synthetic source ref or placeholder digest establishes provenance.
-This module does not add a runtime operation or import the raw queue privately.
-Changing a declaration or planning inputs does not release work.
+bindings. Changing a declaration or planning inputs does not release work.
 
-The intended ordinary explicit composition connects this pure plan to the raw
-queue's explicit local-commit claim leaf. That combined graph/source/artifact
-witness is pending the prerequisite queue and corrected package foundation.
-The declaration and direct ABI tests alone are not installed runtime-node proof.
+The planner declaration does not install a release graph. Connect the plan to
+the raw queue's explicit local-commit claim leaf to perform claims through nodes.
+An installed planner/queue graph is not provided by this module.
 Auto mode, background ticks, durable wake, Work, interrupt/resume and cross-owner
 queue/resource atomicity are unavailable. A caller may explicitly recompute a
 plan later; this creates no controller or unbounded drain.
 
 ## Run the focused checks
 
-From the repository root, Python 3.13 with pytest 9.1.1:
+From a source checkout containing the public `plaina.api` module, with Python
+3.13 and pytest:
 
 ```powershell
 python -m pytest tests/test_queue_policy.py -q -o pythonpath=src
@@ -133,50 +165,18 @@ python -m pytest tests/test_queue_policy.py -q -o pythonpath=src
 The tests use independent literal ordering expectations, bounded iterators and an
 injected claim port. They cover adjacent priorities above float precision, exact
 age boundaries, rational scores, deterministic ties, invalid clocks, eligibility,
-finite plans, late arrivals, rejection and lost acknowledgements. They establish
-library/fixture behavior, not raw CAS durability or browser actions.
+finite plans, late arrivals, complete receipt validation, identity mismatches,
+rejection and lost acknowledgements. The claim ports are simulated; these tests
+do not exercise durable queue storage or browser actions.
 
-For the source-only example in this seed checkout:
+To run the example from that checkout:
 
 ```powershell
 $env:PYTHONPATH = (Resolve-Path src).Path
 python examples/queue_policy.py
 ```
 
-It prints plan `('ordinary', 'urgent')`, zero planning claim calls, one fixture
-confirmation, one fixture refusal, and new next plan `('late',)`. With this module
-included by the package owner in an installed package, the example can run from
-outside the checkout without `PYTHONPATH`. No package metadata is changed here.
-
-## Developer source bindings and qualification limits
-
-This slice implements the assigned bounded contract, not wholesale semantics
-from the inherited requirement map. The frozen dialogue distinguishes:
-
-- M064 / R069: user acceptance of the priority-with-aging principle; the exact
-  formula and tie rules here are explicit implementation choices.
-- M069 / R035-R036: user requirement for queue Play and inspectable code; menu
-  rendering and continuous operation are outside this library witness.
-- M074: user asks for raw coordination with composed/openable policy. Proposed
-  automatic behavior is not treated as a currently supported capability.
-
-Source pins (Engineering research is not a runtime dependency):
-
-| Source | Immutable binding |
-| --- | --- |
-| Frozen `conversation.verbatim.json` | SHA256 `f99450d8e39045037c663fbc4c28cfe795cb7dbe70a7749aeb18ab4f62218146` |
-| Inherited `requirements.json` locator | SHA256 `43b71937f78404434a1b220b759db541b707d0d7218925cca3b456dce7232f92` |
-| Accepted interface | SHA256 `e30c041e48703339a64c84fc817d5ed79d9ce14004eb0f98ff8e048f7c88dfa3` |
-| Prototype policy reference | Engineering commit `236b398e26e27a420b1968ae6b0abc676d66f491`, `experiments/plaina/queue_runtime.py` |
-| Core source reference | plainA commit `f95e102aa6d83034adb89fab0897ae4f52160c0a` |
-| File source reference | plainA commit `e5e23aca2c6faf4b20c64bd459bdb80119b1224a` |
-| Original package provenance, held for correction | plainA commit `81449a00b65ca14216f10a031326c178efa7358f` |
-
-The prototype informs exact scoring and preserving partial admissions. Its
-SQLite scheduler/resource store is not adopted. Raw queue prerequisite
-`cc239697d94f4caeb266f65b7cffcc50` owns the actual CAS implementation. Foundation
-successor `b752a48c9332434d8c6969dc193fc633` must be independently accepted before
-combined qualification/integration; the original foundation is held, not approved.
-Actual installed merged-pair, explicit release graph, fresh-process queue
-durability and browser tests remain required with their owners. Requested model
-and effort are not proof of observed execution provenance.
+It prints plan `('ordinary', 'urgent')`, zero planning claim calls, one simulated
+confirmation, one simulated refusal, and new next plan `('late',)`. It does not
+create or modify a queue. When using an installed package that includes this
+module, omit `PYTHONPATH`.

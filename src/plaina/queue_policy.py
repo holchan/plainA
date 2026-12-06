@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from fractions import Fraction
 from itertools import islice
 
+from plaina.api import validate_record
+
 
 MAX_ITEMS = 4096
 
@@ -123,37 +125,45 @@ class ClaimError(RuntimeError):
         self.unknown_item = result.remaining[0]
 
 
-def release(planned_ids: Iterable[str], claim: Callable[[tuple[str, ...]], dict]) -> ReleaseResult:
+def release(planned_ids: Iterable[str], claim: Callable[[tuple[str, ...]], dict], *,
+            command_ids: dict[str, str] | None = None, owner: dict | None = None) -> ReleaseResult:
     """Call an injected raw claim port once per ID, stopping at the first refusal.
 
     The port binds runtime, owner, claimant, timestamp, lease and command ID.
     It returns the public claim receipt (not merely an execution submission
     receipt). No retry, rollback, resource accounting or dispatch occurs here.
+    Optional command_ids and owner bind receipts to the caller's expected CAS
+    commands and queue state owner; otherwise the port owns that correlation.
     """
     frozen = _ids(planned_ids)
     if not callable(claim):
         raise ValueError("claim must be callable")
+    if command_ids is not None:
+        command_ids = deepcopy(command_ids)
+        if type(command_ids) is not dict or set(command_ids) != set(frozen):
+            raise ValueError("command_ids must map every planned ID to its command ID")
+        _ids(command_ids.values())
+    if owner is not None:
+        owner = deepcopy(owner)
+        validate_record("Ref", owner)
     receipts = []
+    confirmed_commands = set()
     for index, item_id in enumerate(frozen):
         try:
             receipt = deepcopy(claim((item_id,)))
-            if (type(receipt) is not dict
-                    or type(receipt.get("command_id")) is not str
-                    or not receipt["command_id"]
-                    or type(receipt.get("cursor")) is not str
-                    or type(receipt.get("refs")) is not dict
-                    or "error" not in receipt
-                    or receipt.get("disposition") not in ("accepted", "rejected")):
-                raise ValueError("Raw claim port returned an invalid receipt")
+            validate_record("Receipt", receipt, "invalid_result")
+            if (receipt["command_id"] in confirmed_commands
+                    or (command_ids is not None and receipt["command_id"] != command_ids[item_id])):
+                raise ValueError("Raw claim receipt belongs to a different command")
             accepted = receipt["disposition"] == "accepted"
-            if ((accepted and receipt.get("error") is not None)
-                    or (not accepted and type(receipt.get("error")) is not dict)):
-                raise ValueError("Raw claim receipt has an inconsistent error")
+            if accepted and owner is not None and receipt["refs"] != {"instance": owner}:
+                raise ValueError("Raw claim receipt does not identify the queue state owner")
         except Exception as error:
             raise ClaimError(ReleaseResult(frozen[:index], frozen[index:], tuple(receipts))) from error
         if not accepted:
             return ReleaseResult(frozen[:index], frozen[index:], tuple(receipts), receipt)
         receipts.append(receipt)
+        confirmed_commands.add(receipt["command_id"])
     return ReleaseResult(frozen, (), tuple(receipts))
 
 

@@ -1,4 +1,4 @@
-"""Finite release planning with an injected receipt fixture; no real queue."""
+"""Plan a finite release and simulate claim responses without queue storage."""
 
 from plaina.queue_policy import Item, Policy, order, plan, release
 
@@ -14,22 +14,25 @@ def main():
     # A late arrival is available only to a subsequent explicit plan.
     items.append(Item("late", 100, 30, 3))
 
-    def fixture_claim(ids):
+    owner = {"workspace": "example", "object": "queue"}
+    commands = {item_id: "example-claim-" + item_id for item_id in frozen}
+
+    def simulated_claim(ids):
         claim_calls.append(ids)
         accepted = ids == ("ordinary",)
-        return {"command_id": "example-claim-" + ids[0],
+        return {"command_id": commands[ids[0]],
                 "disposition": "accepted" if accepted else "rejected",
-                "refs": {}, "cursor": str(len(claim_calls)),
+                "refs": {"instance": owner} if accepted else {}, "cursor": str(len(claim_calls)),
                 "error": None if accepted else {
-                    "code": "conflict", "message": "Fixture claim refused",
+                    "code": "conflict", "message": "Item no longer pending",
                     "refs": [], "evidence": []}}
 
-    result = release(frozen, fixture_claim)
+    result = release(frozen, simulated_claim, command_ids=commands, owner=owner)
     assert result.claimed == ("ordinary",)
     assert result.remaining == ("urgent",)
     assert claim_calls == [("ordinary",), ("urgent",)]
-    print("Fixture confirmed:", result.claimed)
-    print("Fixture remaining:", result.remaining)
+    print("Simulated confirmed:", result.claimed)
+    print("Simulated remaining:", result.remaining)
     print("New plan:", plan("next", order(items, 30, Policy())))
 
 
