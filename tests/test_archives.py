@@ -1,6 +1,7 @@
-"""Real zipfile/temporary-workspace oracles; requires pinned runtime + File slices."""
+"""Archive byte oracles and real temporary-workspace File publication checks."""
 
 import base64
+from contextlib import closing
 from hashlib import sha256
 from io import BytesIO
 from itertools import repeat
@@ -36,6 +37,39 @@ def zipped(entries, *, compression=zipfile.ZIP_STORED):
                     name = info
                 archive.writestr(name, body)
     return stream.getvalue()
+
+
+def deflate_fixture(body, *, raw=None, declared_size=None, declared_crc=None, good_first=False):
+    """Small literal DEFLATE block with independently authored ZIP records."""
+    assert len(body) <= 8192
+    if raw is None:
+        raw = b"\x01" + struct.pack("<HH", len(body), len(body) ^ 0xffff) + body
+    size = len(body) if declared_size is None else declared_size
+    crc = zlib.crc32(body) if declared_crc is None else declared_crc
+    entries = [(b"bad.txt", raw, size, crc)]
+    if good_first:
+        entries.insert(0, (b"good.txt", b"\x01\x04\x00\xfb\xffgood", 4, zlib.crc32(b"good")))
+    local, directory = bytearray(), bytearray()
+    for name, compressed, expanded, checksum in entries:
+        offset = len(local)
+        local.extend(struct.pack("<4s5H3I2H", b"PK\x03\x04", 20, 0, 8, 0, 0,
+                                 checksum, len(compressed), expanded, len(name), 0))
+        local.extend(name + compressed)
+        directory.extend(struct.pack("<4s6H3I5H2I", b"PK\x01\x02", 20, 20, 0, 8, 0, 0,
+                                     checksum, len(compressed), expanded, len(name), 0, 0, 0, 0,
+                                     (stat.S_IFREG | 0o600) << 16, offset))
+        directory.extend(name)
+    return bytes(local + directory + struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0,
+                 len(entries), len(entries), len(directory), len(local), 0))
+
+
+def raw_member(data, name="bad.txt"):
+    """Read the raw range only; ZipExtFile is deliberately not the inflate oracle."""
+    with zipfile.ZipFile(BytesIO(data)) as archive:
+        info = archive.getinfo(name)
+        name_bytes, extra_bytes = struct.unpack_from("<HH", data, info.header_offset + 26)
+        start = info.header_offset + 30 + name_bytes + extra_bytes
+        return data[start:start + info.compress_size]
 
 
 def accepted(runtime, command_id, operation, args):
@@ -109,7 +143,7 @@ def test_public_publication_receipts_durable_bytes_and_idempotency(workspace):
     root = runtime.workspace.path
     assert (root / ".plaina/files/Research/import/a.txt").read_bytes() == b"alpha\r\n"
     assert (root / ".plaina/files/Research/import/研究/b.txt").read_bytes() == "β😀".encode()
-    with sqlite3.connect(root / ".plaina/workspace.sqlite3") as db:
+    with closing(sqlite3.connect(root / ".plaina/workspace.sqlite3")) as db:
         assert db.execute("SELECT count(*) FROM source_files WHERE owned=1").fetchone()[0] == 2
     runtime.close()
     with open_workspace(root) as reopened:
@@ -185,6 +219,136 @@ def test_bomb_ratio_and_forged_directory_count_reject():
     struct.pack_into("<HH", forged, position + 8, 1, 1)
     with pytest.raises(ArchiveError, match="entry count"):
         open_archive(bytes(forged), limits=Limits(entries=1))
+
+
+@pytest.mark.parametrize("damage", ["prefix", "missing_end", "trailing", "second_stream", "crc", "size"])
+def test_complete_deflate_validation_precedes_all_file_publication(workspace, damage):
+    runtime, owner = workspace
+    body = b"abcdef"
+    raw = b"\x01\x06\x00\xf9\xff" + body
+    options = {}
+    if damage == "prefix":
+        options = {"declared_size": 1, "declared_crc": zlib.crc32(b"a")}
+    elif damage == "missing_end":
+        raw = b"\x00" + raw[1:]  # all literal bytes, but BFINAL is false
+    elif damage == "trailing":
+        raw += b"junk"
+    elif damage == "second_stream":
+        raw += b"\x01\x01\x00\xfe\xffx"
+    elif damage == "crc":
+        options = {"declared_crc": zlib.crc32(b"abcdeg")}
+    else:
+        options = {"declared_size": 7}
+    data = deflate_fixture(body, raw=raw, good_first=True, **options)
+    oracle = zlib.decompressobj(-15)
+    assert oracle.decompress(raw_member(data)) == body
+    assert oracle.eof is (damage != "missing_end")
+    assert bool(oracle.unused_data) is (damage in {"trailing", "second_stream"})
+    # An unrelated, unregistered destination must survive validation failure.
+    foreign = runtime.workspace.path / ".plaina/files/import/foreign.txt"
+    foreign.parent.mkdir(parents=True)
+    foreign.write_bytes(b"keep foreign bytes\r\n")
+
+    class CountedRuntime:
+        def __init__(self):
+            self.calls = []
+
+        def invoke(self, command):
+            self.calls.append(command)
+            return runtime.invoke(command)
+
+    counted = CountedRuntime()
+    with closing(sqlite3.connect(runtime.workspace.path / ".plaina/workspace.sqlite3")) as db:
+        before = db.execute("SELECT count(*) FROM source_files WHERE owned=1").fetchone()[0]
+    with pytest.raises(ArchiveError):
+        open_archive(data)
+    # Check both selecting the bad member and leaving it unselected.
+    for names in (["good.txt", "bad.txt"], ["good.txt"]):
+        with pytest.raises(ArchiveError):
+            publish_text(counted, Archive(data, ()), names, owner=owner,
+                         prefix="import", command_id="invalid-deflate")
+    assert counted.calls == []
+    assert list(foreign.parent.iterdir()) == [foreign]
+    assert foreign.read_bytes() == b"keep foreign bytes\r\n"
+    with closing(sqlite3.connect(runtime.workspace.path / ".plaina/workspace.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM source_files WHERE owned=1").fetchone()[0] == before
+
+
+@pytest.mark.parametrize("limits", [Limits(member_bytes=64), Limits(total_bytes=64), Limits(ratio=10)])
+def test_forged_deflate_actual_output_budgets(limits):
+    body = b"A" * 8192
+    compressor = zlib.compressobj(wbits=-15)
+    raw = compressor.compress(body) + compressor.flush()
+    data = deflate_fixture(body, raw=raw, declared_size=1, declared_crc=zlib.crc32(b"A"))
+    assert zlib.decompress(raw_member(data), -15) == body
+    with pytest.raises(ArchiveError) as caught:
+        open_archive(data, limits=limits)
+    assert caught.value.code == "size_limit"
+
+
+def test_forged_deflate_cumulative_output_budget():
+    # The first member consumes four real bytes; the second claims only one.
+    data = deflate_fixture(b"x" * 8, declared_size=1, declared_crc=zlib.crc32(b"x"), good_first=True)
+    assert zlib.decompress(raw_member(data), -15) == b"x" * 8
+    with pytest.raises(ArchiveError) as caught:
+        open_archive(data, limits=Limits(total_bytes=10))
+    assert caught.value.code == "size_limit"
+
+
+@pytest.mark.parametrize("damage", ["local_crc", "local_method", "compressed_range", "descriptor"])
+def test_inconsistent_local_member_records_reject(damage):
+    if damage == "descriptor":
+        data = bytearray(deflate_fixture(b"abcdef"))
+        central = data.index(b"PK\x01\x02")
+        # Declare a descriptor, but provide an incorrect complete-member CRC.
+        struct.pack_into("<H", data, 6, 8)
+        struct.pack_into("<H", data, central + 8, 8)
+        struct.pack_into("<3I", data, 14, 0, 0, 0)
+        descriptor = struct.pack("<4s3I", b"PK\x07\x08", 0, 11, 6)
+        data[central:central] = descriptor
+        struct.pack_into("<I", data, data.rfind(b"PK\x05\x06") + 16, central + len(descriptor))
+    else:
+        data = bytearray(deflate_fixture(b"abcdef"))
+        if damage == "local_crc":
+            struct.pack_into("<I", data, 14, 0)
+        elif damage == "local_method":
+            struct.pack_into("<H", data, 8, zipfile.ZIP_STORED)
+        else:
+            central = data.index(b"PK\x01\x02")
+            struct.pack_into("<I", data, 18, 10)
+            struct.pack_into("<I", data, central + 20, 10)
+    with pytest.raises(ArchiveError):
+        open_archive(bytes(data))
+
+
+@pytest.mark.parametrize("descriptor", [False, True])
+def test_complete_deflate_roundtrip_and_actual_file_readback(workspace, descriptor):
+    runtime, owner = workspace
+    expected = {"研究/notes.txt": "a😀e\u0301\r\nβeta\n".encode(), "empty.txt": b""}
+
+    class Unseekable(BytesIO):
+        def seek(self, *args):
+            raise OSError("streaming ZIP output")
+
+    stream = Unseekable() if descriptor else BytesIO()
+    with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as writer:
+        for name, body in expected.items():
+            writer.writestr(name, body)
+    data = stream.getvalue()
+    for name, body in expected.items():
+        assert zlib.decompress(raw_member(data, name), -15) == body
+    archive = open_archive(data, limits=Limits(total_bytes=sum(map(len, expected.values()))))
+    assert archive.data == data
+    assert {member.name: member.data for member in archive.members} == expected
+    receipts = publish_text(runtime, archive, list(expected), owner=owner,
+                            prefix="import", command_id="complete-deflate")
+    root = runtime.workspace.path
+    runtime.close()
+    with open_workspace(root) as reopened:
+        for item in receipts:
+            assert (root / ".plaina/files/import" / item["member"]).read_bytes() == expected[item["member"]]
+            assert reopened.read({"kind": "capture", "capture": item["receipt"]["refs"]["capture"]})[
+                "value"]["value"].encode() == expected[item["member"]]
 
 
 @pytest.mark.parametrize("damage", ["stored_size", "entry_volume", "empty_prefix"])

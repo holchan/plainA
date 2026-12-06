@@ -2,6 +2,7 @@
 
 Run with an installed plainA wheel containing archives, runtime and File support.
 All files belong to this example's temporary directory.
+Every archive member is validated before publication; Files are created separately.
 """
 
 import base64
@@ -28,7 +29,7 @@ def run(root):
     with open_workspace(root / "workspace") as runtime:
         artifact = runtime.describe()["artifact_sha256"]
         if artifact is None:
-            raise RuntimeError("Install a pinned plainA wheel before running the node example")
+            raise RuntimeError("Install a plainA wheel before running the node example")
         owner = accepted(runtime, "page", "composition.create", {"name": "Research"})["composition"]
         linked = accepted(runtime, "link", "file.reference", {"owner": owner, "path": str(original)})["file"]
         retained = accepted(runtime, "retain", "source.capture", {"file": linked})["capture"]
@@ -66,6 +67,8 @@ def run(root):
         capture = receipts[0]["receipt"]["refs"]["capture"]
     with open_workspace(root / "workspace") as reopened:
         assert reopened.read({"kind": "capture", "capture": capture})["value"]["value"] == "alpha😀\r\nβeta\n"
+        published = root / "workspace/.plaina/files/Research/import/研究/notes.txt"
+        assert published.read_bytes() == "alpha😀\r\nβeta\n".encode("utf-8")
         print("Reopened bytes: exact")
     assert original.read_text(encoding="utf-8") == "later edit"
 

@@ -1,7 +1,7 @@
 """Bounded ZIP operators; binary helpers are a native library boundary.
 
 Public capture transport is explicit base64 text. See docs/archives.md for
-format limits, provenance and the non-atomic File publication boundary.
+format limits, capture sources and the non-atomic File publication boundary.
 """
 
 import base64
@@ -137,7 +137,51 @@ def _directory_count(data, limits):
         cursor += 46 + sum(lengths)
     if cursor != position:
         raise ArchiveError("invalid_archive", "ZIP directory entry count or size differs")
-    return count
+    return count, offset
+
+
+def _member_bytes(data, info, end, budget):
+    """Validate a complete local member within its physical and output bounds."""
+    header = struct.unpack_from("<4s5H3I2H", data, info.header_offset)
+    signature, version, flags, compression, _, _, crc, compressed, expanded, name, extra = header
+    if (signature != b"PK\x03\x04" or version > 20
+            or flags != info.flag_bits or compression != info.compress_type):
+        raise ArchiveError("invalid_archive", "ZIP local header differs from directory")
+    expected = (info.CRC, info.compress_size, info.file_size)
+    if flags & 8:
+        if any(local not in (0, actual) for local, actual in zip((crc, compressed, expanded), expected)):
+            raise ArchiveError("invalid_archive", "ZIP local sizes or CRC differ")
+    elif (crc, compressed, expanded) != expected:
+        raise ArchiveError("invalid_archive", "ZIP local sizes or CRC differ")
+    begin = info.header_offset + 30 + name + extra
+    stop = begin + info.compress_size
+    if not begin <= stop <= end:
+        raise ArchiveError("invalid_archive", "ZIP member overlaps another record")
+    trailer = data[stop:end]
+    if flags & 8:
+        if len(trailer) == 16 and trailer[:4] == b"PK\x07\x08":
+            trailer = trailer[4:]
+        if len(trailer) != 12 or struct.unpack("<3I", trailer) != expected:
+            raise ArchiveError("invalid_archive", "ZIP data descriptor differs")
+    elif trailer:
+        raise ArchiveError("invalid_archive", "Unexpected bytes after ZIP member")
+    compressed_body = data[begin:stop]
+    if compression == zipfile.ZIP_DEFLATED:
+        # ZipExtFile truncates output to untrusted file_size before its CRC check.
+        # Bound raw inflation independently and require the actual stream end.
+        inflater = zlib.decompressobj(-15)
+        body = inflater.decompress(compressed_body, budget + 1)
+        if len(body) > budget:
+            raise ArchiveError("size_limit", "ZIP actual decompressed size or ratio exceeds the limit")
+        if not inflater.eof or inflater.unconsumed_tail or inflater.unused_data:
+            raise ArchiveError("invalid_archive", "ZIP DEFLATE stream is incomplete or has extra data")
+    else:
+        body = compressed_body
+    if len(body) > budget:
+        raise ArchiveError("size_limit", "ZIP actual decompressed size exceeds the limit")
+    if len(body) != info.file_size or zlib.crc32(body) != info.CRC:
+        raise ArchiveError("invalid_archive", "ZIP complete member size or CRC differs")
+    return body
 
 
 def open_archive(data, *, limits=Limits()):
@@ -149,7 +193,7 @@ def open_archive(data, *, limits=Limits()):
         raise ArchiveError("invalid_archive", "Expected exact ZIP bytes")
     if len(data) > limits.archive_bytes:
         raise ArchiveError("size_limit", "ZIP input exceeds the byte limit")
-    count = _directory_count(data, limits)
+    count, directory_offset = _directory_count(data, limits)
     try:
         with zipfile.ZipFile(BytesIO(data)) as archive:
             infos = archive.infolist()
@@ -177,13 +221,22 @@ def open_archive(data, *, limits=Limits()):
                         or info.file_size > limits.ratio * max(1, info.compress_size)):
                     raise ArchiveError("size_limit", "ZIP decompressed size or ratio exceeds the limit")
             members = []
-            if infos and min(info.header_offset for info in infos) != 0:
+            offsets = sorted(info.header_offset for info in infos)
+            if offsets and offsets[0] != 0:
                 raise ArchiveError("unsupported_archive", "Prefixed ZIP archives are unsupported")
+            if len(set(offsets)) != len(offsets):
+                raise ArchiveError("invalid_archive", "ZIP members share a local header")
+            ends = dict(zip(offsets, offsets[1:] + [directory_offset]))
+            total = 0
             for info in infos:
-                with archive.open(info) as stream:
-                    body = stream.read(limits.member_bytes + 1)
-                if len(body) != info.file_size or len(body) > limits.member_bytes:
-                    raise ArchiveError("invalid_archive", "ZIP member size differs")
+                # Keep zipfile's local name, flags and overlap validation, but do
+                # not use its size-truncated decompression as the content oracle.
+                with archive.open(info):
+                    pass
+                budget = min(limits.member_bytes, limits.total_bytes - total,
+                             limits.ratio * max(1, info.compress_size))
+                body = _member_bytes(data, info, ends[info.header_offset], budget)
+                total += len(body)
                 members.append(Member(info.filename, body, info.is_dir(), info.CRC))
             return Archive(data, tuple(members))
     except (zipfile.BadZipFile, EOFError, zlib.error, UnicodeError, struct.error) as exc:

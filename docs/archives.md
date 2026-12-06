@@ -1,30 +1,23 @@
-# Archives from retained Files
+# Read and publish ZIP contents
 
-`plaina.archives` lists, selects and decodes ZIP members, exports explicitly
-selected retained text captures, and publishes selected text members as immutable
-owned Files. It uses Python's standard-library `zipfile`, with no additional
-runtime service, filesystem store, automatic source refresh or mandatory copy
-workflow. Linking an existing File leaves it in place.
+Use `plaina.archives` to list ZIP members, decode selected text, export retained
+text captures, or publish selected members as immutable owned Files. Linking an
+external File leaves it in place. Reading a retained capture uses its saved
+contents, even if the external file has since changed or disappeared.
 
-## Run an example
+## Try the example
 
-Requires Python 3.13 and an installed plainA wheel containing the package,
-runtime, File and archive modules. From the repository root, in a local virtual
-environment with setuptools 80.9.0 and pytest 9.1.1:
+Requires Python 3.13 or later and an installed plainA wheel containing archive,
+runtime and File support. From the repository root, with that environment active:
 
 ```powershell
-python -m pip wheel --no-build-isolation --no-deps . --wheel-dir .codex/archive-wheels
-python -m pip install --no-deps .codex/archive-wheels/plaina-0.1.0-py3-none-any.whl
 python -B -X utf8 examples/archives.py
-python -B -X utf8 -m pytest -p no:cacheprovider tests/test_archives.py -q
 ```
 
-These build commands require the dependency modules and package metadata to be
-present. The archive slice alone does not supply them. The example uses and
-removes a temporary workspace. It references notes, captures their original
-revision, edits the live notes, exports the retained revision, evaluates an
-inspectable text leaf, explicitly publishes the selection, closes and reopens.
-Expected output:
+The example creates a temporary workspace, captures notes, edits the external
+notes, and exports the retained text. It reads the archive through a text node,
+explicitly publishes one member, and checks the saved capture and actual file
+bytes after reopening the workspace. It removes its temporary files on exit.
 
 ```text
 Retained text: 'alpha😀\r\nβeta\n'
@@ -33,138 +26,149 @@ Published: 1 immutable File
 Reopened bytes: exact
 ```
 
-## Operations and transport
+## Open bytes and select text
 
-| Operation | Boundary and result |
-| --- | --- |
-| `open_archive(bytes, limits=Limits())` | Native library input. Validates every member and CRC before returning `Archive` with exact original bytes and SHA256. No paths are read or written. |
-| `read_archive(runtime, capture, limits=Limits())` | Public `read({kind: "capture", capture: Ref})` only. Requires canonical base64 ASCII text, without whitespace or a data-URL prefix. Returns the archive with the original observation's capture sources. |
-| `list_members(archive)` | Ordered names, directory flags, decompressed byte sizes and CRC32 values. |
-| `select_members(archive, names)` | Exact non-directory names, once each, in caller order. No globbing or implicit selection. |
-| `decode_text(archive, name, selection=None)` | Strict UTF-8; optional zero-based half-open `{start, end}` Unicode code-point selection. CRLF, combining marks and supplementary characters remain exact. |
-| `export_archive(runtime, [(name, capture), ...], limits=Limits())` | Public retained reads only. UTF-8 encodes each selected capture observation exactly, including its saved selection. Returns stored ZIP bytes and the consumed source records. No publication or live read. |
-| `publish_text(runtime, archive, names, owner=..., prefix=..., command_id=...)` | Revalidates original ZIP bytes, all selected UTF-8 and safe target names, then calls existing public `file.create` separately for each member. Returns ordered `{member, receipt}` records. |
+For ZIP bytes already available to a Python caller:
 
-The pinned public Value and File interfaces support UTF-8 text, not arbitrary
-binary blobs. A raw `.zip` cannot be read through this File implementation.
-Base64 is an explicit application text format carried by existing text captures;
-it is not a new Value kind or runtime operation. An external caller may supply
-already-read ZIP bytes to `open_archive`, but that is a native library boundary,
-not public File capture evidence. Binary members are inspectable/selectable as
-library bytes; decoding or publishing them as text rejects invalid UTF-8 before
-any publication. Arbitrary binary File publication remains unsupported.
+```python
+from pathlib import Path
+from plaina.archives import open_archive, list_members, decode_text
 
-To preserve a produced ZIP through public File operations, explicitly create an
-immutable `.zip.b64` File with `base64.b64encode(archive.data).decode("ascii")`.
-Retain its receipt/capture and the export's `sources` if original input lineage is
-needed. Public `file.create` does not automatically record that derivation. The
-capture source digest identifies the **base64 UTF-8 bytes**; `archive.sha256`
-identifies the decoded original ZIP bytes. `archive.data` preserves headers,
-comments and all original evidence even when only one member is selected. The
-module does not persist a separate provenance registry or overwrite that evidence.
+archive = open_archive(Path("notes.zip").read_bytes())
+print(list_members(archive))
+text = decode_text(archive, "研究/notes.txt")
+first_character = decode_text(archive, "研究/notes.txt", selection={"start": 0, "end": 1})
+```
 
-## Supported format and bounds
+The caller owns the initial filesystem read; `open_archive` bounds and validates
+the supplied bytes. It checks **every member**, including unselected files and
+empty directories, before returning. For DEFLATE, it requires a complete stream,
+no extra compressed data, the exact expanded length and the CRC of all expanded
+bytes. A forged size or CRC cannot turn a member into a valid text prefix.
 
-Defaults, which callers may lower but cannot raise:
+`list_members` returns names, directory flags, expanded byte counts and CRC32
+values in archive order. `select_members(archive, names)` returns non-directory
+members in the requested order. Names are exact, case-sensitive strings; no
+globbing or implicit selection occurs, and repeated names reject.
+
+`decode_text` requires strict UTF-8. Its optional selection uses zero-based,
+half-open Unicode code-point offsets, preserving CRLF, combining marks and
+supplementary characters. Binary members remain available as library bytes;
+invalid UTF-8 rejects when decoded or selected for text publication.
+
+## Use retained File captures
+
+Public File reads support UTF-8 text rather than arbitrary binary blobs. Store
+a ZIP as canonical base64 ASCII text in a `.zip.b64` File to use it through a
+retained capture. Whitespace, noncanonical padding and data-URL prefixes reject.
+
+```python
+import base64
+from plaina.archives import read_archive, export_archive, publish_text
+
+# runtime, owner and notes_capture refer to an open workspace and retained notes.
+exported = export_archive(runtime, [("研究/notes.txt", notes_capture)])
+receipt = runtime.invoke({"id": "save-zip", "op": "file.create", "args": {
+    "owner": owner, "relative_path": "notes.zip.b64",
+    "content": base64.b64encode(exported.data).decode("ascii"),
+    "encoding": "utf-8", "immutable": True}})
+if receipt["disposition"] != "accepted":
+    raise RuntimeError(receipt["error"])
+archive = read_archive(runtime, receipt["refs"]["capture"])
+published = publish_text(runtime, archive, ["研究/notes.txt"], owner=owner,
+                         prefix="Imports", command_id="publish-notes")
+```
+
+`export_archive` takes explicit `(safe_relative_name, capture)` pairs. It reads
+each retained text observation and encodes it as UTF-8, including any selection
+already saved in the capture. It returns a ZIP using stored members and a fixed
+timestamp. Export does not refresh live Files or publish anything.
+
+`read_archive` reads only the specified retained capture. Its `sources` identify
+the captured **base64 text bytes**; `archive.sha256` identifies the decoded ZIP
+bytes. `archive.data` retains the exact original headers, comments and member
+order. Export also returns the consumed source records in `sources`. Keep these
+records if you need the original input lineage: creating a new File does not
+automatically record the export derivation. There is no separate archive store.
+
+## Bounds and supported ZIPs
+
+Pass `limits=Limits(...)` to `open_archive`, `read_archive` or `export_archive` to
+lower these limits. They cannot be raised above the defaults:
 
 | Resource | Maximum |
 | --- | --- |
-| ZIP input | 1,048,576 bytes |
-| Central-directory entries, including directories | 128 |
-| Decompressed bytes per member | 1,048,576 |
-| Total decompressed bytes | 4,194,304 |
-| Declared decompressed/compressed ratio per member | 100 |
+| ZIP input or exported ZIP | 1,048,576 bytes |
+| Entries, including directories | 128 |
+| Expanded bytes per member | 1,048,576 |
+| Total expanded bytes | 4,194,304 |
+| Expanded/compressed bytes per member | 100 times the compressed size, with a one-byte denominator minimum |
 | Path depth | 16 components |
 | Path / component length | 1024 / 255 Unicode code points |
 
-Public File's separate 1 MiB text limit also applies: base64 overhead reduces a
-publicly transportable ZIP to at most 786,432 bytes, and public command/observation
-serialization can reduce the available budget further. Export uses ZIP_STORED
-and a fixed ZIP timestamp, avoiding a freshly created archive failing its own
-ratio admission. Input supports ordinary stored and DEFLATE ZIPs. ZIP64, split
-volumes, prefixed/self-extracting ZIPs, trailing bytes, encryption, other
-compression methods and unsupported member flags/versions are refused.
+Directory allocation and declared sizes are checked before decompression. Actual
+output is capped by the member, remaining total and ratio budgets independently
+of declared expanded sizes. At most one additional output byte is requested to
+detect an exceeded budget; it is never accepted. Input byte limits also bound
+compressed data. Nested archives stay opaque; there is no recursive expansion.
 
-Central-directory byte layout and entry count are bounded before `zipfile`
-allocates its member list. All names, types, declared sizes and ratios are checked
-before decompression. Actual member reads are capped, with exact length and CRC
-checks, including unselected members and empty directories. Nested ZIP files
-remain opaque members; there is no recursive archive expansion. Work and memory
-are bounded by input, directory, decompressed-byte and path limits, not archive
-history. No latency or hostile-process sandbox guarantee is claimed.
+Public File's separate 1 MiB text limit applies to base64 transport. Base64 alone
+reduces the maximum ZIP to 786,432 bytes; command and observation serialization
+may reduce the available budget further. `publish_text` revalidates the original
+archive using default limits before issuing any File commands.
 
-Names must be portable relative paths with `/` separators. Traversal, empty/dot
-components, absolute/drive/UNC paths, backslashes, control/NUL characters, Windows
-reserved characters/devices, trailing dots/spaces, symlinks and special files
-reject. Exact duplicates, case collisions, NFC-equivalent names and collisions
-between files, directories and implicit parent paths reject. Original spelling
-is preserved, not normalized in the output. Selection uses that exact spelling.
-ZIP metadata is untrusted; no `extract`/`extractall` writes are performed.
+Ordinary stored and DEFLATE ZIPs are supported, including data descriptors.
+ZIP64, split volumes, prefixed/self-extracting archives, trailing bytes,
+encryption, unsupported flags/versions and other compression methods reject.
+Local headers, compressed ranges and data descriptors must agree with the
+directory. No `extract` or `extractall` writes are performed.
 
-## Nodes and publication failures
+Names must be portable relative paths with `/` separators. Traversal, empty or
+dot components, absolute/drive/UNC paths, backslashes, control/NUL characters,
+Windows reserved characters/devices and trailing dots/spaces reject. Symlinks
+and special files reject. Exact duplicates, case collisions, NFC-equivalent
+names and conflicts between files, directories and implicit parents reject.
+Original spelling is preserved for selection and publication.
 
-`archive_definition(code, "list" | "text")` declares ordinary stateless **read**
-leaves with `local_read`. `code` must bind this module's source capture/digest,
-`execute_list` or `execute_text` entrypoint and installed wheel artifact SHA256.
-The archive input is an existing Capture Value; the text operation also takes a
-Text Value naming one member. Outputs are ordinary JSON listing or Text Values,
-with original capture provenance. Runtime adds definition provenance. These
-declarations have no action port and cannot publish Files. Editing, graph
-connection, inspection and reopen do not execute publication. Explicit evaluation
-may decode retained bytes; it does not create an execution or refresh a live File.
+## Publication failures and retries
 
-Import and export's binary handling and publication are direct Python library
-boundaries in this slice. No export/import runtime node or new public protocol is
-claimed. A future explicit publishing leaf must declare `local_commit` and use
-the same public File commands; it must not become previewable through a pure/read
-wrapper. Streams, Work/wake, interruption/resume, external writes and cross-owner
-transactions are not supplied here.
+`publish_text` validates the complete archive, all selections, selected UTF-8
+and target names before the first `file.create`. It then creates separate
+immutable Files under `prefix`, returning ordered `{member, receipt}` records.
+Destination collisions or later File errors can leave a partial import. There
+is no all-archive transaction, rollback, automatic retry or batch recovery journal.
 
-`ArchiveError.code` identifies format, transport, path, selection and limit
-refusals. Read leaves translate these to the pinned public Error categories;
-unsupported binary/format transport gives `unsupported_operation`, unsafe or
-damaged ZIPs give `invalid_command`, and size/UTF-8/selection errors retain their
-public categories.
+`ArchiveError.code` identifies format, transport, path, selection and resource
+refusals. On a File rejection, `PublicationError.receipts` includes prior accepted
+receipts and the rejecting receipt; `member` identifies the failure. Previously
+accepted Files remain, and existing foreign data is not overwritten.
 
-Publication uses command IDs `command_id:0`, `command_id:1`, etc. Retain the exact
-ordered selection and prefix with that ID. Reusing identical commands retrieves
-existing receipts; changing their arguments is a command conflict. A new ID is
-a new explicit attempt, which may collide with already-created paths. There is
-no automatic retry or all-archive rollback.
+An exception from `invoke` sets `PublicationError.unknown=True` and retains only
+acknowledged receipts. The attempted member may already exist. Inspect and
+reconcile the original command before retrying. Retain the archive, ordered
+selection, prefix and command ID. Publication uses IDs `command_id:0`,
+`command_id:1`, and so on. Reusing identical commands retrieves their receipts;
+changed arguments conflict. A new ID starts a distinct attempt and may collide
+with existing paths. File recovery belongs to the File store. An accepted File
+receipt does not also update another node's references or state.
 
-On rejection, `PublicationError.receipts` includes prior accepted receipts and
-the rejecting receipt; `member` identifies the failed member. An exception from
-`invoke` sets `unknown=True` and preserves acknowledged receipts. The attempted
-member may already exist: inspect/reconcile that command before retrying, retaining
-the original archive. File-store journal recovery remains its existing owner's
-responsibility. A crash can leave a partial import, and this module does not
-persist a batch journal. Each accepted receipt proves its own immutable File
-publication, not an atomic archive import or later owner-list update.
+## Use archive read nodes
 
-## Source and verification scope
+`archive_definition(code, "list" | "text")` declares stateless read leaves with
+`local_read`. `code` binds the module's retained source capture and SHA256,
+`execute_list` or `execute_text` entrypoint, and installed wheel artifact SHA256.
+The example shows how to capture the installed module and create the definition.
 
-This implementation follows the explicit user ZIP-to-text pipeline in frozen
-message M074 and ordinary-capability direction in M125 (R090's locator); M148
-rejects a mandatory copy workflow and favors natural owned/generated Files with
-external references. M074's broader whole-workspace export and layout/storage
-ideas remain future/open scope. Assistant storage proposals are not wholesale
-accepted semantics. Source pins:
+Both operations take a Capture Value containing base64 ZIP text. The text leaf
+also takes a Text Value naming one member. Outputs are ordinary JSON listings or
+Text Values with capture and definition sources. Editing, connecting, inspecting
+and reopening do not publish Files. Evaluation reads retained bytes and does not
+refresh an external File or submit an execution.
 
-- Frozen conversation SHA256: `f99450d8e39045037c663fbc4c28cfe795cb7dbe70a7749aeb18ab4f62218146`.
-- Requirement-map locator SHA256: `43b71937f78404434a1b220b759db541b707d0d7218925cca3b456dce7232f92`.
-- Public interface SHA256: `e30c041e48703339a64c84fc817d5ed79d9ce14004eb0f98ff8e048f7c88dfa3`.
-- Package candidate: `81449a00b65ca14216f10a031326c178efa7358f`.
-- Runtime candidate: `f95e102aa6d83034adb89fab0897ae4f52160c0a`.
-- File candidate: `e5e23aca2c6faf4b20c64bd459bdb80119b1224a`.
-
-Tests use independent `zipfile` listing/CRC and literal expected bytes, real
-public File publication and independent filesystem/SQLite readback, hostile ZIP
-fixtures, actual installed read leaves with captured source/artifact pins, and
-workspace close/reopen. Lost-acknowledgement injection occurs after real File
-publication and is labelled a simulation. These are local assembled-candidate
-checks against immutable dependency bytes, not independent acceptance of those
-dependencies, an integrated merged tree, plainO pairing or browser qualification.
-The package foundation's corrective successor remains a prerequisite to combined
-qualification/integration. Package metadata and exports remain with their owner;
-this module needs inclusion as `plaina.archives` in the existing package, with no
-new dependency or top-level export required.
+ZIP export and File publication are Python library calls; there is no publishing
+archive node or arbitrary binary File transport. Read leaves report unsupported
+formats/transport as `unsupported_operation`, damaged or unsafe ZIPs as
+`invalid_command`, and preserve size, UTF-8 and selection error categories.
+These operations do not provide streaming, interruption/resume, external writes
+or cross-owner transactions. Resource limits do not provide a hostile-code
+sandbox or a latency guarantee.
