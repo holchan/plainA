@@ -1,2 +1,6 @@
-include examples/text.py
-include docs/development.md
+include examples/*.py
+include docs/*.md
+recursive-include tests *.py *.mjs
+recursive-include src/plaina/web *.html *.css *.js
+prune docs/engineering
+global-exclude *.py[cod]
