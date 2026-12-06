@@ -4,18 +4,16 @@
 Text, ordered Join and explicit Output work without a conversational harness.
 Opening, editing, previewing and reopening never play an explicit producer.
 
-This implementation consumes the accepted `plaina.local/1` record contract,
-interface SHA256 `e30c041e48703339a64c84fc817d5ed79d9ce14004eb0f98ff8e048f7c88dfa3`.
-It implements a bounded subset, not every capability described by the pin.
+The runtime provides the `plaina.local/1` interface.
 `describe()` reports available operations, limits and disabled capabilities.
 `require_capabilities(runtime, interface_sha256, operations)` rejects a mismatched
-pin or unavailable required operation before author code runs.
+interface checksum or unavailable required operation before author code runs.
 
 ## Run the example
 
-Install a wheel containing the package author's `plaina.text`, the separately
-owned `plaina.sources` and these runtime modules in a local virtual environment.
-Run from the repository with that environment's Python and no sibling imports:
+Install a plainA wheel containing `plaina.text`, `plaina.sources` and the runtime
+in a local virtual environment. Run from the repository with that environment's
+Python:
 
 ```powershell
 python examples/graph.py ./scratch-graph
@@ -28,13 +26,13 @@ Every command previews `alphabeta`. The first creates no output file. The next
 three leave exactly two `alphabeta` lines in `scratch-graph/output.txt`: the
 second `p1` invocation retrieves its saved receipt without rereading upstream
 values or appending again. Each invocation above is a fresh Python process.
-The example uses real package Text/Join leaves through a declaration adapter;
+The example uses the package's Text/Join leaves through a declaration adapter;
 Output is an ordinary Python leaf captured from the example's own source.
 
 An installed local wheel's pip `direct_url.json` supplies its artifact SHA256.
-An editable/source distribution reports `artifact_sha256=None`; it does not
-pretend to establish a wheel pin. Python definitions in an installed wheel host
-must name that actual artifact. The example requires this installed provenance.
+An editable installation reports `artifact_sha256=None`. Python definitions in
+an installed wheel host must name that actual artifact. The example requires
+this installed provenance.
 This identifies the host wheel, not every dependency or an isolated environment.
 Reopened code requiring a different host artifact refuses before loading it;
 automatic dependency/environment restoration is not implemented.
@@ -42,7 +40,7 @@ automatic dependency/environment restoration is not implemented.
 ## Public operations
 
 Methods accept detached JSON records (or the small dataclass records from
-`plaina.api`) and return the pinned dictionaries. `encode`/`decode` use strict
+`plaina.api`) and return dictionaries. `encode`/`decode` use strict
 UTF-8, finite JSON, unique object keys, bounded bytes/depth and closed record
 fields. Failures have `{error: {code, message, refs, evidence}}`; rejected commands
 carry the Error directly in their Receipt. A receipt acknowledges durable local
@@ -64,7 +62,12 @@ use explicit unique `order` values at each input. A `many` input is passed to a
 leaf as one Observation: a tagged JSON list of the ordered tagged Values, with
 their combined sources. `Port.type` validates each element. Explicit submission
 of a `many` input is currently unsupported; use graph bindings. Many output
-ports are refused at declaration time in this slice.
+ports are refused at declaration time.
+
+An exposed input can distribute to several children. Its destination cannot also
+receive a binding or another exposure, including from a different outer input.
+Use ordered bindings to combine values at a `many` input; exposures do not
+declare a combination order.
 
 Each instance snapshot exposes `metadata_revision`, `state_revision`, and, for
 compositions, `graph_revision`. Use the corresponding token for rename, state
@@ -82,6 +85,13 @@ differently written schemas can therefore be conservatively refused. Adoption
 validates retained state and connections; it never resets state to make an
 incompatible definition fit. Nested edits update the enclosing authored
 definition references for subsequent roots while active closures stay immutable.
+
+After resolving a root's inputs, acceptance checks the captured ownership tree's
+definition references and consumed state revisions again inside its transaction.
+A concurrent definition/graph adoption or consumed-state change returns
+`conflict` before an execution is accepted or dispatched. Retry with a new
+command after inspecting current inputs. Children of an already accepted root
+continue to use that root's pinned code/topology.
 
 ## Leaves, frames and limits
 
@@ -107,11 +117,21 @@ and imported dependency modules. Fresh processes reset globals. Only the
 declared, independently copied state cells persist. Running closures retain old
 callables/topology while later consumption boundaries read current state.
 
+Every new definition publication validates its named capture and digest, even
+when the same code is already cached. Missing/foreign captures reject through
+the File reader; mismatched bytes or substituted capture observations return
+`integrity_error`. Previously accepted closures retain their stored code bytes.
+
 Compositions run acyclic action routes from `$entry/<action>` and
 `child/$succeeded`. Optional pure equality gates choose routes. A result binding
 selects the child execution in that exact running composition frame; it cannot
 select a last result or start a child. Conditional exposed outputs must select
 exactly one source. No implicit cyclic pull/action graph is accepted.
+
+Pure/read compositions can preview current conditional outputs without an
+execution; each gate resolves against the composition that declares it, including
+nested compositions. Zero or multiple selected outputs return `invalid_result`.
+Result access still requires the exact running frame.
 
 `repeat` is the native generic loop, identified by a capture of this runtime's
 source and entrypoint `repeat`. It owns one body composition with
@@ -146,7 +166,6 @@ FileStore owns File/capture publication and recovery in that same database.
 Its derivation refs are captures only; execution Observations separately retain
 state and definition sources. No second File service or chat store is supplied.
 Without that module, describe omits File operations and calls refuse explicitly.
-Tests may bind an explicit in-memory source operation port; that is unit evidence.
 
 Text inputs are retained as exact bytes through FileStore before occurrence
 acceptance, with their capture sources attached to the consumed Observation.
@@ -163,11 +182,20 @@ acknowledgement or process exit remains interrupted/unknown. Reopening marks
 unfinished local executions interrupted and sends nothing. Inspect/reconcile
 unknown effects explicitly; using a new id may duplicate a real consequence.
 
+Workspace format 2 maintains a derived index of unfinished execution identities
+in the same transaction as each execution record. Reopen fetches and decodes
+only those bodies, at most 32 per recovery transaction; completed payloads and
+history remain unchanged on disk. The first open of format 1 migrates once:
+SQLite scans current execution bodies to construct the index without loading
+completed payloads into Python. Old readers refuse format 2; future formats
+remain unsupported. This bounds decoded recovery work per batch, not total
+workspace storage or the cost of that one-time migration.
+
 Streams, steer, Work/wake, external write effects, interrupt/resume, deletion of
 retained artifacts, mutable file append, multi-owner transactions and cross-owner
 draft clearing are unsupported. Their absence does not prevent Text/output.
 
-## Verification scope
+## Runtime tests
 
 With the complete wheel installed, run sequentially:
 
@@ -175,13 +203,7 @@ With the complete wheel installed, run sequentially:
 python -m pytest tests/test_definitions.py tests/test_runtime.py tests/test_workspace.py -q
 ```
 
-The tests cover strict declarations/codecs, external sink observations, real
-SQLite CAS races, child slots/budgets, source edits during active execution,
-fresh-process retry/crash/reopen, real package Text adaptation and real File
-retention/selection. The File tests require the actual installed File module;
-missing prerequisites are failures, not skipped evidence. Generic execution
-fixtures use simulated leaves/operation ports, not a live provider.
-
-Disposable source assemblies and local wheel/example checks do not qualify a
-merged plainA/plainO pair. Independent merged-tree, consumer, browser, live
-provider and long-history/performance qualification remain separate work.
+The tests exercise declarations, source validation, SQLite state conflicts,
+child slots and budgets, conditional previews, definition edits, and recovery.
+File tests require `plaina.sources`; Text adapter tests require `plaina.text`.
+They use deterministic Python leaves and do not contact a model provider.

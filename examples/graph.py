@@ -1,6 +1,6 @@
 """Text alpha + beta -> ordered Join -> explicit Output, using public operations.
 
-Requires the package/text and sources slices alongside the runtime. Opening and
+Requires plaina.text and plaina.sources alongside the runtime. Opening and
 previewing do not append to the sink. Reusing --play returns the old occurrence.
 """
 
@@ -34,7 +34,7 @@ def create_graph(runtime, sink):
         raise RuntimeError("This example requires the separately supplied plaina.sources module")
     artifact = runtime.describe()["artifact_sha256"]
     if artifact is None:
-        raise RuntimeError("Install an explicitly pinned wheel before running this example")
+        raise RuntimeError("Install a plainA wheel before running this example")
     root = accepted(runtime, "graph-page", "composition.create", {"name": "Text graph"})["refs"]["composition"]
     snapshot = runtime.inspect(root)
     if snapshot["body"]["children"]:

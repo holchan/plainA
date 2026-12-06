@@ -94,6 +94,79 @@ def test_source_digest_checked_before_adoption(tmp_path):
         assert result["error"]["code"] == "integrity_error"
 
 
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("capture", ["missing", "different", "foreign", "substituted_observation"])
+def test_each_declared_source_is_verified_even_with_cached_code(tmp_path, warm, capture):
+    from copy import deepcopy
+
+    class Captures(MemorySources):
+        def read(self, request):
+            ref = request["capture"]
+            if ref["workspace"] != self.workspace:
+                raise ApiError("missing_reference", "Foreign capture", [ref])
+            if ref["object"] not in self.data:
+                raise ApiError("capture_missing", "Missing capture", [ref])
+            return super().read(request)
+
+    sources = Captures()
+    with open_workspace(tmp_path, sources=sources) as runtime:
+        source = b'def execute(context, inputs): return {"value":{"kind":"text","value":"alpha"}}'
+        code = {"source": sources.retain(source), "sha256": hashlib.sha256(source).hexdigest(),
+                "artifact_sha256": runtime.describe()["artifact_sha256"] or "a" * 64,
+                "entrypoint": "execute"}
+        body = {"ports": [port("value")], "defaults": {}, "state": EMPTY_STATE,
+                "execution": {"behavior": "pure", "effects": []},
+                "implementation": {"kind": "python", "code": code}}
+        if warm:
+            accepted = put(runtime, body)
+            node = edit(runtime, page(runtime), [add("original", accepted)])["refs"]["original"]
+            assert runtime.evaluate({"node": node, "port": "value"})["value"]["value"] == "alpha"
+        changed = deepcopy(body)
+        if capture == "different":
+            ref = sources.retain(source.replace(b"alpha", b"beta"))
+        else:
+            ref = {"workspace": "foreign" if capture == "foreign" else sources.workspace,
+                   "object": "unavailable"}
+        changed["implementation"]["code"]["source"] = ref
+        if capture == "substituted_observation":
+            # A source port returning alpha bytes for another capture still breaks provenance.
+            original_read = sources.read
+            sources.read = lambda request: original_read({"capture": code["source"]})
+        result = runtime.invoke({"id": "invalid-capture", "op": "definition.put", "args": {"body": changed}})
+        assert result["disposition"] == "rejected"
+        assert result["error"]["code"] == {"missing": "capture_missing", "foreign": "missing_reference",
+            "different": "integrity_error", "substituted_observation": "integrity_error"}[capture]
+        if warm:
+            assert runtime.evaluate({"node": node, "port": "value"})["value"]["value"] == "alpha"
+
+
+@pytest.mark.parametrize("writers", ["two_exposures", "duplicate_exposure", "binding_and_exposure"])
+def test_conflicting_exposed_input_writers_are_rejected(tmp_path, writers):
+    sources = MemorySources()
+    with open_workspace(tmp_path, sources=sources) as runtime:
+        leaf = definition(runtime, sources, 'def execute(context, inputs): return {"value":inputs["input"]}',
+                          [port("input", "in"), port("value")])
+        producer = definition(runtime, sources,
+            'def execute(context, inputs): return {"value":{"kind":"text","value":"bound"}}', [port("value")])
+        entry = {"source": {"child": "leaf", "port": "input"}, "read": "current", "gate": None}
+        exposed = {"first": [entry], "value": [{"source": {"child": "leaf", "port": "value"},
+                                               "read": "current", "gate": None}]}
+        if writers == "two_exposures":
+            exposed["second"] = [entry]
+        if writers == "duplicate_exposure":
+            exposed["first"].append(entry)
+        bindings = [binding(("producer", "value"), ("leaf", "input"))["binding"]] if writers == "binding_and_exposure" else []
+        body = {"ports": [port("first", "in"), port("second", "in"), port("value")],
+                "defaults": {"first": {"kind": "text", "value": "FIRST"},
+                             "second": {"kind": "text", "value": "SECOND"}},
+                "state": EMPTY_STATE, "execution": {"behavior": "pure", "effects": []},
+                "implementation": {"kind": "composition", "children": [add("leaf", leaf)["child"],
+                    add("producer", producer)["child"]], "bindings": bindings, "actions": [], "exposed": exposed}}
+        result = runtime.invoke({"id": "ambiguous", "op": "definition.put", "args": {"body": body}})
+        assert result["disposition"] == "rejected"
+        assert result["error"]["code"] == "invalid_declaration"
+
+
 def test_same_module_globals_are_shared_but_declared_cells_are_independent(tmp_path):
     import subprocess
     import sys

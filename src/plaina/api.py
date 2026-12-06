@@ -1,6 +1,6 @@
-"""Pinned plainA records and bounded, strict UTF-8/finite JSON codecs.
+"""plainA interface records and bounded, strict UTF-8/finite JSON codecs.
 
-The record schemas below are the $defs from the accepted interface, unchanged.
+The record schemas define the plaina.local/1 interface.
 The schema evaluator is deliberately local and dependency-free; unsupported
 keywords/references fail before any authored Python is loaded.
 """
@@ -16,7 +16,7 @@ INTERFACE_SHA256 = "e30c041e48703339a64c84fc817d5ed79d9ce14004eb0f98ff8e048f7c88
 MAX_BYTES = 1048576
 MAX_DEPTH = 64
 
-# Exact record definitions from the pinned interface; no runtime file dependency.
+# Embedded interface record schemas require no runtime schema file.
 _DEFS = json.loads(r'''{
 "Ref":{"type":"object","required":["workspace","object"],"additionalProperties":false,"properties":{"workspace":{"type":"string","minLength":1},"object":{"type":"string","minLength":1}}},
 "Revision":{"type":"string","minLength":1},

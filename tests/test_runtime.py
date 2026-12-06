@@ -433,6 +433,113 @@ def execute(context, inputs):
         assert closure["nodes"][leaf["object"]]["instance"]["definition"] == old_definition
 
 
+@pytest.mark.parametrize("change", ["target_definition", "upstream_definition", "state"])
+def test_root_rechecks_resolution_before_acceptance(tmp_path, monkeypatch, change):
+    import threading
+    import types
+    from contextlib import closing
+
+    sources = MemorySources()
+    entered, release = threading.Event(), threading.Event()
+    boundary = types.ModuleType("submission_boundary")
+
+    def pause():
+        entered.set()
+        assert release.wait(10)
+
+    boundary.pause = pause
+    monkeypatch.setitem(sys.modules, boundary.__name__, boundary)
+    sink = tmp_path / "effects.txt"
+    with open_workspace(tmp_path / "w", sources=sources) as runtime:
+        upstream_source = '''
+from submission_boundary import pause
+def execute(context, inputs):
+    observed = context.runtime.read({"kind":"state_current", "instance":context.instance})
+    pause()
+    return {"value":{"value":{"kind":"text", "value":observed["value"]["value"]["text"]},
+                     "sources":observed["sources"]}}
+'''
+        state = {"schema": {"type": "object", "properties": {"text": {"type": "string"}},
+                            "required": ["text"], "additionalProperties": False},
+                 "initial": {"text": "before"}}
+        # Each parameter owns a distinct module; loaded globals intentionally live
+        # for the host process and must not retain an earlier fixture's barrier.
+        upstream_source += "\n# boundary case: " + change + "\n"
+        upstream = definition(runtime, sources, upstream_source, [port("value")], state=state)
+        output_source = '''
+from pathlib import Path
+def execute(context, inputs):
+    sink = context.runtime.inspect(context.instance)["body"]["settings"]["sink"]
+    with Path(sink).open("a") as stream: stream.write("old-code\\n")
+    return {"value":inputs["input"]}
+'''
+        declared = [port("run", "in", action=True), port("input", "in"), port("value")]
+        output = definition(runtime, sources, output_source, declared, "explicit", ["local_commit"])
+        replacement = definition(runtime, sources, output_source.replace("old-code", "new-code"),
+                                 declared, "explicit", ["local_commit"])
+        new_upstream = definition(runtime, sources, upstream_source + "\n# new revision\n",
+                                  [port("value")], state=state)
+        root = page(runtime)
+        refs = edit(runtime, root, [add("upstream", upstream), add("output", output, {"sink": str(sink)}),
+            binding(("upstream", "value"), ("output", "input"))])["refs"]
+        request = {"id": "pending", "op": "execution.submit", "args": {
+            "target": {"node": refs["output"], "port": "run"},
+            "expected_definition": output["revision"], "inputs": {}, "parent": None}}
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(runtime.invoke, request)
+            try:
+                assert entered.wait(10)
+                with closing(sqlite3.connect(runtime.workspace.database)) as db:
+                    assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 0
+                if change == "state":
+                    command(runtime, "state.compare_set", {"instance": refs["upstream"],
+                        "expected_revision": "s0", "value": {"text": "after"}})
+                else:
+                    key, new = ("output", replacement) if change == "target_definition" else ("upstream", new_upstream)
+                    edit(runtime, root, [{"kind": "adopt", "child": key, "definition": new}])
+            finally:
+                release.set()
+            receipt = future.result(timeout=10)
+        assert receipt["disposition"] == "rejected"
+        assert receipt["error"]["code"] == "conflict"
+        assert not sink.exists()
+        with closing(sqlite3.connect(runtime.workspace.database)) as db:
+            assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 0
+        assert runtime.invoke(request) == receipt
+
+
+@pytest.mark.parametrize("choice, expected", [("left", "chosen"), ("right", "other"),
+                                             ("none", None), ("both", None)])
+def test_current_conditional_outputs_resolve_in_owning_composition(tmp_path, choice, expected):
+    sources = MemorySources()
+    with open_workspace(tmp_path, sources=sources) as runtime:
+        leaves = {key: definition(runtime, sources,
+            'def execute(context, inputs): return {"value":{"kind":"text","value":' + repr(value) + '}}',
+            [port("value")]) for key, value in (("choice", choice), ("left", "chosen"), ("right", "other"))}
+        body = {"ports": [port("value")], "defaults": {}, "state": EMPTY_STATE,
+            "execution": {"behavior": "pure", "effects": []}, "implementation": {
+                "kind": "composition", "children": [add(key, leaf)["child"] for key, leaf in leaves.items()],
+                "bindings": [], "actions": [], "exposed": {"value": [
+                    {"source": {"child": key, "port": "value"}, "read": "current", "gate": {
+                        "source": {"child": "choice", "port": "value"},
+                        "equals": "both" if choice == "both" else key}} for key in ("left", "right")]}}}
+        inner = put(runtime, body)
+        # A nested preview must use the inner gate's owner, not a running frame or outer graph.
+        outer = put(runtime, {**body, "implementation": {"kind": "composition",
+            "children": [add("inner", inner)["child"]], "bindings": [], "actions": [],
+            "exposed": {"value": [{"source": {"child": "inner", "port": "value"},
+                                    "read": "current", "gate": None}]}}})
+        node = edit(runtime, page(runtime), [add("conditional", outer)])["refs"]["conditional"]
+        observed = runtime.evaluate({"node": node, "port": "value"})
+        if expected is None:
+            assert observed["error"]["code"] == "invalid_result"
+        else:
+            assert observed["value"] == {"kind": "text", "value": expected}
+        from contextlib import closing
+        with closing(sqlite3.connect(runtime.workspace.database)) as db:
+            assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 0
+
+
 def test_retained_input_admission_stops_before_leaf(tmp_path):
     sources = MemorySources()
     sink = tmp_path / "body.txt"

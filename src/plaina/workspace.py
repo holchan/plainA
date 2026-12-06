@@ -67,7 +67,7 @@ class Workspace:
         with closing(self._connect()) as connection:
             connection.execute("PRAGMA journal_mode=WAL")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1):
+            if version not in (0, 1, 2):
                 raise ApiError("invalid_version", "Unsupported workspace format")
             if version == 0 and connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
@@ -104,26 +104,41 @@ class Workspace:
                     parent TEXT NOT NULL, edge TEXT NOT NULL, iteration INTEGER NOT NULL,
                     child TEXT NOT NULL UNIQUE REFERENCES objects(id),
                     PRIMARY KEY(parent, edge, iteration));
-                PRAGMA user_version=1;
             """)
+            if version < 2:
+                # Version 1 has no recovery metadata. Derive the small index once
+                # in SQLite, without transferring historical payloads to Python.
+                # Keep original object/revision bytes untouched during migration.
+                connection.executescript("""
+                    BEGIN IMMEDIATE;
+                    CREATE TABLE pending_executions(
+                        id TEXT PRIMARY KEY REFERENCES objects(id));
+                    INSERT INTO pending_executions
+                        SELECT objects.id FROM objects JOIN executions ON objects.id=executions.id
+                        WHERE json_extract(CAST(objects.body AS TEXT), '$.status') IN ('accepted','running');
+                    PRAGMA user_version=2;
+                    COMMIT;
+                """)
             connection.execute("INSERT OR IGNORE INTO meta VALUES('workspace', ?)",
                                (identity("workspace"),))
             self.id = connection.execute("SELECT value FROM meta WHERE key='workspace'").fetchone()[0]
-        with self.write() as connection:
-            unfinished = connection.execute(
-                "SELECT objects.* FROM objects JOIN executions ON objects.id=executions.id"
-            ).fetchall()
-            for row in unfinished:
-                body = decode(row["body"])
-                if body["status"] not in ("accepted", "running"):
-                    continue
-                # Never replay or turn possible dispatch into definite failure.
-                unknown = body["dispatch"] == "unknown"
-                body.update(status="interrupted", outputs=None, error={
-                    "code": "dispatch_unknown" if unknown else "interrupted",
-                    "message": "Foreground host ended before terminal publication",
-                    "refs": [self.ref(row["id"])], "evidence": []})
-                self.put(connection, row["id"], "execution", body)
+        while True:
+            with self.write() as connection:
+                unfinished = connection.execute(
+                    "SELECT objects.* FROM pending_executions "
+                    "JOIN objects ON objects.id=pending_executions.id LIMIT 32"
+                ).fetchall()
+                for row in unfinished:
+                    body = decode(row["body"])
+                    # Never replay or turn possible dispatch into definite failure.
+                    unknown = body["dispatch"] == "unknown"
+                    body.update(status="interrupted", outputs=None, error={
+                        "code": "dispatch_unknown" if unknown else "interrupted",
+                        "message": "Foreground host ended before terminal publication",
+                        "refs": [self.ref(row["id"])], "evidence": []})
+                    self.put(connection, row["id"], "execution", body)
+            if not unfinished:
+                break
 
     def ref(self, object_id):
         return {"workspace": self.id, "object": object_id}
@@ -180,6 +195,12 @@ class Workspace:
         connection.execute("INSERT INTO objects VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
                            "revision=excluded.revision, body=excluded.body",
                            (object_id, kind, revision, encoded))
+        if kind == "execution":
+            # This index is derived from the canonical body in the same commit.
+            if body["status"] in ("accepted", "running"):
+                connection.execute("INSERT OR IGNORE INTO pending_executions VALUES(?)", (object_id,))
+            else:
+                connection.execute("DELETE FROM pending_executions WHERE id=?", (object_id,))
         self._history(connection, object_id, kind, revision, encoded, command_id)
         return revision
 

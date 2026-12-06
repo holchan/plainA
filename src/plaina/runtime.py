@@ -101,8 +101,11 @@ class Runtime:
         with self.workspace.read() as connection:
             current = self.workspace.cursor(connection)
             prefix = self.workspace.id + ":"
-            valid = type(cursor) is str and cursor.startswith(prefix) and cursor[len(prefix):].isdigit()
-            sequence = int(cursor[len(prefix):]) if valid else 0
+            suffix = cursor[len(prefix):] if type(cursor) is str and cursor.startswith(prefix) else ""
+            # SQLite sequences fit signed 64-bit integers. Bound before conversion;
+            # Unicode digit predicates admit characters that int() cannot parse.
+            valid = 1 <= len(suffix) <= 19 and suffix.isascii() and suffix.isdecimal()
+            sequence = int(suffix) if valid else 0
             latest = int(current[len(prefix):])
             reset = cursor is not None and (not valid or sequence > latest)
             if reset:
@@ -266,22 +269,21 @@ class Runtime:
         installed = _installed_artifact()
         if installed is not None and code["artifact_sha256"] != installed:
             raise ApiError("invalid_version", "Python environment artifact pin differs from the installed wheel")
-        with self.workspace.read() as connection:
-            saved = connection.execute("SELECT source FROM code WHERE sha256=? AND artifact=?",
-                (code["sha256"], code["artifact_sha256"])).fetchone()
-        if saved is None and self.sources is None:
+        if self.sources is None:
             raise ApiError("capture_missing", "A retained Python source capture is required", [code["source"]])
-        if saved is not None:
-            source = saved["source"]
-        else:
-            observation = self._source_call("read", {"kind": "capture", "capture": code["source"]})
-            self._require(observation)
-            validate_record("Observation", observation, "integrity_error")
-            if observation["value"]["kind"] != "text":
-                raise ApiError("invalid_declaration", "Python source must be UTF-8 text")
-            source = observation["value"]["value"].encode("utf-8")
+        # Cached executable bytes cannot establish a new declaration's provenance.
+        observation = self._source_call("read", {"kind": "capture", "capture": code["source"]})
+        self._require(observation)
+        validate_record("Observation", observation, "integrity_error")
+        if observation["value"]["kind"] != "text":
+            raise ApiError("invalid_declaration", "Python source must be UTF-8 text")
+        source = observation["value"]["value"].encode("utf-8")
         if hashlib.sha256(source).hexdigest() != code["sha256"]:
             raise ApiError("integrity_error", "Python source digest differs")
+        if not any(item["kind"] == "capture" and item["ref"] == code["source"]
+                   and item.get("sha256") == code["sha256"] and "selection" not in item
+                   for item in observation["sources"]):
+            raise ApiError("integrity_error", "Python source observation differs from its declared capture")
         if implementation["kind"] == "repeat":
             if code["entrypoint"] != "repeat" or source != Path(__file__).read_bytes():
                 raise ApiError("invalid_declaration", "Repeat must identify this native implementation")
@@ -622,6 +624,17 @@ class Runtime:
             self._admit(connection, ancestors, size)
             closure = self.workspace.ref(identity("closure"))
             if parent_ref is None:
+                # Resolution and File retention may allow concurrent edits. Check
+                # the captured topology and consumed state in the acceptance lock.
+                for captured in nodes.values():
+                    current = self.workspace.get(connection, captured["ref"], "instance")["body"]
+                    if current["definition"] != captured["instance"]["definition"]:
+                        raise ApiError("conflict", "Definition changed during input resolution", [captured["ref"]])
+                for observation in inputs.values():
+                    for source in observation["sources"]:
+                        if source["kind"] == "state":
+                            revision, _ = self.workspace.cell(connection, source["ref"], "state")
+                            self._equal_revision(revision, source["revision"])
                 # Capture immutable code/topology; state is deliberately read at use.
                 self.workspace.put(connection, closure["object"], "closure", {"kind": "closure", "nodes": nodes}, command["id"])
             else:
@@ -983,12 +996,13 @@ class Evaluation:
         return self.runtime._require(self.runtime.read({"kind": "execution_output",
             "execution": matches[0], "port": endpoint["port"]}))
 
-    def gate(self, gate):
+    def gate(self, gate, owner=None):
         if gate is None:
             return True
-        if self.frame_execution is None:
-            raise ApiError("activation_required", "Gate requires its invocation frame")
-        owner = self.nodes[self.frame_execution["target"]["node"]["object"]]
+        if owner is None:
+            if self.frame_execution is None:
+                raise ApiError("activation_required", "Gate requires its owning composition")
+            owner = self.nodes[self.frame_execution["target"]["node"]["object"]]
         return self.endpoint(owner, gate["source"], "current")["value"]["value"] == gate["equals"]
 
     def output(self, ref, key):
@@ -1013,7 +1027,7 @@ class Evaluation:
                     for output_key, entries in implementation["exposed"].items():
                         if ports(node["definition"])[output_key]["direction"] != "out":
                             continue
-                        selected = [entry for entry in entries if self.gate(entry["gate"])]
+                        selected = [entry for entry in entries if self.gate(entry["gate"], node)]
                         if len(selected) != 1:
                             raise ApiError("invalid_result", "Exposed output must select one source")
                         entry = selected[0]

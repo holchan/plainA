@@ -69,6 +69,139 @@ def test_changes_are_bounded_hints_and_snapshots_are_detached(tmp_path):
         assert runtime.changes(None, 0)["error"]["code"] == "invalid_command"
 
 
+@pytest.mark.parametrize("suffix", ["\u00b2", "\u0661", "\uff11", "9" * 4500, "0" * 4500,
+                                   "999999999999999999999", "", "-1", "+1", "1.0"],
+                         ids=["superscript", "arabic", "fullwidth", "oversized-nines", "oversized-zeros",
+                              "future", "empty", "negative", "positive-sign", "decimal"])
+def test_invalid_change_cursors_reset_without_conversion_errors(tmp_path, suffix):
+    with open_workspace(tmp_path) as runtime:
+        root = page(runtime)
+        current = runtime.inspect(root)["cursor"]
+        assert runtime.changes(runtime.workspace.id + ":" + suffix) == {
+            "changes": [], "cursor": current, "reset": True}
+        assert runtime.changes(current) == {"changes": [], "cursor": current, "reset": False}
+
+
+def test_reopen_decodes_only_unfinished_executions_as_history_grows(tmp_path, monkeypatch):
+    import plaina.workspace as workspace_module
+    from plaina.api import decode as original_decode
+
+    sources = MemorySources()
+    terminal = {}
+    for count in (8, 32):
+        with open_workspace(tmp_path, sources=sources) as runtime:
+            if count == 8:
+                leaf = definition(runtime, sources,
+                    'def execute(context, inputs): return {"value":{"kind":"text","value":"x" * 65536}}',
+                    [port("run", "in", action=True), port("value")], "explicit")
+                node = edit(runtime, page(runtime), [add("large", leaf)])["refs"]["large"]
+            for index in range(len(terminal), count):
+                ref = submit(runtime, node, f"history-{index}")["refs"]["execution"]
+                terminal[ref["object"]] = runtime.inspect(ref)["body"]
+            database = runtime.workspace.database
+        with closing(sqlite3.connect(database)) as db:
+            before = db.execute("SELECT * FROM revisions ORDER BY object_id,kind,revision").fetchall()
+            original_rows = db.execute("SELECT * FROM objects WHERE kind='execution' ORDER BY id").fetchall()
+        decoded = []
+
+        def observe(data):
+            value = original_decode(data)
+            if isinstance(value, dict) and value.get("kind") == "execution":
+                decoded.append(value["status"])
+            return value
+
+        with monkeypatch.context() as patch:
+            patch.setattr(workspace_module, "decode", observe)
+            with open_workspace(tmp_path, sources=sources):
+                pass
+        assert decoded == []
+        with closing(sqlite3.connect(database)) as db:
+            assert db.execute("SELECT * FROM objects WHERE kind='execution' ORDER BY id").fetchall() == original_rows
+            assert db.execute("SELECT * FROM revisions ORDER BY object_id,kind,revision").fetchall() == before
+
+    # Simulate lost-host states through the same transactional record writer.
+    with open_workspace(tmp_path, sources=sources) as runtime:
+        ids = list(terminal)[:2]
+        with runtime.workspace.write() as db:
+            for ident, status, dispatch in zip(ids, ("accepted", "running"), ("not_dispatched", "unknown")):
+                runtime.workspace.put(db, ident, "execution", {**terminal[ident], "status": status,
+                    "dispatch": dispatch, "outputs": None})
+    decoded.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace_module, "decode", observe)
+        with open_workspace(tmp_path, sources=sources) as runtime:
+            # Opening recovers precisely the two unfinished records.
+            assert sorted(decoded) == ["accepted", "running"]
+            recovered = [runtime.inspect(runtime.workspace.ref(ident))["body"] for ident in ids]
+            assert [body["status"] for body in recovered] == ["interrupted", "interrupted"]
+            assert [body["error"]["code"] for body in recovered] == ["interrupted", "dispatch_unknown"]
+
+
+def test_version_one_migration_recovers_in_batches_and_preserves_completed_evidence(tmp_path, monkeypatch):
+    import plaina.workspace as workspace_module
+    from plaina.api import decode as original_decode
+
+    sources = MemorySources()
+    with open_workspace(tmp_path, sources=sources) as runtime:
+        leaf = definition(runtime, sources, 'def execute(context, inputs): return {}',
+                          [port("run", "in", action=True)], "explicit")
+        node = edit(runtime, page(runtime), [add("leaf", leaf)])["refs"]["leaf"]
+        refs = [submit(runtime, node, f"occurrence-{index}")["refs"]["execution"] for index in range(36)]
+        with runtime.workspace.write() as db:
+            for index, ref in enumerate(refs[:-1]):
+                body = runtime.workspace.get(db, ref, "execution")["body"]
+                body.update(status="accepted" if index % 2 == 0 else "running", outputs=None,
+                            dispatch="not_dispatched" if index % 2 == 0 else "unknown")
+                runtime.workspace.put(db, ref["object"], "execution", body)
+        database = runtime.workspace.database
+    with closing(sqlite3.connect(database)) as db:
+        # The v1 layout differs only by the absent derived recovery index/version.
+        db.execute("DROP TABLE pending_executions")
+        db.execute("PRAGMA user_version=1")
+        terminal = db.execute("SELECT * FROM objects WHERE id=?", (refs[-1]["object"],)).fetchall()
+        history = db.execute("SELECT * FROM revisions ORDER BY object_id,kind,revision").fetchall()
+        db.commit()
+
+    batch_decodes = []
+    decoded = []
+    original_connect = workspace_module.Workspace._connect
+
+    def connect(workspace):
+        db = original_connect(workspace)
+
+        def trace(sql):
+            if sql == "BEGIN IMMEDIATE":
+                batch_decodes.append(0)
+
+        db.set_trace_callback(trace)
+        return db
+
+    def observe(data):
+        value = original_decode(data)
+        if isinstance(value, dict) and value.get("kind") == "execution":
+            decoded.append(value["status"])
+            batch_decodes[-1] += 1
+        return value
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace_module.Workspace, "_connect", connect)
+        patch.setattr(workspace_module, "decode", observe)
+        with open_workspace(tmp_path, sources=sources):
+            pass
+    assert len(decoded) == 35
+    assert set(decoded) == {"accepted", "running"}
+    assert max(batch_decodes) <= 32
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("SELECT count(*) FROM pending_executions").fetchone()[0] == 0
+        assert db.execute("SELECT * FROM objects WHERE id=?", (refs[-1]["object"],)).fetchall() == terminal
+        retained = db.execute("SELECT * FROM revisions ORDER BY object_id,kind,revision").fetchall()
+        assert set(history) <= set(retained)
+        assert len(retained) == len(history) + 35
+        assert all(json.loads(row[0])["status"] == "interrupted" for row in db.execute(
+            "SELECT body FROM objects WHERE kind='execution' AND id != ?", (refs[-1]["object"],)))
+
+
 def test_unsupported_clear_preserves_draft_and_command_conflict_precedes_reads(tmp_path):
     sources = MemorySources()
     with open_workspace(tmp_path / "w", sources=sources) as runtime:

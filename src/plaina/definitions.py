@@ -179,6 +179,13 @@ def validate_graph(body, definitions):
                 raise ApiError("invalid_declaration", "Exposed input distribution must be unconditional/current")
             if target["cardinality"] != port["cardinality"]:
                 raise ApiError("invalid_declaration", "Exposed cardinality differs")
+            if port["direction"] == "in":
+                key = (entry["source"]["child"], entry["source"]["port"])
+                # Exposures have no ordering field. Fan-out is valid; fan-in
+                # requires ordinary ordered bindings, including for many inputs.
+                if targets[key]:
+                    raise ApiError("invalid_declaration", "Exposed input conflicts with another input writer")
+                targets[key].append(None)
     _acyclic(set(definitions), edges)
     _acyclic(set(definitions) | {"$entry"}, action_edges)
 
