@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "plaina"
+version = "0.1.0"
+description = "Reusable operations for a node-composed workspace"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest==9.1.1", "setuptools==80.9.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["plaina"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
