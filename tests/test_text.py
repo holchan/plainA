@@ -1,3 +1,5 @@
+from collections import defaultdict
+from collections.abc import Mapping
 from types import MappingProxyType
 
 import pytest
@@ -79,6 +81,56 @@ def test_template_rejects_malformed_placeholders(pattern):
 def test_template_rejects_missing_and_case_mismatched_names():
     with pytest.raises(ValueError, match="missing template value"):
         template("$name", {"Name": "value"})
+
+
+@pytest.mark.parametrize("factory", [str, int])
+@pytest.mark.parametrize("read_only", [False, True])
+def test_template_rejects_missing_default_names_without_fallback_or_mutation(factory, read_only):
+    calls = []
+
+    def default():
+        calls.append("called")
+        return factory()
+
+    backing = defaultdict(default, {"body": "café / 東京"})
+    values = MappingProxyType(backing) if read_only else backing
+    with pytest.raises(ValueError, match="missing template value"):
+        template("Request: ${absent}", values)
+    assert calls == []
+    assert dict(backing) == {"body": "café / 東京"}
+    assert template("Request: ${body}", values) == "Request: café / 東京"
+    assert calls == []
+    assert dict(backing) == {"body": "café / 東京"}
+
+
+def test_template_uses_enumerated_values_without_unvalidated_dynamic_lookup():
+    class Unvalidated:
+        def __str__(self):
+            pytest.fail("unvalidated lookup result must not be coerced")
+
+    class DynamicValues(Mapping):
+        def __init__(self):
+            self.lookups = []
+
+        def __iter__(self):
+            return iter(("body",))
+
+        def __len__(self):
+            return 1
+
+        def items(self):
+            return (("body", "validated 東京"),)
+
+        def __getitem__(self, name):
+            self.lookups.append(name)
+            return Unvalidated()
+
+    values = DynamicValues()
+    with pytest.raises(ValueError, match="missing template value"):
+        template("Request: ${absent}", values)
+    assert values.lookups == []
+    assert template("Request: ${body}", values) == "Request: validated 東京"
+    assert values.lookups == []
 
 
 @pytest.mark.parametrize("name", ["", "9name", "a.b", "a b", "café"])

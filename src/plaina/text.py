@@ -36,11 +36,13 @@ def template(pattern: str, values: Mapping[str, str]) -> str:
     Names are ASCII identifiers, case sensitive. All supplied values must be
     strings, including unused ones. Missing names or malformed placeholders raise
     ValueError. Replacement text is never interpreted as another template.
+    Substitution uses only enumerated, validated items, never mapping fallbacks.
     """
     if not isinstance(pattern, str):
         raise TypeError("pattern must be a string")
     if not isinstance(values, Mapping):
         raise TypeError("values must be a mapping of names to strings")
+    validated = {}
     for name, value in values.items():
         if not isinstance(name, str):
             raise TypeError("template names must be strings")
@@ -48,10 +50,11 @@ def template(pattern: str, values: Mapping[str, str]) -> str:
             raise ValueError("template names must be ASCII identifiers")
         if not isinstance(value, str):
             raise TypeError("template values must be strings")
+        validated[name] = value
     compiled = Template(pattern)
     if not compiled.is_valid():
         raise ValueError("pattern contains an invalid placeholder; use $$ for a dollar")
     try:
-        return compiled.substitute(values)
+        return compiled.substitute(validated)
     except KeyError:
         raise ValueError("pattern refers to a missing template value") from None

@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def run(*command, cwd):
     result = subprocess.run(
         command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", timeout=120,
+        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout
@@ -26,10 +27,17 @@ def run(*command, cwd):
 def installed_package(tmp_path_factory):
     scratch = tmp_path_factory.mktemp("pkg")
     source = scratch / "source"
-    source.mkdir()
-    for name in ("pyproject.toml", "README.md"):
-        shutil.copyfile(ROOT / name, source / name)
-    shutil.copytree(ROOT / "src", source / "src", ignore=shutil.ignore_patterns("*.egg-info", "__pycache__"))
+    shutil.copytree(
+        ROOT, source,
+        ignore=shutil.ignore_patterns(
+            ".git", ".codex", ".venv", "*.egg-info", "__pycache__",
+            ".pytest_cache", "build", "dist",
+        ),
+    )
+    # Recognizable private fixtures must stay out of both built artifacts.
+    (source / ".env").write_text("PRIVATE_PACKAGE_SENTINEL=not-a-secret\n", encoding="utf-8")
+    (source / ".codex").mkdir()
+    (source / ".codex" / "private.txt").write_text("private fixture", encoding="utf-8")
     run(
         sys.executable, "-I", "-c",
         "from setuptools.build_meta import build_sdist; build_sdist('dist')",
@@ -39,6 +47,19 @@ def installed_package(tmp_path_factory):
     assert len(sdists) == 1
     unpacked = scratch / "unpacked"
     with tarfile.open(sdists[0]) as archive:
+        files = {
+            Path(member.name).relative_to(Path(member.name).parts[0]).as_posix()
+            for member in archive.getmembers() if member.isfile()
+        }
+        assert {"examples/text.py", "docs/development.md", "tests/test_package.py"} <= files
+        assert files <= {
+            "MANIFEST.in", "PKG-INFO", "README.md", "pyproject.toml", "setup.cfg",
+            "examples/text.py", "docs/development.md",
+            "src/plaina/__init__.py", "src/plaina/text.py",
+            "src/plaina.egg-info/PKG-INFO", "src/plaina.egg-info/SOURCES.txt",
+            "src/plaina.egg-info/dependency_links.txt", "src/plaina.egg-info/requires.txt",
+            "src/plaina.egg-info/top_level.txt", "tests/test_text.py", "tests/test_package.py",
+        }
         archive.extractall(unpacked, filter="data")
     projects = list(unpacked.iterdir())
     assert len(projects) == 1
@@ -50,8 +71,10 @@ def installed_package(tmp_path_factory):
     artifacts = list(wheels.glob("*.whl"))
     assert len(artifacts) == 1
     with zipfile.ZipFile(artifacts[0]) as archive:
-        assert {name for name in archive.namelist() if name.endswith(".py")} == {
-            "plaina/__init__.py", "plaina/text.py",
+        assert set(archive.namelist()) == {
+            "plaina/__init__.py", "plaina/text.py", "plaina-0.1.0.dist-info/METADATA",
+            "plaina-0.1.0.dist-info/WHEEL", "plaina-0.1.0.dist-info/top_level.txt",
+            "plaina-0.1.0.dist-info/RECORD",
         }
     environment = scratch / "env"
     run(sys.executable, "-I", "-m", "venv", str(environment), cwd=scratch)
@@ -60,11 +83,11 @@ def installed_package(tmp_path_factory):
         str(python), "-I", "-m", "pip", "install", "--no-index", "--no-deps",
         str(artifacts[0]), cwd=scratch,
     )
-    return python, scratch
+    return python, scratch, projects[0]
 
 
 def test_wheel_import_and_operations_without_source_path_or_dev_dependencies(installed_package):
-    python, scratch = installed_package
+    python, scratch, _ = installed_package
     output = run(str(python), "-I", "-c", """
 import importlib.metadata as metadata
 import importlib.util
@@ -92,8 +115,8 @@ print(json.dumps({
 
 
 def test_example_runs_against_installed_wheel_from_outside_checkout(installed_package):
-    python, scratch = installed_package
-    output = run(str(python), "-I", "-X", "utf8", str(ROOT / "examples/text.py"), cwd=scratch)
+    python, scratch, extracted = installed_package
+    output = run(str(python), "-I", "-X", "utf8", str(extracted / "examples/text.py"), cwd=scratch)
     assert output == (
         "Review request:\n"
         "Preserve input order and exact whitespace.\n"
