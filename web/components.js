@@ -76,6 +76,14 @@ export function createTextView({ document = globalThis.document, readDraft, edit
   let holdTimer;
   let held = false;
   let composing = false;
+  let displayedDraft = null;
+  let displayedText = '';
+  let draftStatus = '';
+  let submissionStatus = '';
+
+  function renderStatus() {
+    status.textContent = [draftStatus, submissionStatus].filter(Boolean).join(' ');
+  }
 
   function snapshot() {
     const value = readDraft();
@@ -91,17 +99,23 @@ export function createTextView({ document = globalThis.document, readDraft, edit
     try {
       const draft = snapshot();
       // Avoid resetting native focus, selection, scroll and undo on ordinary refreshes.
-      if (editor.value !== draft.text) {
+      if (editor.value !== draft.text.replace(/\r\n?/g, '\n')) {
         const start = editor.selectionStart;
         const end = editor.selectionEnd;
         const direction = editor.selectionDirection;
         editor.value = draft.text;
         editor.setSelectionRange(start, end, direction);
       }
+      // The DOM normalizes line endings; it must not become the canonical source.
+      displayedDraft = draft;
+      displayedText = editor.value;
       if (previewText.data !== draft.text) previewText.data = draft.text;
+      draftStatus = '';
+      renderStatus();
       return true;
     } catch {
-      status.textContent = 'Draft unavailable. Check the draft source and refresh.';
+      draftStatus = 'Draft unavailable. Check the draft source and refresh.';
+      renderStatus();
       return false;
     }
   }
@@ -138,11 +152,12 @@ export function createTextView({ document = globalThis.document, readDraft, edit
   function settle(attempt, outcome) {
     if (outcome === 'unknown') {
       uncertain = attempt;
-      if (!disposed) status.textContent = 'Submission outcome unknown. Check with the recipient before sending again.';
+      if (!disposed) submissionStatus = 'Submission outcome unknown. Check with the recipient before sending again.';
     } else if (outcome === 'accepted') {
       if (!clearAfterAccept) {
         if (!disposed) {
-          status.textContent = 'Accepted. Draft kept.';
+          submissionStatus = 'Accepted. Draft kept.';
+          renderStatus();
           updateButtons();
         }
         return;
@@ -151,39 +166,44 @@ export function createTextView({ document = globalThis.document, readDraft, edit
         const cleared = clearDraft(attempt.draft.revision);
         if (typeof cleared !== 'boolean') throw new TypeError('clearDraft must return a boolean.');
         if (!disposed) {
-          status.textContent = cleared ? 'Accepted.' : 'Accepted. Your newer draft was kept.';
+          submissionStatus = cleared ? 'Accepted.' : 'Accepted. Your newer draft was kept.';
           refresh();
         }
       } catch {
-        if (!disposed) status.textContent = 'Accepted, but draft clearing failed. Check the draft before sending again.';
+        if (!disposed) submissionStatus = 'Accepted, but draft clearing failed. Check the draft before sending again.';
       }
     } else if (!disposed) {
-      status.textContent = 'Submission rejected. Draft kept; check the recipient before trying again.';
+      submissionStatus = 'Submission rejected. Draft kept; check the recipient before trying again.';
     }
-    if (!disposed) updateButtons();
+    if (!disposed) { renderStatus(); updateButtons(); }
   }
 
   async function send(actionId) {
     if (disposed || pending || uncertain || dirty || composing) return;
     const action = choices.find(item => item.id === actionId);
     if (!action?.supported) {
-      status.textContent = action?.reason || 'No supported action is available. Open Play options.';
+      submissionStatus = action?.reason || 'No supported action is available. Open Play options.';
+      renderStatus();
       return;
     }
     let draft;
     try {
       draft = snapshot();
-      if (draft.text !== editor.value) {
+      if (!displayedDraft || draft.revision !== displayedDraft.revision
+          || draft.text !== displayedDraft.text || editor.value !== displayedText) {
         refresh();
-        status.textContent = 'Draft changed elsewhere. Review it before pressing Play again.';
+        draftStatus = 'Draft changed elsewhere. Review it before pressing Play again.';
+        renderStatus();
         return;
       }
     } catch {
-      status.textContent = 'Draft unavailable. Check the draft source and refresh.';
+      draftStatus = 'Draft unavailable. Check the draft source and refresh.';
+      renderStatus();
       return;
     }
-    if (!draft.text.trim()) {
-      status.textContent = 'Enter text before pressing Play.';
+    if (draft.text === '') {
+      draftStatus = 'Enter text before pressing Play.';
+      renderStatus();
       return;
     }
     const attempt = Object.freeze({ draft, action: action.id });
@@ -192,7 +212,9 @@ export function createTextView({ document = globalThis.document, readDraft, edit
     // for their next edit, without moving focus again when an async result arrives.
     if (document.activeElement === play || menu.contains(document.activeElement)) editor.focus();
     closeMenu();
-    status.textContent = 'Awaiting acceptance…';
+    draftStatus = '';
+    submissionStatus = 'Awaiting acceptance…';
+    renderStatus();
     updateButtons();
     let outcome;
     try {
@@ -236,12 +258,16 @@ export function createTextView({ document = globalThis.document, readDraft, edit
     previewText.data = editor.value;
     try {
       editDraft(editor.value);
+      displayedDraft = snapshot();
+      displayedText = editor.value;
       dirty = false;
-      if (!pending && !uncertain) status.textContent = '';
+      draftStatus = '';
+      if (!pending && !uncertain) submissionStatus = '';
     } catch {
       dirty = true;
-      status.textContent = 'Draft edit failed. Text remains here; retry editing before sending.';
+      draftStatus = 'Draft edit failed. Text remains here; retry editing before sending.';
     }
+    renderStatus();
     updateButtons();
   });
   listen(editor, 'compositionstart', () => { composing = true; updateButtons(); });

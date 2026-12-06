@@ -457,3 +457,99 @@ test('independent views share only host state; destroy removes interaction witho
   assert.equal(await cdp.evaluate('host.calls.length'), 1);
   assert.equal(await cdp.evaluate('output.element.isConnected'), false);
 });
+
+for (const [name, text] of [
+  ['CRLF', 'Review release notes.\r\nPrepare a summary.'],
+  ['CR', 'Review release notes.\rPrepare a summary.'],
+  ['LF', 'Review release notes.\nPrepare a summary.'],
+]) {
+  for (const initial of [true, false]) {
+    test(`${name} canonical draft submits unchanged after ${initial ? 'mount' : 'external refresh'}`, async () => {
+      await cdp.evaluate(`host.edit(${JSON.stringify(text)});
+        ${initial ? `view.destroy(); view = makeView(); document.querySelector('main').prepend(view.element);` : 'view.refresh();'}
+        window.editorNode = view.element.querySelector('textarea');`);
+      await click('textarea');
+      await cdp.evaluate('editorNode.setSelectionRange(3, 7); view.refresh(); view.refresh();');
+      assert.deepEqual(await cdp.evaluate(`[host.calls.length, host.draft, editorNode.value,
+        editorNode.selectionStart, editorNode.selectionEnd, document.activeElement === editorNode]`), [
+        0, {text, revision:'r2'}, 'Review release notes.\nPrepare a summary.', 3, 7, true,
+      ]);
+      await click('.plaina-text-view .plaina-view-toolbar button');
+      await click('.plaina-text-view .plaina-view-toolbar button');
+      assert.deepEqual(await cdp.evaluate('host.calls'), [{draft:{text, revision:'r2'}, action:'send'}]);
+      await settle(0, {status:'accepted'});
+      assert.deepEqual(await cdp.evaluate('[host.draft.text, host.clears]'), ['', ['r2']]);
+    });
+  }
+}
+
+test('equal display with a new canonical revision requires review; actual input submits the edited LF draft', async () => {
+  await cdp.evaluate(`host.edit('Review\\r\\nnotes'); view.refresh(); host.edit('Review\\nnotes');`);
+  await click('.plaina-view-toolbar button');
+  assert.deepEqual(await cdp.evaluate('[host.calls.length, editorNode.value, host.draft.revision]'), [0, 'Review\nnotes', 'r3']);
+  await cdp.evaluate('host.edit(host.draft.text)');
+  await click('.plaina-view-toolbar button');
+  assert.equal(await cdp.evaluate('host.calls.length'), 0, 'A revision-only change also needs review.');
+  await click('.plaina-view-toolbar button');
+  assert.deepEqual(await cdp.evaluate('host.calls[0]'), {draft:{text:'Review\nnotes', revision:'r4'}, action:'send'});
+  await settle(0, {status:'rejected'});
+  await cdp.evaluate(`host.edit('Review\\r\\nnotes'); view.refresh();`);
+  await click('textarea');
+  await cdp.evaluate('editorNode.setSelectionRange(editorNode.value.length, editorNode.value.length)');
+  await cdp.call('Input.insertText', {text:'!'});
+  assert.deepEqual(await cdp.evaluate('[host.calls.length, host.draft]'), [1, {text:'Review\nnotes!', revision:'r6'}]);
+  await click('.plaina-view-toolbar button');
+  assert.deepEqual(await cdp.evaluate('host.calls[1]'), {draft:{text:'Review\nnotes!', revision:'r6'}, action:'send'});
+  await settle(1, {status:'accepted'});
+});
+
+for (const text of ['\n', '   ']) {
+  test(`terminal recipient receives intentional ${text === '\n' ? 'newline' : 'spaces'} only on explicit Play`, async () => {
+    await cdp.evaluate(`host.edit(''); view.refresh(); view.setActions([{id:'stdin',label:'Terminal input',supported:true}]);`);
+    if (text === '\n') { await click('textarea'); await key('Enter'); }
+    else await replaceDraft(text);
+    assert.deepEqual(await cdp.evaluate('[host.calls.length, host.draft, editorNode.value]'), [0, {text, revision:'r3'}, text]);
+    await click('.plaina-view-toolbar button');
+    assert.deepEqual(await cdp.evaluate('host.calls'), [{draft:{text, revision:'r3'}, action:'stdin'}]);
+    // Recipient validation still owns rejection; the view preserves the exact input.
+    await settle(0, {status:'rejected'});
+    assert.deepEqual(await cdp.evaluate('[host.draft.text, editorNode.value, host.clears]'), [text, text, []]);
+    await click('.plaina-view-toolbar button');
+    await settle(1, {status:'accepted'});
+    assert.deepEqual(await cdp.evaluate('[host.calls.length, host.draft.text, host.clears]'), [2, '', ['r3']]);
+  });
+}
+
+for (const mode of ['accepted', 'kept', 'clear failure', 'rejected', 'unknown']) {
+  test(`older ${mode} receipt preserves a newer unsaved edit and its actionable failure`, async () => {
+    if (mode === 'kept') await cdp.evaluate(`view.destroy(); view = makeView({clearAfterAccept:false}); document.querySelector('main').prepend(view.element);`);
+    await click('.plaina-text-view .plaina-view-toolbar button');
+    await cdp.evaluate(`host.editFails = true; host.clearFails = ${mode === 'clear failure'};`);
+    await replaceDraft('Unsent recovery question.');
+    const failure = await cdp.evaluate(`view.element.querySelector('[role="status"]').textContent`);
+    assert.match(failure, /Draft edit failed.*retry editing/);
+    await settle(0, {status: ['kept', 'clear failure'].includes(mode) ? 'accepted' : mode});
+    assert.deepEqual(await cdp.evaluate(`[view.element.querySelector('textarea').value, host.calls,
+      view.element.querySelector('button').disabled, view.refresh(), host.draft.text]`), [
+      'Unsent recovery question.', [{draft:{text:'Summarize the release notes.',revision:'r1'},action:'send'}],
+      true, false, mode === 'accepted' ? '' : 'Summarize the release notes.',
+    ]);
+    assert.match(await cdp.evaluate(`view.element.querySelector('[role="status"]').textContent`), /Draft edit failed.*retry editing/);
+    assert.equal(await cdp.evaluate(`(() => {
+      const status = view.element.querySelector('[role="status"]');
+      return status.getBoundingClientRect().height > 0 && getComputedStyle(status).visibility === 'visible';
+    })()`), true, 'The recovery explanation is visible.');
+    if (mode === 'unknown') {
+      await cdp.evaluate(`view.resolveSubmission(host.calls[0], {status:'accepted'})`);
+      assert.match(await cdp.evaluate(`view.element.querySelector('[role="status"]').textContent`), /Draft edit failed/);
+    }
+    await cdp.evaluate('host.editFails = false');
+    await click('textarea');
+    await cdp.call('Input.insertText', {text:'!'});
+    assert.deepEqual(await cdp.evaluate(`[view.element.querySelector('textarea').value, host.draft.text,
+      view.element.querySelector('button').disabled, host.calls.length]`), [
+      'Unsent recovery question.!', 'Unsent recovery question.!', false, 1,
+    ]);
+    assert.doesNotMatch(await cdp.evaluate(`view.element.querySelector('[role="status"]').textContent`), /Draft edit failed/);
+  });
+}

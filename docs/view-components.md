@@ -5,17 +5,19 @@ preview, Play options, and plain/raw output. Load `web/components.css` explicitl
 its rules are scoped to these components. There are no runtime dependencies,
 network calls, registrations, provider lookups, or automatic submissions.
 
-Status: standalone product source with a browser fixture. Workspace/node
-registration, package exports, persistence and real recipient integration remain
-with their respective owners. This callable boundary defines only what these
-views need; it does not define a graph, state or result protocol for plainA.
+These standalone components require host-supplied draft and submission
+operations. Workspace/node registration, package exports, persistence and real
+recipient integration are not implemented here.
 
 ## Use
 
 Type in Text and expand Preview to inspect it. Editing, rendering, changing
 capabilities, refreshing and reopening do not send. Enter in the editor inserts a
 newline. Tab uses normal browser focus order. A short Play click or keyboard
-activation submits the visibly selected action once.
+activation submits the visibly selected action once. Empty strings are blocked;
+nonempty spaces and newlines are passed exactly to the selected operation. For
+example, a terminal recipient can accept a single newline as input, while a chat
+recipient can reject it. Recipient-specific validation belongs in `submit`.
 Submitting returns focus to the editor for the next draft; asynchronous receipts
 do not move focus again.
 
@@ -26,7 +28,7 @@ Home and End move between available options; Escape closes them and returns focu
 to the triangle. Unsupported actions remain disabled with a visible reason. No
 supported action silently replaces an unsupported selected action.
 
-Host embedding example (the five operations and `actions` are supplied by the
+Host embedding example (the four operations and `actions` are supplied by the
 embedding application, not built-in plainA runtime APIs):
 
 ```js
@@ -69,15 +71,23 @@ options, retaining selection by ID when present. This never invokes `submit`.
 Call `text.refresh()` after host draft-change events. It returns `false` when
 reading fails or the editor has an unsaved failed edit or active IME composition.
 Unchanged values retain native undo, focus, selection and textarea identity.
-Changed values preserve selection offsets, clamped by the browser. A host change
-detected at Play updates the editor and asks for review before a second Play can
-submit. Notifications must not echo older revisions back into the host. These
+Changed values preserve selection offsets, clamped by the browser. Host CRLF,
+lone-CR and LF text is retained exactly with its revision, separately from the
+textarea's LF display. Refresh does not rewrite the host. Until an actual input
+edit, Play captures that canonical text; editing supplies the textarea's new LF
+text to `editDraft`. A host change detected at Play updates the editor and asks
+for review before a second Play can
+submit, including a revision change whose displayed text is identical.
+Notifications must not echo older revisions back into the host. These
 synchronous draft operations are an explicit constraint; async persistence needs
 a host-owned edit buffer and visible save failures, not a fire-and-forget adapter.
 
 Failed edits stay in the textarea and disable submission. Further editing retries
-the host edit. Refresh will not overwrite that unsaved text. The host must protect
-unsaved buffers before destroying views; there is no recovery after page loss.
+the host edit. Refresh will not overwrite that unsaved text. A receipt for an
+earlier submission remains visible alongside the draft-edit failure and cannot
+remove its recovery explanation. Only a successful edit clears that failure.
+The host must protect unsaved buffers before destroying views; there is no
+recovery after page loss.
 
 ## Acceptance and reconciliation
 
@@ -132,19 +142,7 @@ before calling `setOutput`. Limits bound rendered text, not a measured heap or
 latency guarantee. `output.destroy()` removes the view and handlers; later output
 updates have no effect. Styles do not affect elements outside component roots.
 
-## Provenance and verification
-
-Sources inspected through Engineering's `design/plainA/workbench-registration.json`:
-the frozen intake manifest `d460efc6cd1c739b1b1fcc8b572550e88e34364e6f6bad71dc261d6876d6db6b`,
-dialogue M064/M068/M069 (reusable Text, hold/triangle options and optional clearing),
-and the registered Text experiment at commit
-`a8c4d43c3cba725f69dea98c4080775eeac82c00`,
-`experiments/plaina/text_composer.py` and `text-delivery.md`. The reused mechanisms
-are captured revisions, compare-by-revision clearing, explicit unsupported actions,
-and truthful unknown outcomes. This is new browser code; no prototype runtime or
-third-party code was copied. Registration identifies a candidate, not independent
-acceptance; the prototype's proposed Play presentation is tested here rather than
-claimed as prior browser evidence. Source conversations stay outside this repo.
+## Browser checks
 
 Run from this checkout with Node.js 22+ and an installed Chromium browser:
 
@@ -152,25 +150,20 @@ Run from this checkout with Node.js 22+ and an installed Chromium browser:
 node --test tests/browser/test_components.mjs
 ```
 
-The suite locates Chrome/Edge at documented common executable locations; set
+The suite locates Chrome/Edge at common executable locations; set
 `PLAINA_BROWSER` to an explicit Chromium executable otherwise. No driver packages,
 global installs or real user profile are used. Tests own an ephemeral loopback
 server, temporary profile and hidden headless browser. Missing prerequisites fail
 instead of skipping. CDP issues actual pointer/keyboard input and reads host call
-counts, captured bytes, revision comparisons, focus/selection, literal DOM text
-and resource size invariants. The host fixture uses in-memory draft operations
-and controllable acknowledgements. These tests do not prove persistence, real recipient acceptance,
-native steering/stop, mobile gestures, IME behavior, assistive technology or a
-whole-app/browser/provider pairing. There are no performance benchmark claims.
+counts, captured text/revisions, focus/selection, visible errors, literal DOM text
+and resource size invariants.
 
-Executed environment: Windows, Node.js 26.7.0, Chrome 158.0.8127.108. The first run
-had 8 passed and 2 failed: incomplete CDP Enter input and an oracle waiting on a
-destroyed view. Follow-up runs exposed an incorrect CDP Shift modifier and a
-transient Windows lock during browser port publication. The harness now sends
-proper key events, observes the host after disposal, and waits within a bounded
-startup deadline for the published port file. A later menu/focus check exposed
-native disabling moving focus to the page body; submission now focuses the draft
-before disabling Play. No scenario was skipped. The final
-`node --test tests/browser/test_components.mjs` run passed 13 tests, with 0 failed,
-0 cancelled and 0 skipped. Both files also passed `node --check`. The handoff binds
-these results to the committed candidate; no independent qualification is claimed.
+The fixture uses in-memory atomic draft operations and controllable receipts.
+It covers unchanged CRLF/CR/LF drafts, actual edits, terminal newline/space
+submissions and late receipts after failed edits. It also checks explicit Play,
+held options, keyboard focus, revision-checked clearing and literal output.
+These callbacks do not establish an installed backend's support for draft
+clearing, terminal delivery or recipient admission. Persistence, real recipient
+acceptance, native steering/stop, mobile gestures, IME behavior, assistive
+technology and whole-app/browser/provider pairing require separate integration
+checks. There are no performance benchmark claims.
