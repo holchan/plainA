@@ -6,9 +6,9 @@ Referencing or inspecting a File never opens or copies its source bytes. Reading
 current content explicitly retains exact bytes; opening a capture uses those bytes
 even after the source changes or disappears.
 
-This is the storage module for runtime binding, not a second public runtime. The
-installed runtime/package pair, public receipts/change stream, browser actions and
-live provider workflow have not been qualified by this module's tests.
+This module supplies File storage for a runtime to call. Runtime command handling,
+receipts, change notifications and state updates remain the runtime's
+responsibility.
 
 ## Run the example
 
@@ -50,7 +50,7 @@ The File schema has its own version record and does not change SQLite
 | Python operation | Input and result |
 | --- | --- |
 | `handle(op, args, operation_id=command_id)` | Canonical arguments for `file.reference`, `file.create`, `source.capture`, or File `object.rename`; returns named public Refs. |
-| `read(request)` | Canonical `file_current` or `capture` ReadRequest; returns the pinned Observation shape. |
+| `read(request)` | Canonical `file_current` or `capture` ReadRequest; returns an Observation. |
 | `inspect(ref)` | `(revision, detached_body)` for one File or capture; runtime wraps this in its Snapshot with its own cursor. No source/body read. |
 | `retain(data, file=None, selection=None, parent=None, derived_from=())` | Internal exact-byte retention for bytes already consumed by runtime; returns a capture Ref without rereading a path. |
 | `recover()` | Complete pending File filesystem/metadata publication or raise with the journal preserved. Construction calls this too. |
@@ -95,8 +95,7 @@ The runtime translates it to Failure/rejected Receipt where no publication is
 pending. A `conflict` during pending publication requires reconciliation/recovery,
 not a false assertion that no physical effect occurred. SQLite errors remain
 visible exceptions with their original cause. No module method returns a public
-Receipt or claims a cursor. The runtime binding was proposed to the owning
-dispatcher; actual runtime pairing is still pending.
+Receipt or claims a cursor.
 
 ## Bytes, revisions and limits
 
@@ -189,8 +188,7 @@ Equal bytes alone are insufficient to identify an original. Do not delete a
 journal or recreate its source from retained bytes merely to bypass the fence.
 
 The filesystem operation and SQLite commit are **not** one atomic transaction.
-Process-exit tests cover before/after journal, physical publication and metadata
-commit. No receipt should announce acceptance before recovery completes. A crash
+No receipt should announce acceptance before recovery completes. A crash
 before journal creation, or after commit before stage cleanup, can leave an
 unregistered stage; it is preserved for inspection, not silently deleted. A
 different physical destination is never adopted merely because it has the same
@@ -202,31 +200,15 @@ claim of parent-directory fsync, filesystem/database power-loss atomicity,
 network-share/cloud-sync safety or multi-owner transactions. Corrupt journals,
 lost staging files or hostile filesystem edits can require manual recovery.
 
-## Verification boundary
+## Performance and compatibility limits
 
-Tests use real temporary UTF-8 files, native component-limit refusals and positive
-controls, missing stages and equal-byte foreign destinations, independent SQLite
-byte readback,
-fresh hidden child processes, process-exit barriers, an actual Windows deny-delete
-handle, same-size edits, and a positive-control SQLite writer lock. The exact
-expected Unicode/CRLF bytes and selections are independent literals. Damaged body
-tests deliberately remove SQL guards to check missing/corrupt retained evidence;
-normal operations keep those guards armed.
+Ordinary File operations access targeted records and bodies rather than
+deserializing or rewriting retained history. Reading, hashing and comparing a
+selected body still cost its size. SQLite B-tree/page/journal I/O and directory
+collision checks add filesystem work. There are no measured latency, memory-use
+or long-history scaling guarantees, and no lifetime retention quota is enforced
+by this module.
 
-Growth checks use 8/32/128 distinct 4 KiB bodies, independently verify retained
-totals of 32,768/131,072/524,288 bytes, and compare actual SELECT/fetched/bound/write
-counts for selected operations. They establish that ordinary work does not
-deserialize/rewrite retained history. Reading/hashing/comparing the selected body
-still costs its size. SQLite B-tree/page/journal I/O, directory collision checks,
-cold/warm latency, RSS, lifetime quotas and long transcript scaling are not measured
-or promised. No disk crawl, paid model or CAD operation is involved.
-
-The contract pin for records/operations is interface SHA256
-`e30c041e48703339a64c84fc817d5ed79d9ce14004eb0f98ff8e048f7c88dfa3`
-with contract delta
-`090e4ed934cc454c8b20855b354b989c73d6be51da2f40ce85f014a598d70704`.
-The targeted SQLite/content-addressed retention mechanism was studied from source
-correction `53560decfa91ea28d260cfd2fc17f1df65e2bee3`; experiment namespaces,
-whole-row state ownership and its byte-offset selector were not adopted. This
-module's tests do not establish public runtime/receipt/CAS integration, an installed
-plainA/plainO wheel pair, browser interaction or live-provider conformance.
+Compatibility with an installed plainA/plainO package pair and runtime
+receipt/change/state-CAS integration is not yet verified. Browser interaction and
+live-provider behavior are outside this module's scope.
