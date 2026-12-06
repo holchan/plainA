@@ -1,0 +1,237 @@
+"""Targeted SQLite persistence and an exclusive foreground workspace host.
+
+Transactions contain local records only. Runtime input resolution, source reads,
+module loading and leaf calls must finish outside these writer transactions.
+"""
+
+from contextlib import closing, contextmanager
+import hashlib
+import os
+from pathlib import Path
+import sqlite3
+import uuid
+
+from .api import ApiError, decode, encode
+
+
+def identity(prefix):
+    return f"{prefix}-{uuid.uuid4().hex}"
+
+
+def digest(value):
+    return hashlib.sha256(encode(value)).hexdigest()
+
+
+class Workspace:
+    def __init__(self, path):
+        self.path = Path(path).resolve()
+        directory = self.path / ".plaina"
+        directory.mkdir(parents=True, exist_ok=True)
+        self.database = directory / "workspace.sqlite3"
+        self._lock = (directory / "host.lock").open("a+b")
+        self._closed = False
+        try:
+            self._acquire()
+            self._initialize()
+        except BaseException:
+            self._lock.close()
+            raise
+
+    def _acquire(self):
+        # OS ownership disappears on process exit; stale PID files are not leases.
+        self._lock.seek(0, os.SEEK_END)
+        if self._lock.tell() == 0:
+            self._lock.write(b"0")
+            self._lock.flush()
+        self._lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self._lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ApiError("conflict", "Workspace already has a foreground host") from None
+
+    def _connect(self):
+        if self._closed:
+            raise ApiError("interrupted", "Workspace is closed")
+        connection = sqlite3.connect(self.database, timeout=5, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA synchronous=FULL")
+        return connection
+
+    def _initialize(self):
+        with closing(self._connect()) as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, 1):
+                raise ApiError("invalid_version", "Unsupported workspace format")
+            if version == 0 and connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchone() is not None:
+                raise ApiError("invalid_version", "Unversioned workspace records require their original reader")
+            connection.executescript("""
+                CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS objects(
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL,
+                    revision TEXT NOT NULL, body BLOB NOT NULL);
+                CREATE TABLE IF NOT EXISTS cells(
+                    object_id TEXT NOT NULL REFERENCES objects(id), kind TEXT NOT NULL,
+                    revision TEXT NOT NULL, body BLOB NOT NULL,
+                    PRIMARY KEY(object_id, kind));
+                CREATE TABLE IF NOT EXISTS revisions(
+                    object_id TEXT NOT NULL, kind TEXT NOT NULL,
+                    revision TEXT NOT NULL, body BLOB NOT NULL,
+                    PRIMARY KEY(object_id, kind, revision));
+                CREATE TABLE IF NOT EXISTS receipts(
+                    id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, body BLOB NOT NULL);
+                CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS events(
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, object_id TEXT NOT NULL,
+                    revision TEXT NOT NULL, kind TEXT NOT NULL, command_id TEXT);
+                CREATE TABLE IF NOT EXISTS code(
+                    sha256 TEXT NOT NULL, artifact TEXT NOT NULL, source BLOB NOT NULL,
+                    PRIMARY KEY(sha256, artifact));
+                CREATE TABLE IF NOT EXISTS executions(
+                    id TEXT PRIMARY KEY REFERENCES objects(id), root TEXT NOT NULL,
+                    depth INTEGER NOT NULL, descendants INTEGER NOT NULL DEFAULT 0,
+                    retained_bytes INTEGER NOT NULL DEFAULT 0, deadline REAL NOT NULL,
+                    limits BLOB NOT NULL);
+                CREATE TABLE IF NOT EXISTS slots(
+                    parent TEXT NOT NULL, edge TEXT NOT NULL, iteration INTEGER NOT NULL,
+                    child TEXT NOT NULL UNIQUE REFERENCES objects(id),
+                    PRIMARY KEY(parent, edge, iteration));
+                PRAGMA user_version=1;
+            """)
+            connection.execute("INSERT OR IGNORE INTO meta VALUES('workspace', ?)",
+                               (identity("workspace"),))
+            self.id = connection.execute("SELECT value FROM meta WHERE key='workspace'").fetchone()[0]
+        with self.write() as connection:
+            unfinished = connection.execute(
+                "SELECT objects.* FROM objects JOIN executions ON objects.id=executions.id"
+            ).fetchall()
+            for row in unfinished:
+                body = decode(row["body"])
+                if body["status"] not in ("accepted", "running"):
+                    continue
+                # Never replay or turn possible dispatch into definite failure.
+                unknown = body["dispatch"] == "unknown"
+                body.update(status="interrupted", outputs=None, error={
+                    "code": "dispatch_unknown" if unknown else "interrupted",
+                    "message": "Foreground host ended before terminal publication",
+                    "refs": [self.ref(row["id"])], "evidence": []})
+                self.put(connection, row["id"], "execution", body)
+
+    def ref(self, object_id):
+        return {"workspace": self.id, "object": object_id}
+
+    def object_id(self, ref):
+        from .api import validate_record
+        validate_record("Ref", ref)
+        if ref["workspace"] != self.id:
+            raise ApiError("missing_reference", "Reference belongs to another workspace", [ref])
+        return ref["object"]
+
+    @contextmanager
+    def read(self):
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN")
+            yield connection
+            connection.commit()
+        finally:
+            connection.close()
+
+    @contextmanager
+    def write(self):
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            yield connection
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def get(self, connection, ref, kind=None):
+        object_id = self.object_id(ref)
+        row = connection.execute("SELECT * FROM objects WHERE id=?", (object_id,)).fetchone()
+        if row is None or (kind is not None and row["kind"] != kind):
+            raise ApiError("missing_reference", "Object is missing or has a different kind", [ref])
+        return {"ref": ref, "kind": row["kind"], "revision": row["revision"],
+                "body": decode(row["body"])}
+
+    def cell(self, connection, ref, kind):
+        self.get(connection, ref, "instance")
+        row = connection.execute("SELECT revision,body FROM cells WHERE object_id=? AND kind=?",
+                                 (ref["object"], kind)).fetchone()
+        if row is None:
+            raise ApiError("missing_reference", "Requested cell is absent", [ref])
+        return row["revision"], decode(row["body"])
+
+    def put(self, connection, object_id, kind, body, command_id=None, revision=None):
+        revision = revision or identity("revision")
+        encoded = encode(body)
+        connection.execute("INSERT INTO objects VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                           "revision=excluded.revision, body=excluded.body",
+                           (object_id, kind, revision, encoded))
+        self._history(connection, object_id, kind, revision, encoded, command_id)
+        return revision
+
+    def put_cell(self, connection, ref, kind, body, command_id=None, revision=None):
+        revision = revision or identity(kind)
+        encoded = encode(body)
+        connection.execute("INSERT INTO cells VALUES(?,?,?,?) ON CONFLICT(object_id,kind) "
+                           "DO UPDATE SET revision=excluded.revision,body=excluded.body",
+                           (ref["object"], kind, revision, encoded))
+        self._history(connection, ref["object"], kind, revision, encoded, command_id)
+        return revision
+
+    def _history(self, connection, object_id, kind, revision, encoded, command_id):
+        connection.execute("INSERT INTO revisions VALUES(?,?,?,?)",
+                           (object_id, kind, revision, encoded))
+        connection.execute("INSERT INTO events(object_id,revision,kind,command_id) VALUES(?,?,?,?)",
+                           (object_id, revision, kind, command_id))
+
+    def cursor(self, connection):
+        seq = connection.execute("SELECT coalesce(max(seq),0) FROM events").fetchone()[0]
+        return f"{self.id}:{seq}"
+
+    def prior_receipt(self, connection, command):
+        reserved = connection.execute("SELECT fingerprint FROM commands WHERE id=?",
+                                      (command["id"],)).fetchone()
+        if reserved is not None and reserved["fingerprint"] != digest(command):
+            raise ApiError("command_conflict", "Command id already belongs to a different request")
+        row = connection.execute("SELECT fingerprint,body FROM receipts WHERE id=?",
+                                 (command["id"],)).fetchone()
+        if row is None:
+            return None
+        if row["fingerprint"] != digest(command):
+            raise ApiError("command_conflict", "Command id already belongs to a different request")
+        return decode(row["body"])
+
+    def save_receipt(self, connection, command, refs, error=None):
+        receipt = {"command_id": command["id"],
+                   "disposition": "accepted" if error is None else "rejected", "refs": refs,
+                   "cursor": self.cursor(connection), "error": error}
+        connection.execute("INSERT INTO receipts VALUES(?,?,?)",
+                           (command["id"], digest(command), encode(receipt)))
+        return receipt
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self._lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(self._lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(self._lock.fileno(), fcntl.LOCK_UN)
+        self._lock.close()
