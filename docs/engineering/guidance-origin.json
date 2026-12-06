@@ -1,0 +1,39 @@
+{
+  "schema": "plain/engineering-guidance/1",
+  "status": "initial operational guidance snapshot; detailed independent review is pending",
+  "source_packet": "C:\\PlainEDA_Engineering\\design\\plainA",
+  "package_manifest_sha256": "9cd01d1a4013ed08813196ed5bcd3bfcda7ed54a49c40618b0689cf3de1db261",
+  "files": [
+    {
+      "path": "docs/engineering/philosophy.md",
+      "source": "C:\\PlainEDA_Engineering\\design\\plainA\\working-guidance\\philosophy.md",
+      "sha256": "610c9f4908eab52d1aa41fc8bd6ff55b8515c9e5d2094c22ab0a13d888c2e6f9"
+    },
+    {
+      "path": "docs/engineering/code-standards.md",
+      "source": "C:\\PlainEDA_Engineering\\design\\plainA\\standards\\code-standards.md",
+      "sha256": "1c553705e010ff4c979a1b66526e71d890cc57e43845f9ae52a7ebd60b6c463f"
+    },
+    {
+      "path": "docs/engineering/test-standards.md",
+      "source": "C:\\PlainEDA_Engineering\\design\\plainA\\standards\\test-standards.md",
+      "sha256": "adb26fe68738939405c131f131cfb65046a41fc313a94924f6791f4019fad7be"
+    },
+    {
+      "path": "docs/engineering/documentation-standards.md",
+      "source": "C:\\PlainEDA_Engineering\\design\\plainA\\standards\\documentation-standards.md",
+      "sha256": "fc676b93436723b1177468441b1964f897b57f6514bbd8dc57a29b1c520e4e6c"
+    },
+    {
+      "path": "docs/engineering/git-standards.md",
+      "source": "C:\\PlainEDA_Engineering\\design\\plainA\\working-guidance\\git-standards.md",
+      "sha256": "ac88196eb276d86b53d96354757121cca784117043c7c4c93f6a2b86e8470d78"
+    },
+    {
+      "path": "docs/engineering/collaboration.md",
+      "source": "C:\\PlainEDA_Engineering\\design\\plainA\\working-guidance\\collaboration.md",
+      "sha256": "baa23c965348ba506e01e999989200c78f6a1c7a0e73487ae92e316df19d64ab"
+    }
+  ],
+  "update_policy": "Source proposals are reviewed and deliberately adopted as tracked product changes. Do not silently rewrite active-task instructions or treat this snapshot as runtime dependency on Engineering."
+}
