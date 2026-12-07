@@ -47,6 +47,14 @@ class MemorySources:
         return digest, {"kind": "capture", "sha256": digest, "encoding": "utf-8",
                         "selection": None}
 
+    def verify_capture_text(self, ref, text):
+        if ref["workspace"] != self.workspace:
+            raise ApiError("missing_reference", "Foreign capture", [ref])
+        if ref["object"] not in self.data:
+            raise ApiError("capture_missing", "Missing capture", [ref])
+        if self.data[ref["object"]].decode("utf-8") != text:
+            raise ApiError("integrity_error", "Text differs from capture", [ref])
+
 
 def port(key, direction="out", schema=TEXT, many=False, action=False):
     return {"id": key, "direction": direction, "type": {"type": "null"} if action else schema,
@@ -183,6 +191,50 @@ with open_workspace(workspace) as runtime:
     assert process.returncode == 0, process.stderr
     reopened = [json.loads(line) for line in process.stdout.splitlines()]
     assert reopened == [observation, body, result, result]
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("selected", [False, True])
+def test_python_capture_refuses_same_length_substitution(tmp_path, monkeypatch, warm, selected):
+    from contextlib import closing
+
+    with open_workspace(tmp_path / "w") as runtime:
+        root = page(runtime)
+        body, expected = selected_python(runtime, root)
+        code = body["implementation"]["code"]
+        if not selected:
+            whole = command(runtime, "file.create", {"owner": root, "relative_path": "whole.py",
+                "content": expected["value"]["value"], "encoding": "utf-8", "immutable": True})
+            code["source"] = whole["refs"]["capture"]
+        genuine = runtime.sources.read({"kind": "capture", "capture": code["source"]})
+        substitute = genuine["value"]["value"].replace('"range"', '"other"')
+        assert len(substitute) == len(genuine["value"]["value"])
+        code["sha256"] = hashlib.sha256(substitute.encode("utf-8")).hexdigest()
+        if warm:
+            # Populate the very cache key the faulty declaration would reuse.
+            leaf = definition(runtime, runtime.sources, substitute, body["ports"],
+                              "explicit", ["local_read"])
+            node = edit(runtime, root, [add("other", leaf)])["refs"]["other"]
+            assert saved(runtime, submit(runtime, node, "warm"))["value"]["value"] == "other"
+        with closing(sqlite3.connect(runtime.workspace.database)) as db:
+            before_definitions = db.execute("SELECT id FROM objects WHERE kind='definition'").fetchall()
+            before_code = db.execute("SELECT * FROM code").fetchall()
+        original_read = runtime.sources.read
+
+        def faulty_read(request):
+            observation = original_read(request)
+            observation["value"]["value"] = substitute
+            return observation
+
+        with monkeypatch.context() as fault:
+            fault.setattr(runtime.sources, "read", faulty_read)
+            receipt = runtime.invoke({"id": "substituted", "op": "definition.put", "args": {"body": body}})
+        assert receipt["disposition"] == "rejected", receipt
+        assert receipt["error"]["code"] == "integrity_error", receipt
+        assert runtime.sources.read({"kind": "capture", "capture": code["source"]}) == genuine
+        with closing(sqlite3.connect(runtime.workspace.database)) as db:
+            assert db.execute("SELECT id FROM objects WHERE kind='definition'").fetchall() == before_definitions
+            assert db.execute("SELECT * FROM code").fetchall() == before_code
 
 
 @pytest.mark.parametrize("warm", [False, True])
@@ -855,6 +907,119 @@ def test_conditional_gate_state_change_rejects_before_root_acceptance(tmp_path, 
             assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 0
         assert not sink.exists()
         assert runtime.invoke(request) == receipt
+
+
+@pytest.mark.parametrize("mode", ["binding", "route", "route_no_inputs"])
+@pytest.mark.parametrize("changed", ["selected", "excluded", "unrelated", "none"])
+def test_child_admission_rechecks_selectors_and_retains_route_sources(tmp_path, monkeypatch, mode, changed):
+    import threading
+    import types
+    import uuid
+    from contextlib import closing
+
+    entered, release = threading.Event(), threading.Event()
+    boundary = types.ModuleType("child_admission_boundary")
+
+    def pause():
+        entered.set()
+        assert release.wait(10)
+
+    boundary.pause = pause
+    monkeypatch.setitem(sys.modules, boundary.__name__, boundary)
+    # The no-input case pauses in admission's gate read, after route discovery.
+    pause_code = ('    global calls\n    calls += 1\n    if calls == 2:\n        pause()\n'
+                  if mode == "route_no_inputs" else '    pause()\n')
+    payload_source = ('from child_admission_boundary import pause\ncalls = 0\n'
+        'def execute(context, inputs):\n' + pause_code +
+        '    return {"value":{"kind":"text","value":"ALLOW"}}\n# ' + uuid.uuid4().hex)
+    sink = tmp_path / "effects.txt"
+    workspace = tmp_path / "w"
+    with open_workspace(workspace) as runtime:
+        fixture, _ = conditional_sink(runtime, sink, separate_selector=True,
+            left_source=payload_source if mode != "route" else None)
+        selection = runtime.inspect(fixture["selection"])["body"]["definition"]
+        output = runtime.inspect(fixture["sink"])["body"]["definition"]
+        selector_ref = runtime.inspect(fixture["selection"])["body"]["children"]["choice"]
+        selector = runtime.inspect(selector_ref)["body"]["definition"]
+        declared_children = [add("selection", selection)["child"],
+            add("sink", output, {"sink": str(sink)})["child"], add("unrelated", selector)["child"]]
+        bindings = [binding(("selection", "value"), ("sink", "input"))["binding"]]
+        if mode == "route":
+            payload = definition(runtime, runtime.sources, payload_source, [port("value")], "read", ["local_read"])
+            declared_children.append(add("payload", payload)["child"])
+            bindings = [binding(("payload", "value"), ("sink", "input"))["binding"]]
+        elif mode == "route_no_inputs":
+            output = definition(runtime, runtime.sources, '''
+from pathlib import Path
+def execute(context, inputs):
+    settings = context.runtime.inspect(context.instance)["body"]["settings"]
+    with Path(settings["sink"]).open("a", encoding="utf-8") as stream:
+        stream.write("ALLOW\\n")
+    return {"value":{"kind":"text","value":"ALLOW"}}
+''', [port("run", "in", action=True), port("value")], "explicit", ["local_commit"])
+            declared_children[1] = add("sink", output, {"sink": str(sink)})["child"]
+            bindings = []
+        composition = put(runtime, {"ports": [port("run", "in", action=True), port("value")],
+            "defaults": {}, "state": EMPTY_STATE,
+            "execution": {"behavior": "explicit", "effects": ["local_read", "local_commit"]},
+            "implementation": {"kind": "composition", "children": declared_children, "bindings": bindings,
+                "actions": [{"edge": "write", "source": {"child": "$entry", "port": "run"},
+                    "target": {"child": "sink", "port": "run"}, "gate": None if mode == "binding" else {
+                        "source": {"child": "selection", "port": "value"}, "equals": "ALLOW"}}],
+                "exposed": {"value": [{"source": {"child": "sink", "port": "value"},
+                    "read": "result", "gate": None}]}}})
+        node = edit(runtime, page(runtime), [add("guarded", composition)])["refs"]["guarded"]
+        children = runtime.inspect(node)["body"]["children"]
+        selectors = runtime.inspect(children["selection"])["body"]["children"]
+        governing = [selectors["choice"], selectors["excluded_choice"]]
+        expected_sources = [{"kind": "state", "ref": ref, "revision": "s0"} for ref in governing]
+        expected_sources += [{"kind": "definition", **runtime.inspect(ref)["body"]["definition"]}
+                             for ref in [children["selection"], *governing]]
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(submit, runtime, node, "guarded-play")
+            try:
+                assert entered.wait(10)
+                with closing(sqlite3.connect(runtime.workspace.database)) as db:
+                    assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 1
+                    assert db.execute("SELECT count(*) FROM slots").fetchone()[0] == 0
+                assert not sink.exists()
+                if changed != "none":
+                    target = {"selected": governing[0], "excluded": governing[1],
+                              "unrelated": children["unrelated"]}[changed]
+                    command(runtime, "state.compare_set", {"instance": target,
+                        "expected_revision": "s0", "value": {"choice": "right"}})
+                    assert runtime.read({"kind": "state_current", "instance": target})["sources"][0]["revision"] != "s0"
+            finally:
+                release.set()
+            receipt = future.result(timeout=10)
+        execution = runtime.inspect(receipt["refs"]["execution"])["body"]
+        refused = changed in ("selected", "excluded")
+        with closing(sqlite3.connect(runtime.workspace.database)) as db:
+            assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == (1 if refused else 2)
+            slots = db.execute("SELECT child FROM slots").fetchall()
+        if refused:
+            assert slots == []
+            assert execution["status"] == "failed" and execution["error"]["code"] == "conflict"
+            assert not sink.exists()
+        else:
+            assert execution["status"] == "succeeded"
+            assert sink.read_bytes() == b"ALLOW" + os.linesep.encode("ascii")
+            child = runtime.inspect(runtime.workspace.ref(slots[0][0]))["body"]
+            observations = [saved(runtime, receipt), child["outputs"]["value"]]
+            if mode != "route_no_inputs":
+                observations.append(child["inputs"]["input"])
+            else:
+                assert child["inputs"] == {}
+            for observation in observations:
+                for source in expected_sources:
+                    assert observation["sources"].count(source) == 1
+        assert submit(runtime, node, "guarded-play") == receipt
+    with open_workspace(workspace) as runtime:
+        assert runtime.inspect(receipt["refs"]["execution"])["body"] == execution
+        assert submit(runtime, node, "guarded-play") == receipt
+        assert sink.exists() == (not refused)
+        if not refused:
+            assert sink.read_bytes() == b"ALLOW" + os.linesep.encode("ascii")
 
 
 def test_retained_input_admission_stops_before_leaf(tmp_path):

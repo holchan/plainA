@@ -21,6 +21,7 @@ _LOCAL_OPS = ("definition.put", "composition.create", "graph.edit", "state.compa
               "object.rename", "execution.submit")
 _FILE_OPS = ("file.reference", "file.create", "source.capture")
 _BEHAVIOR = ContextVar("plaina_behavior", default=None)
+_STATE_READS = ContextVar("plaina_state_reads", default=None)
 
 
 @contextmanager
@@ -30,6 +31,17 @@ def _behavior(value):
         yield
     finally:
         _BEHAVIOR.reset(token)
+
+
+@contextmanager
+def _observe_state(sources):
+    # Nested public evaluations belong to the enclosing resolution boundary.
+    active = _STATE_READS.get()
+    token = _STATE_READS.set(sources if active is None else active)
+    try:
+        yield
+    finally:
+        _STATE_READS.reset(token)
 
 
 @dataclass(frozen=True)
@@ -43,8 +55,8 @@ class Context:
 class Runtime:
     def __init__(self, workspace, *, sources=None):
         self.workspace = workspace
-        # An optional operation port uses exactly the public File request shapes.
-        # There is no alternate File implementation in this module.
+        # File operations use public request shapes; source admission also needs
+        # retained-text authority. FileStore owns both checks and storage.
         self.sources = sources
         if sources is None and importlib.util.find_spec("plaina.sources") is not None:
             from .sources import FileStore
@@ -133,8 +145,10 @@ class Runtime:
             with self.workspace.read() as connection:
                 if kind == "state_current":
                     revision, state = self.workspace.cell(connection, request["instance"], "state")
-                    return {"value": {"kind": "json", "value": state}, "sources": [
-                        {"kind": "state", "ref": request["instance"], "revision": revision}]}
+                    source = {"kind": "state", "ref": request["instance"], "revision": revision}
+                    if _STATE_READS.get() is not None:
+                        _STATE_READS.get().append(detached(source))
+                    return {"value": {"kind": "json", "value": state}, "sources": [source]}
                 execution = self.workspace.get(connection, request["execution"], "execution")["body"]
                 if execution["status"] in ("accepted", "running"):
                     raise ApiError("not_terminal", "Execution has no terminal result", [request["execution"]])
@@ -262,8 +276,9 @@ class Runtime:
     def _stage_definition(self, body):
         """Retain executable UTF-8 bytes after verifying their capture provenance.
 
-        Code.sha256 addresses the returned text. For a selected capture, its
+        Code.sha256 addresses the executable text. For a selected capture, its
         separate digest addresses the containing bytes; selection uses code points.
+        File authority verifies the exact text independently of the observation.
         """
         with self.workspace.read() as connection:
             validate_definition(body, lambda ref: self._definition(connection, ref))
@@ -303,6 +318,7 @@ class Runtime:
                 raise ApiError("integrity_error", "Python capture digest differs")
         elif selection["end"] - selection["start"] != len(observation["value"]["value"]):
             raise ApiError("integrity_error", "Python source length differs from its capture selection")
+        self._source_call("verify_capture_text", code["source"], observation["value"]["value"])
         if implementation["kind"] == "repeat":
             if code["entrypoint"] != "repeat" or source != Path(__file__).read_bytes():
                 raise ApiError("invalid_declaration", "Repeat must identify this native implementation")
@@ -616,17 +632,20 @@ class Runtime:
         with self.workspace.read() as connection:
             ancestors = self._check_child(connection, args, nodes)
             self._admit(connection, ancestors, 0)
+        gates = []
+        evaluation = Evaluation(self, nodes, parent_ref)
         if parent_ref is not None:
             parent = ancestors[0][1]
             parent_node = nodes[parent["target"]["node"]["object"]]
             implementation = parent_node["definition"]["implementation"]
             if implementation["kind"] == "composition":
                 route = next(route for route in implementation["actions"] if route["edge"] == args["parent"]["edge"])
-                if not Evaluation(self, nodes, parent_ref).gate(route["gate"]):
+                if not evaluation.gate(route["gate"], observations=gates):
                     raise ApiError("invalid_child", "Child route gate is not selected")
-        evaluation = Evaluation(self, nodes, parent_ref)
+        gate_sources = _sources(gates)
         inputs = evaluation.inputs(args["target"]["node"], args["inputs"])
         for observation in inputs.values():
+            observation["sources"] = _sources([observation, {"sources": gate_sources}])
             if observation["value"]["kind"] != "text" or self.sources is None:
                 continue
             capture = self._source_call("retain", observation["value"]["value"].encode("utf-8"),
@@ -634,6 +653,8 @@ class Runtime:
             captured = self._source_call("read", {"kind": "capture", "capture": capture})
             observation["sources"] = _sources([observation, captured])
         size = len(encode(inputs))
+        if gate_sources and not inputs:
+            size += len(encode(gate_sources))
         execution_ref = self.workspace.ref(identity("execution"))
         with self.workspace.write() as connection:
             prior = self.workspace.prior_receipt(connection, command)
@@ -641,6 +662,15 @@ class Runtime:
                 return prior
             ancestors = self._check_child(connection, args, nodes)
             self._admit(connection, ancestors, size)
+            # Saved child results retain historical state provenance. Only fresh
+            # state reads govern child admission; root provenance checks stay intact.
+            # Definition sources still name immutable records in the pinned closure.
+            for source in _sources([*inputs.values(), *gates, {"sources": evaluation.state_sources}]):
+                if source["kind"] == "state" and (parent_ref is None or source in evaluation.state_sources):
+                    revision, _ = self.workspace.cell(connection, source["ref"], "state")
+                    self._equal_revision(revision, source["revision"])
+                elif source["kind"] == "definition":
+                    self._definition(connection, {"ref": source["ref"], "revision": source["revision"]})
             closure = self.workspace.ref(identity("closure"))
             if parent_ref is None:
                 # Resolution and File retention may allow concurrent edits. Check
@@ -649,11 +679,6 @@ class Runtime:
                     current = self.workspace.get(connection, captured["ref"], "instance")["body"]
                     if current["definition"] != captured["instance"]["definition"]:
                         raise ApiError("conflict", "Definition changed during input resolution", [captured["ref"]])
-                for observation in inputs.values():
-                    for source in observation["sources"]:
-                        if source["kind"] == "state":
-                            revision, _ = self.workspace.cell(connection, source["ref"], "state")
-                            self._equal_revision(revision, source["revision"])
                 # Capture immutable code/topology; state is deliberately read at use.
                 self.workspace.put(connection, closure["object"], "closure", {"kind": "closure", "nodes": nodes}, command["id"])
             else:
@@ -687,7 +712,7 @@ class Runtime:
                 connection.execute("UPDATE executions SET descendants=descendants+1,retained_bytes=retained_bytes+? WHERE id=?",
                                    (size, ref["object"]))
             receipt = self.workspace.save_receipt(connection, command, {"execution": execution_ref})
-        self._run(execution_ref, nodes)
+        self._run(execution_ref, nodes, gate_sources)
         return receipt
 
     def _publish(self, ref, changes):
@@ -697,7 +722,7 @@ class Runtime:
             validate_record("Execution", execution)
             self.workspace.put(connection, ref["object"], "execution", execution, execution["command_id"])
 
-    def _run(self, ref, nodes):
+    def _run(self, ref, nodes, gate_sources=()):
         execution = self._execution(ref)
         node = nodes[execution["target"]["node"]["object"]]
         implementation = node["definition"]["implementation"]
@@ -719,6 +744,9 @@ class Runtime:
                 if dispatched:
                     self._publish(ref, {"dispatch": "observed"})
             observations = self._outputs(node, outputs, execution["inputs"])
+            # A gated action with no value inputs still retains its route sources.
+            for observation in observations.values():
+                observation["sources"] = _sources([observation, {"sources": gate_sources}])
             self._retain_outputs(ref, observations)
             self._publish(ref, {"status": "succeeded", "outputs": observations})
         except Exception as exception:
@@ -873,6 +901,7 @@ class Evaluation:
         self.memo = {}
         self.active = set()
         self.visited = set()
+        self.state_sources = []
         self.frame_execution = None if frame is None else runtime._execution(frame)
         self.retained_bytes = 0
         self.deadline = runtime._clock() + LIMITS["deadline_ms"] / 1000
@@ -1062,7 +1091,7 @@ class Evaluation:
                 elif implementation["kind"] == "python":
                     inputs = self.inputs(ref)
                     function = self.runtime._leaf(implementation["code"])
-                    with _behavior(node["definition"]["execution"]["behavior"]):
+                    with _behavior(node["definition"]["execution"]["behavior"]), _observe_state(self.state_sources):
                         outputs = function(Context(self.runtime, ref, self.frame, node["instance"]["definition"]), inputs)
                     self.memo[ref["object"]] = self.runtime._outputs(node, outputs, inputs)
                 else:
