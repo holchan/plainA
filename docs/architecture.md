@@ -1,11 +1,35 @@
 # plainA boundaries
 
-Status: initial source-grounded boundary; detailed interfaces and hypotheses are under active design and prototype review.
+The current package provides three pure Python operations in `plaina.text`:
+`text`, `join` and `template`. They preserve a supplied string, join ordered
+strings and substitute named text values. Applications can call and compose them
+directly; see [development](development.md) for installation, signatures, errors
+and runnable examples.
 
-plainA provides generic node definitions, composition, values/references, activation, workspace persistence, resource/process operations and composable presentation. It must remain useful without plainO and must not import a private plainO subsystem.
+## Package and state ownership
 
-The user selected two source repositories. Cross-repository compatibility must be explicit and tested against the intended provider/consumer revisions. No circular imports or private checkout-path dependency. Source layout, schema details, Python/native host division and selected dependency tooling are not frozen by this bootstrap.
+plainA requires CPython 3.13 or later and has no runtime dependencies. It does not
+import or require plainO. The Python functions have no mutable module state, file
+access, provider calls or implicit input resolution. The caller supplies resolved
+strings and owns drafts, storage and delivery. Calls return strings or raise
+validation errors; they do not create activations or capture source revisions.
 
-The ordinary user receives a ready-to-use presentation; advanced users can inspect/change real nested compositions. File/version/environment/Git/library/UI capabilities remain available through normal nodes. Small dependable native/OS/transaction leaves identify their real implementation boundaries.
+The wheel contains the runtime package. The source distribution also includes
+public guides, examples and tests, so it can be used to edit the Python leaves
+and rebuild a wheel. Direct Python composition is the available extension path;
+there is no node registration API or execution-context adapter in this package.
 
-An initial working slice must demonstrate actual behavior, meaningful tests and a maintained usage example. This document is not a claim that a canvas or harness already exists.
+## Workspace direction and current limits
+
+plainA is intended to provide node definitions, composition, values/references,
+activation, workspace persistence, resource/process operations and composable
+presentation. That workspace is not implemented here: there is no canvas, graph
+Play, autosave, persisted instance state, source-revision capture or conversational
+harness. The Text functions alone do not supply these capabilities.
+
+In the node model, authored definitions, mutable instance state and an activation's
+captured inputs and implementation revision have distinct roles. The
+[definition boundary](development.md#definition-boundary-and-current-limits)
+describes the intended pure-leaf declarations and the missing registry binding.
+plainO is intended to consume public plainA operations as a separate package;
+compatibility with a plainO harness is not established by direct Text calls.
