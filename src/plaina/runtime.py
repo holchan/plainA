@@ -996,14 +996,17 @@ class Evaluation:
         return self.runtime._require(self.runtime.read({"kind": "execution_output",
             "execution": matches[0], "port": endpoint["port"]}))
 
-    def gate(self, gate, owner=None):
+    def gate(self, gate, owner=None, *, observations=None):
         if gate is None:
             return True
         if owner is None:
             if self.frame_execution is None:
                 raise ApiError("activation_required", "Gate requires its owning composition")
             owner = self.nodes[self.frame_execution["target"]["node"]["object"]]
-        return self.endpoint(owner, gate["source"], "current")["value"]["value"] == gate["equals"]
+        observation = self.endpoint(owner, gate["source"], "current")
+        if observations is not None:
+            observations.append(observation)
+        return observation["value"]["value"] == gate["equals"]
 
     def output(self, ref, key):
         if self.runtime._clock() >= self.deadline:
@@ -1027,11 +1030,15 @@ class Evaluation:
                     for output_key, entries in implementation["exposed"].items():
                         if ports(node["definition"])[output_key]["direction"] != "out":
                             continue
-                        selected = [entry for entry in entries if self.gate(entry["gate"], node)]
+                        gates = []
+                        selected = [entry for entry in entries if self.gate(entry["gate"], node, observations=gates)]
                         if len(selected) != 1:
                             raise ApiError("invalid_result", "Exposed output must select one source")
                         entry = selected[0]
-                        outputs[output_key] = self.endpoint(node, entry["source"], entry["read"])
+                        observation = self.endpoint(node, entry["source"], entry["read"])
+                        # Excluded branches also depend on their gate's observed state.
+                        observation["sources"] = _sources([observation, *gates])
+                        outputs[output_key] = observation
                     self.memo[ref["object"]] = self.runtime._outputs(node, outputs, {})
                 elif implementation["kind"] == "python":
                     inputs = self.inputs(ref)

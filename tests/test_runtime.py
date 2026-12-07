@@ -540,6 +540,131 @@ def test_current_conditional_outputs_resolve_in_owning_composition(tmp_path, cho
             assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 0
 
 
+def conditional_sink(runtime, sink, *, choice="left", separate_selector=False, left_source=None):
+    sources = runtime.sources
+    selector = definition(runtime, sources, '''
+def execute(context, inputs):
+    observed = context.runtime.read({"kind":"state_current", "instance":context.instance})
+    return {"value":{"value":{"kind":"text", "value":observed["value"]["value"]["choice"]},
+                     "sources":observed["sources"]}}
+''', [port("value")], state={"schema": {"type": "object", "required": ["choice"],
+        "properties": {"choice": {"type": "string"}}, "additionalProperties": False},
+        "initial": {"choice": choice}})
+    leaves = {"choice": selector}
+    if separate_selector:
+        leaves["excluded_choice"] = selector
+    for key, value in (("left", "ALLOW"), ("right", "DENY")):
+        source = left_source if key == "left" else None
+        source = source or ('def execute(context, inputs): return {"value":{"kind":"text","value":' + repr(value) + '}}')
+        leaves[key] = definition(runtime, sources, source, [port("value")], "read", ["local_read"])
+    selection = put(runtime, {"ports": [port("value")], "defaults": {}, "state": EMPTY_STATE,
+        "execution": {"behavior": "read", "effects": ["local_read"]}, "implementation": {
+            "kind": "composition", "children": [add(key, leaf)["child"] for key, leaf in leaves.items()],
+            "actions": [], "bindings": [], "exposed": {"value": [
+                {"source": {"child": key, "port": "value"}, "read": "current", "gate": {
+                    "source": {"child": "excluded_choice" if separate_selector and key == "right" else "choice",
+                               "port": "value"}, "equals": key}} for key in ("left", "right")]}}})
+    output = definition(runtime, sources, '''
+from pathlib import Path
+def execute(context, inputs):
+    sink = context.runtime.inspect(context.instance)["body"]["settings"]["sink"]
+    with Path(sink).open("a", encoding="utf-8") as stream:
+        stream.write(inputs["input"]["value"]["value"] + "\\n")
+    return {"value":inputs["input"]}
+''', [port("run", "in", action=True), port("input", "in"), port("value")], "explicit", ["local_commit"])
+    refs = edit(runtime, page(runtime), [add("selection", selection), add("sink", output, {"sink": str(sink)}),
+        binding(("selection", "value"), ("sink", "input"))])["refs"]
+    children = runtime.inspect(refs["selection"])["body"]["children"]
+    selectors = [children[key] for key in ("choice", "excluded_choice") if key in children]
+    return refs, selectors
+
+
+@pytest.mark.parametrize("separate_selector, choice, expected", [
+    (False, "left", "ALLOW"), (False, "right", "DENY"), (True, "left", "ALLOW")])
+def test_conditional_preview_and_saved_input_retain_gate_sources(tmp_path, separate_selector, choice, expected):
+    from contextlib import closing
+    from plaina.sources import FileStore
+
+    sink = tmp_path / "effects.txt"
+    workspace = tmp_path / "w"
+    with open_workspace(workspace) as runtime:
+        assert isinstance(runtime.sources, FileStore)
+        refs, selectors = conditional_sink(runtime, sink, choice=choice, separate_selector=separate_selector)
+        expected_sources = []
+        for selector in selectors:
+            captured = runtime.inspect(selector)["body"]
+            assert captured["state_revision"] == "s0"
+            expected_sources.extend([
+                {"kind": "state", "ref": selector, "revision": "s0"},
+                {"kind": "definition", **captured["definition"]}])
+        preview = runtime.evaluate({"node": refs["selection"], "port": "value"})
+        assert preview["value"] == {"kind": "text", "value": expected}
+        assert not sink.exists()
+        with closing(sqlite3.connect(runtime.workspace.database)) as db:
+            assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 0
+        receipt = submit(runtime, refs["sink"], "selected-state")
+        execution = runtime.inspect(receipt["refs"]["execution"])["body"]
+        assert execution["status"] == "succeeded"
+        consumed = execution["inputs"]["input"]
+        assert consumed["value"] == preview["value"]
+        for observation in (preview, consumed, saved(runtime, receipt)):
+            for source in expected_sources:
+                assert observation["sources"].count(source) == 1
+        assert sink.read_text() == expected + "\n"
+    with open_workspace(workspace) as runtime:
+        assert runtime.inspect(receipt["refs"]["execution"])["body"]["inputs"]["input"] == consumed
+        assert submit(runtime, refs["sink"], "selected-state") == receipt
+        assert sink.read_text() == expected + "\n"
+
+
+@pytest.mark.parametrize("changed_selector", ["choice", "excluded_choice"])
+def test_conditional_gate_state_change_rejects_before_root_acceptance(tmp_path, monkeypatch, changed_selector):
+    import threading
+    import types
+    from contextlib import closing
+    from plaina.sources import FileStore
+
+    entered, release = threading.Event(), threading.Event()
+    boundary = types.ModuleType("conditional_boundary")
+
+    def pause():
+        entered.set()
+        assert release.wait(10)
+
+    boundary.pause = pause
+    monkeypatch.setitem(sys.modules, boundary.__name__, boundary)
+    sink = tmp_path / "forbidden.txt"
+    with open_workspace(tmp_path / "w") as runtime:
+        assert isinstance(runtime.sources, FileStore)
+        refs, selectors = conditional_sink(runtime, sink, separate_selector=changed_selector == "excluded_choice",
+            # Loaded modules share globals by digest; give each barrier its own source.
+            left_source='from conditional_boundary import pause\ndef execute(context, inputs):\n    pause()\n    return {"value":{"kind":"text","value":"ALLOW"}}\n# ' + changed_selector)
+        selector = selectors[-1]
+        request = {"id": "pending-selection", "op": "execution.submit", "args": {
+            "target": {"node": refs["sink"], "port": "run"}, "inputs": {}, "parent": None,
+            "expected_definition": runtime.inspect(refs["sink"])["body"]["definition"]["revision"]}}
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(runtime.invoke, request)
+            try:
+                assert entered.wait(10)
+                with closing(sqlite3.connect(runtime.workspace.database)) as db:
+                    assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 0
+                command(runtime, "state.compare_set", {"instance": selector,
+                    "expected_revision": "s0", "value": {"choice": "right"}})
+                current = runtime.read({"kind": "state_current", "instance": selector})
+                assert current["value"]["value"] == {"choice": "right"}
+                assert current["sources"][0]["revision"] != "s0"
+            finally:
+                release.set()
+            receipt = future.result(timeout=10)
+        assert receipt["disposition"] == "rejected"
+        assert receipt["error"]["code"] == "conflict"
+        with closing(sqlite3.connect(runtime.workspace.database)) as db:
+            assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 0
+        assert not sink.exists()
+        assert runtime.invoke(request) == receipt
+
+
 def test_retained_input_admission_stops_before_leaf(tmp_path):
     sources = MemorySources()
     sink = tmp_path / "body.txt"
