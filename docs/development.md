@@ -2,9 +2,10 @@
 
 ## Install and run locally
 
-From a local checkout, use CPython 3.13 or later. The commands below use PowerShell
-and a checkout-local virtual environment; they do not change shared Python. The
-build backend is pinned to setuptools 80.9.0; the development extra pins pytest
+From the root of a checkout or extracted source distribution, use CPython 3.13 or
+later. The commands below use PowerShell and a local virtual environment; they
+do not change shared Python. The build backend is pinned to setuptools 80.9.0;
+the development extra pins pytest
 9.1.1 and the same backend so distribution tests can build offline once installed.
 Initial installation needs those packages available from your configured package
 index or cache. No runtime dependencies are installed by plainA itself.
@@ -74,29 +75,52 @@ write `$${body}` to request literal `${body}`. Errors do not include input text.
 
 The functions are ordinary reusable leaves for a forthcoming definition registry.
 A registry exposing them must declare `{"behavior": "pure", "effects": []}`.
-Join and template are stateless; the accepted contract's state declaration shape
+Join and template are stateless; their intended state declaration shape
 is `{"schema": {"type": "object", "additionalProperties": false}, "initial": {}}`.
 Text's editable draft belongs to a future instance's declared `{text: string}`
 state and its independent revision. This function only preserves the resolved
 value it receives; it owns no draft, capture or revision.
 
 There is no registry/decorator or `execute(context, inputs)` adapter here. The
-registry owner must bind ports, validated state, implementation source/artifact
-identity and the accepted leaf ABI. These Python call signatures do not invent
-that registration interface. Pure leaf declarations must not make an effectful
+registry must bind ports, validated state, implementation source/artifact
+identity and a leaf calling convention. This package does not define that
+registration interface. Pure leaf declarations must not make an effectful
 upstream producer implicitly executable.
 
-Direct function composition demonstrates text behavior and an installed package.
-It does not establish graph Play, editing through a canvas, autosave, persistence,
-source-revision capture, delivery or plainO compatibility. Those boundaries require
-their own implementation and relevant integration evidence.
+Direct composition runs only the Text functions. Graph Play, editing through a
+canvas, autosave, persistence, source-revision capture and delivery are not
+implemented. Compatibility with a plainO harness has not been established.
 
-## Contribution workflow
+## Compose and extend Text operations
 
-Read [AGENTS.md](../AGENTS.md), [architecture](architecture.md) and the relevant
-[engineering guidance](engineering/philosophy.md) before editing. Work in the
-assigned isolated checkout, preserve unrelated files, stage intended paths only,
-and commit scoped source, tests and affected documentation together. Return the
-actual candidate commit, commands/results and limitations for independent review;
-a local commit does not establish integration. Keep local environments, build
-outputs, private research, credentials and operational records out of history.
+Call the functions from your own Python code to compose reusable behavior. For
+example, this function formats a review request without sending it:
+
+```python
+from plaina.text import join, template, text
+
+
+def review_request(instructions: str, checks: str) -> str:
+    body = join((text(instructions), text(checks)), separator="\n")
+    return template("Review request:\n${body}", {"body": body})
+
+
+print(review_request("Preserve order.", "Check empty inputs."))
+```
+
+This prints three lines: `Review request:`, `Preserve order.` and
+`Check empty inputs.`. Save it as a Python file and run it with the interpreter
+from the environment where you installed plainA. Your calling code owns any draft,
+storage or delivery; these functions only transform the supplied strings.
+
+To change the leaves themselves, the source distribution includes
+[their implementation](../src/plaina/text.py),
+[behavior tests](../tests/test_text.py) and a
+[runnable example](../examples/text.py). With the editable install above, source
+edits are used on the next Python invocation. Run the Text and package checks above
+after changing behavior, and keep examples consistent with the public signatures
+and errors. A consumer installed from a wheel needs a rebuilt and reinstalled
+wheel to use those edits.
+
+See [architecture](architecture.md) for the package boundary and the workspace
+capabilities that are not implemented yet.
