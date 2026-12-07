@@ -83,35 +83,44 @@ def _hint_revision(snapshot, kind):
     return snapshot["revision"]
 
 
+def _validate_selection(schema, value, message):
+    try:
+        validate_schema(schema, value, "invalid_selection")
+    except ApiError as error:
+        if error.error["code"] != "invalid_selection":
+            raise
+        raise ApiError("invalid_selection", message) from None
+
+
 def _selector(selector):
-    validate_schema(_SELECTOR, selector, "invalid_selector")
+    _validate_selection(_SELECTOR, selector, "Selector requires nonempty bounded refs and kinds")
     refs = {_key(ref) for ref in selector["refs"]}
     if len(refs) != len(selector["refs"]) or len(set(selector["kinds"])) != len(selector["kinds"]):
-        raise ApiError("invalid_selector", "Selector entries must be unique")
+        raise ApiError("invalid_selection", "Selector entries must be unique")
     return refs, set(selector["kinds"])
 
 
 def match(event, selector):
     """Match exact selected references/kinds, without interpreting a hint as truth."""
     refs, kinds = _selector(selector)
-    validate_schema(_HINT, event, "invalid_event")
+    _validate_selection(_HINT, event, "Event requires ref, revision, kind and nullable command_id")
     return _key(event["ref"]) in refs and event["kind"] in kinds
 
 
 def project(event, fields):
     """Select raw fields without formatting, mutating or executing their contents."""
-    validate_schema(_HINT, event, "invalid_event")
+    _validate_selection(_HINT, event, "Event requires ref, revision, kind and nullable command_id")
     if (type(fields) is not list or not fields or len(fields) > 4
             or any(type(field) is not str or field not in event for field in fields)
             or len(set(fields)) != len(fields)):
-        raise ApiError("invalid_selector", "Project requires unique hint field names")
+        raise ApiError("invalid_selection", "Project requires unique hint field names")
     return detached({field: event[field] for field in fields})
 
 
 def select(batch, selector):
     """Return selected raw hints. Reset stays visible and never creates events."""
     refs, kinds = _selector(selector)
-    validate_schema(_BATCH, batch, "invalid_event")
+    _validate_selection(_BATCH, batch, "Batch requires bounded changes, a cursor and a boolean reset")
     if len(encode(batch)) > 262144:
         raise ApiError("size_limit", "Event batch exceeds the pure selection byte bound")
     return detached({**batch, "changes": [event for event in batch["changes"]
@@ -122,19 +131,19 @@ class _Budget:
     def __init__(self, bounds, clock):
         self.bounds = dict(DEFAULT_BOUNDS)
         if type(bounds) is not dict or set(bounds) - set(_CEILINGS):
-            raise ApiError("invalid_bound", "Unknown trigger bound")
+            raise ApiError("invalid_selection", "Unknown trigger bound")
         self.bounds.update(bounds)
         for name, ceiling in _CEILINGS.items():
             value = self.bounds[name]
             if type(value) is not int or not 1 <= value <= ceiling:
-                raise ApiError("invalid_bound", "Trigger bounds must be positive bounded integers")
+                raise ApiError("invalid_selection", "Trigger bounds must be positive bounded integers")
         self.clock = clock
         self.deadline = clock() + self.bounds["milliseconds"] / 1000
         self.used = 0
 
     def check(self, value=None):
         if self.clock() >= self.deadline:
-            raise ApiError("time_limit", "Trigger deadline stops new admission")
+            raise ApiError("deadline", "Trigger deadline stops new admission")
         if value is not None:
             self.used += len(encode(value))
             if self.used > self.bounds["bytes"]:
@@ -179,7 +188,7 @@ def _authorizations(authorizations, selected, excluded, budget):
     targets = set()
     for authorization in authorizations:
         if type(authorization) is not dict or set(authorization) != {"source", "command"}:
-            raise ApiError("invalid_selector", "Authorization requires source and exact command")
+            raise ApiError("invalid_selection", "Authorization requires source and exact command")
         validate_record("Ref", authorization["source"])
         command = authorization["command"]
         validate_record("Command", command)
@@ -188,13 +197,13 @@ def _authorizations(authorizations, selected, excluded, budget):
             raise ApiError("unsupported_operation", "Trigger accepts selected root submissions only")
         target = _key(command["args"]["target"]["node"])
         if _key(authorization["source"]) not in selected or target in excluded:
-            raise ApiError("invalid_selector", "Authorization is outside the selected source or targets itself")
+            raise ApiError("invalid_selection", "Authorization is outside the selected source or targets itself")
         if command["id"] in ids:
-            raise ApiError("invalid_selector", "Each command identity must occur once per tick")
+            raise ApiError("invalid_selection", "Each command identity must occur once per tick")
         ids.add(command["id"])
         targets.add(target)
     if targets & selected:
-        raise ApiError("invalid_selector", "Selected references must exclude all authorized targets")
+        raise ApiError("invalid_selection", "Selected references must exclude all authorized targets")
 
 
 def tick(runtime, owner, selector, authorizations, *, bounds=None, clock=time.monotonic):
@@ -214,7 +223,7 @@ def tick(runtime, owner, selector, authorizations, *, bounds=None, clock=time.mo
         raise ApiError("depth_limit", "Recursive trigger admission refused")
     excluded = set(active) | {_key(owner)}
     if selected & excluded:
-        raise ApiError("invalid_selector", "Selected references must exclude trigger owners")
+        raise ApiError("invalid_selection", "Selected references must exclude trigger owners")
     budget.check([owner, selector, authorizations])
     _authorizations(authorizations, selected, excluded, budget)
     token = _ACTIVE.set(active + (_key(owner),))
@@ -277,6 +286,8 @@ def _tick(runtime, owner, selector, authorizations, budget):
             budget.check(command)
             receipt = budget.check(runtime.invoke(command))
             validate_record("Receipt", receipt, "invalid_result")
+            if receipt["command_id"] != command["id"]:
+                raise ApiError("invalid_result", "Receipt does not acknowledge the submitted command", [owner])
             snapshot, state = _cell(runtime, owner, budget)
             pending = state["commands"].get(command["id"])
             if pending is None or pending["fingerprint"] != fingerprint or pending["status"] != "pending":
@@ -285,7 +296,7 @@ def _tick(runtime, owner, selector, authorizations, budget):
                 "status": receipt["disposition"], "receipt": receipt}
             _save(runtime, owner, snapshot, state, budget)
         except Exception:
-            raise ApiError("reconcile_required", "Pending command may have been submitted; inspect before any retry", [owner]) from None
+            raise ApiError("dispatch_unknown", "Pending command has no verified matching acknowledgement; inspect executions and the sink before any retry", [owner]) from None
         results.append({"id": command["id"], "status": receipt["disposition"], "receipt": receipt})
     return {"status": "observed", "cursor": batch["cursor"], "commands": results}
 
@@ -299,11 +310,12 @@ def event_definition(code, operation):
     code = detached(code)
     code["entrypoint"] = "execute_" + operation
     validate_record("Code", code, "invalid_declaration")
+    json_type = {"type": "object", "required": ["kind", "value"],
+                 "properties": {"kind": {"const": "json"}, "value": {}}}
     ports = [{"id": name, "direction": "in", "mode": "value", "cardinality": "one",
-              "type": {"type": "object", "required": ["kind", "value"],
-                       "properties": {"kind": {"const": "json"}, "value": {}}}}
+              "type": detached(json_type)}
              for name in inputs[operation]]
-    ports.append({"id": "value", "direction": "out", "mode": "value", "cardinality": "one", "type": {}})
+    ports.append({"id": "value", "direction": "out", "mode": "value", "cardinality": "one", "type": detached(json_type)})
     behavior = "read" if operation == "inspect" else "pure"
     state = {"schema": {"type": "object", "additionalProperties": False}, "initial": {}}
     effects = ["local_read"] if operation == "inspect" else []
@@ -350,7 +362,7 @@ def execute_tick(context, inputs):
     request = inputs["request"]["value"]["value"]
     if (type(request) is not dict or not {"selector", "authorizations"} <= set(request)
             or set(request) - {"selector", "authorizations", "bounds"}):
-        raise ApiError("invalid_selector", "Tick requires selector, authorizations and optional bounds")
+        raise ApiError("invalid_selection", "Tick requires selector, authorizations and optional bounds")
     result = _installed(context).tick(context.runtime, context.instance, request["selector"],
                                     request["authorizations"], bounds=request.get("bounds"))
     return {"value": {"kind": "json", "value": result}}

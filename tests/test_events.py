@@ -10,7 +10,7 @@ import sys
 
 import pytest
 
-from plaina.api import ApiError, detached, encode
+from plaina.api import ApiError, detached, encode, validate_record
 from plaina import events
 from plaina.runtime import open_workspace
 
@@ -89,6 +89,12 @@ class World:
         return [command for command in self.calls if command["op"] == "execution.submit"]
 
 
+def assert_public_failure(error, code):
+    failure = {"error": error.value.error}
+    assert validate_record("Failure", failure) == failure
+    assert failure["error"]["code"] == code
+
+
 def run(world, identity="send-1", **kwargs):
     return events.tick(world, OWNER, SELECTOR, [authorized(identity)], **kwargs)
 
@@ -112,8 +118,9 @@ def test_recovery_hints_and_long_caller_identities_remain_raw():
     assert events.select(batch(recovery, long_id), SELECTOR) == batch(recovery, long_id)
     assert events.project(recovery, ["command_id"]) == {"command_id": None}
     for fields in ([], ["unknown"], ["ref", "ref"], "ref"):
-        with pytest.raises(ApiError):
+        with pytest.raises(ApiError) as error:
             events.project(recovery, fields)
+        assert_public_failure(error, "invalid_selection")
 
 
 def test_incompatible_runtime_refuses_before_any_mutation():
@@ -121,7 +128,7 @@ def test_incompatible_runtime_refuses_before_any_mutation():
     world.describe = lambda: {"interface_sha256": "wrong", "operations": []}
     with pytest.raises(ApiError) as error:
         run(world)
-    assert error.value.error["code"] == "invalid_version"
+    assert_public_failure(error, "invalid_version")
     assert world.calls == []
 
 
@@ -138,7 +145,7 @@ def test_duplicate_reordered_stale_hints_submit_a_fixed_id_once():
     changed["command"]["args"]["inputs"] = {"text": {"kind": "text", "value": "different"}}
     with pytest.raises(ApiError, match="identity") as error:
         events.tick(world, OWNER, SELECTOR, [changed])
-    assert error.value.error["code"] == "command_conflict"
+    assert_public_failure(error, "command_conflict")
     assert len(world.submissions) == 2
 
 
@@ -192,7 +199,7 @@ def test_lost_acknowledgement_records_pending_and_never_retries():
     world.effect = lose_ack
     with pytest.raises(ApiError) as error:
         run(world)
-    assert error.value.error["code"] == "reconcile_required"
+    assert_public_failure(error, "dispatch_unknown")
     assert world.state["commands"]["send-1"]["status"] == "pending"
     assert run(world)["commands"][0]["status"] == "pending"
     assert len(world.submissions) == 1
@@ -205,7 +212,7 @@ def test_cas_conflict_never_overwrites_and_post_submission_conflict_is_unknown(s
     with pytest.raises(ApiError) as error:
         run(world)
     assert len(world.submissions) == (1 if save == 2 else 0)
-    assert error.value.error["code"] == ("reconcile_required" if save == 2 else "conflict")
+    assert_public_failure(error, ("dispatch_unknown" if save == 2 else "conflict"))
     if save == 2:
         assert world.state["commands"]["send-1"]["status"] == "pending"
 
@@ -217,7 +224,7 @@ def test_invalid_or_recursive_selectors_refuse_before_any_mutation(selector):
     world = World()
     with pytest.raises(ApiError) as error:
         events.tick(world, OWNER, selector, [authorized()])
-    assert error.value.error["code"] == "invalid_selector"
+    assert_public_failure(error, "invalid_selection")
     assert world.calls == []
 
 
@@ -245,7 +252,7 @@ def test_invalid_bounds_refuse_before_any_mutation(bounds):
     world = World()
     with pytest.raises(ApiError) as error:
         run(world, bounds=bounds)
-    assert error.value.error["code"] == "invalid_bound"
+    assert_public_failure(error, "invalid_selection")
     assert world.calls == []
 
 
@@ -254,7 +261,7 @@ def test_batch_and_command_bounds_apply_before_submissions():
     world.response = batch(hint(), hint())
     with pytest.raises(ApiError) as error:
         run(world, bounds={"batch": 1})
-    assert error.value.error["code"] == "size_limit"
+    assert_public_failure(error, "size_limit")
     assert world.calls == []
     with pytest.raises(ApiError):
         events.tick(world, OWNER, SELECTOR, [authorized("one"), authorized("two")], bounds={"commands": 1})
@@ -265,12 +272,12 @@ def test_byte_bound_counts_request_and_boundary_results():
     world = World()
     with pytest.raises(ApiError) as error:
         run(world, bounds={"bytes": 100})
-    assert error.value.error["code"] == "size_limit"
+    assert_public_failure(error, "size_limit")
     assert world.calls == []
     world.response["cursor"] = "x" * 2000
     with pytest.raises(ApiError) as error:
         run(world, bounds={"bytes": 1800})
-    assert error.value.error["code"] == "size_limit"
+    assert_public_failure(error, "size_limit")
     assert world.calls == []
 
 
@@ -280,7 +287,7 @@ def test_deadline_after_boundary_return_prevents_any_submission():
     world.on_changes = lambda cursor, limit: now.__setitem__(0, 2.0)
     with pytest.raises(ApiError) as error:
         run(world, bounds={"milliseconds": 1000}, clock=lambda: now[0])
-    assert error.value.error["code"] == "time_limit"
+    assert_public_failure(error, "deadline")
     assert world.calls == []
 
 
@@ -290,7 +297,7 @@ def test_deadline_after_possible_dispatch_fences_the_pending_identity():
     world.effect = lambda command: now.__setitem__(0, 2.0)
     with pytest.raises(ApiError) as error:
         run(world, clock=lambda: now[0])
-    assert error.value.error["code"] == "reconcile_required"
+    assert_public_failure(error, "dispatch_unknown")
     assert world.state["commands"]["send-1"]["status"] == "pending"
     run(world, clock=lambda: now[0])
     assert len(world.submissions) == 1
@@ -302,7 +309,7 @@ def test_ledger_capacity_never_evicts_known_commands_to_enable_replay():
                                for index in range(events.MAX_COMMANDS)}
     with pytest.raises(ApiError) as error:
         run(world)
-    assert error.value.error["code"] == "size_limit"
+    assert_public_failure(error, "size_limit")
     assert len(world.state["commands"]) == 128
     assert world.submissions == []
 
@@ -312,7 +319,7 @@ def test_changed_target_and_unselected_command_are_refused():
     world.target_definition = "d2"
     with pytest.raises(ApiError) as error:
         run(world)
-    assert error.value.error["code"] == "conflict"
+    assert_public_failure(error, "conflict")
     invalid = authorized()
     invalid["source"] = TARGET
     with pytest.raises(ApiError):
@@ -322,7 +329,7 @@ def test_changed_target_and_unselected_command_are_refused():
         "target": TARGET, "expected_revision": "r1", "name": "hidden mutation"}}
     with pytest.raises(ApiError) as error:
         events.tick(world, OWNER, SELECTOR, [invalid])
-    assert error.value.error["code"] == "unsupported_operation"
+    assert_public_failure(error, "unsupported_operation")
     assert world.submissions == []
 
 
@@ -387,7 +394,7 @@ def test_real_explicit_tick_retains_output_and_reopen_never_replays(tmp_path, ex
         assert first["outputs"]["value"]["value"]["value"]["status"] == "observed"
 
 
-def add_constants(runtime, example, nodes, outputs):
+def add_constants(runtime, example, nodes, outputs, *, project_to_match=False):
     root = runtime.inspect(nodes["text"])["body"]["owner"]
     source = ('def execute(context, inputs):\n'
               '    return context.runtime.inspect(context.instance)["body"]["settings"]["outputs"]\n')
@@ -408,8 +415,12 @@ def add_constants(runtime, example, nodes, outputs):
             name: {"kind": "json", "value": value} for name, value in outputs.items()}}}}]
     for operation, inputs in {"select": ["batch", "selector"], "match": ["event", "selector"],
                               "project": ["event", "fields"], "inspect": ["ref"]}.items():
-        edits.extend({"kind": "connect", "binding": {"source": {"child": "constants", "port": name},
-            "target": {"child": operation, "port": name}, "order": 0, "read": "current"}} for name in inputs)
+        for name in inputs:
+            source = {"child": "constants", "port": name}
+            if project_to_match and operation == "match" and name == "event":
+                source = {"child": "project", "port": "value"}
+            edits.append({"kind": "connect", "binding": {"source": source,
+                "target": {"child": operation, "port": name}, "order": 0, "read": "current"}})
     example.accepted(runtime, "constants-connect", "graph.edit", {"composition": root,
         "expected_revision": runtime.inspect(root)["body"]["graph_revision"], "edits": edits})
 
@@ -432,6 +443,176 @@ def test_real_inspector_and_selection_nodes_are_available_without_sending(tmp_pa
         assert "error" not in inspected, inspected
         assert inspected["value"]["value"]["body"]["state"] == {"text": "ready"}
         assert not sink.exists()
+
+
+def test_project_output_connects_to_match_and_evaluates_without_effects(tmp_path, example):
+    sink = tmp_path / "output.txt"
+    with open_workspace(tmp_path) as runtime:
+        nodes = example.setup(runtime, sink)
+        event = {"ref": nodes["text"], "revision": "source-revision", "kind": "state", "command_id": None}
+        add_constants(runtime, example, nodes, {"batch": batch(event), "event": event,
+            "selector": {"refs": [nodes["text"]], "kinds": ["state"]},
+            "fields": ["ref", "revision", "kind", "command_id"], "ref": nodes["text"]},
+            project_to_match=True)
+        before = runtime.changes(None, 1000)
+        projected = runtime.evaluate({"node": nodes["project"], "port": "value"})
+        matched = runtime.evaluate({"node": nodes["match"], "port": "value"})
+        assert projected["value"] == {"kind": "json", "value": event}
+        assert matched["value"] == {"kind": "json", "value": True}
+        validate_record("Observation", projected)
+        validate_record("Observation", matched)
+        assert runtime.changes(None, 1000) == before
+        assert not sink.exists()
+
+
+@pytest.mark.parametrize("invalid", ["selector", "event", "fields", "batch", "bytes"])
+def test_pure_node_failures_are_public_and_do_not_change_workspace(tmp_path, example, invalid):
+    sink = tmp_path / "output.txt"
+    with open_workspace(tmp_path) as runtime:
+        nodes = example.setup(runtime, sink)
+        event = {"ref": nodes["text"], "revision": "source-revision", "kind": "state", "command_id": None}
+        values = {"batch": batch(event), "event": event,
+            "selector": {"refs": [nodes["text"]], "kinds": ["state"]},
+            "fields": ["revision"], "ref": nodes["text"]}
+        operations = ["select", "match", "project"]
+        if invalid == "selector":
+            values["selector"] = {"refs": [], "kinds": ["state"]}
+            values["fields"] = []
+        elif invalid == "event":
+            del event["command_id"]
+        elif invalid == "fields":
+            values["fields"] = ["revision", "revision"]
+            operations = ["project"]
+        elif invalid == "batch":
+            values["batch"]["reset"] = "false"
+            operations = ["select"]
+        else:
+            values["batch"]["changes"][0]["command_id"] = "x" * 262144
+            operations = ["select"]
+        add_constants(runtime, example, nodes, values)
+        before = runtime.changes(None, 1000)
+        for operation in operations:
+            failure = runtime.evaluate({"node": nodes[operation], "port": "value"})
+            assert validate_record("Failure", failure) == failure
+            assert failure["error"]["code"] == ("size_limit" if invalid == "bytes" else "invalid_selection")
+            assert failure["error"]["message"]
+        assert runtime.changes(None, 1000) == before
+        assert not sink.exists()
+
+
+@pytest.mark.parametrize("tick_request", [{}, {"selector": {}, "authorizations": []},
+    {"selector": SELECTOR, "authorizations": [], "bounds": {"bytes": 0}},
+    {"selector": SELECTOR, "authorizations": [], "bounds": {"bytes": 1}}])
+def test_tick_execution_errors_validate_against_public_schema(tmp_path, example, tick_request):
+    sink = tmp_path / "output.txt"
+    with open_workspace(tmp_path) as runtime:
+        nodes = example.setup(runtime, sink)
+        before = runtime.read({"kind": "state_current", "instance": nodes["tick"]})
+        refs = example.accepted(runtime, "negative-tick", "execution.submit", {
+            "target": {"node": nodes["tick"], "port": "run"},
+            "expected_definition": runtime.inspect(nodes["tick"])["body"]["definition"]["revision"],
+            "inputs": {"request": {"kind": "json", "value": tick_request}}, "parent": None})
+        terminal = runtime.inspect(refs["execution"])["body"]
+        assert validate_record("Execution", terminal) == terminal
+        # The explicit runtime conservatively normalizes post-dispatch errors.
+        assert terminal["status"] == "interrupted"
+        assert terminal["error"]["code"] == "dispatch_unknown"
+        assert runtime.read({"kind": "state_current", "instance": nodes["tick"]}) == before
+        assert not sink.exists()
+
+
+@pytest.mark.parametrize("disposition", ["accepted", "rejected"])
+def test_injected_mismatched_receipt_leaves_durable_pending_without_replay(tmp_path, example, disposition):
+    sink = tmp_path / "output.txt"
+    with open_workspace(tmp_path) as runtime:
+        nodes = example.setup(runtime, sink)
+        edit_text(runtime, example, nodes, "stale-receipt-draft", "one effect")
+        command = example.authorization(runtime, nodes, "send-A")
+        original = runtime.invoke
+        effects = []
+
+        def stale_receipt(submitted):
+            receipt = original(submitted)
+            if submitted["id"] == "send-A":
+                effects.append(submitted["id"])
+                # Inject a stale boundary response after the real sink write.
+                receipt = {**receipt, "command_id": "some-other-command", "disposition": disposition,
+                    "refs": receipt["refs"] if disposition == "accepted" else {},
+                    "error": None if disposition == "accepted" else {
+                        "code": "conflict", "message": "Other command refused", "refs": [], "evidence": []}}
+                validate_record("Receipt", receipt)
+            return receipt
+
+        runtime.invoke = stale_receipt
+        refs = example.accepted(runtime, "tick-stale-receipt", "execution.submit", {
+            "target": {"node": nodes["tick"], "port": "run"},
+            "expected_definition": runtime.inspect(nodes["tick"])["body"]["definition"]["revision"],
+            "inputs": {"request": {"kind": "json", "value": {
+                "selector": {"refs": [nodes["text"]], "kinds": ["state"]},
+                "authorizations": [command], "bounds": {"milliseconds": 30000}}}}, "parent": None})
+        terminal = runtime.inspect(refs["execution"])["body"]
+        validate_record("Execution", terminal)
+        assert terminal["error"] is not None, terminal
+        assert terminal["error"]["code"] == "dispatch_unknown"
+        assert terminal["error"]["refs"] == [refs["execution"]]
+        pending = {"fingerprint": hashlib.sha256(encode(command["command"])).hexdigest(),
+                   "status": "pending", "receipt": None}
+        state = runtime.read({"kind": "state_current", "instance": nodes["tick"]})["value"]["value"]
+        assert state["commands"]["send-A"] == pending
+        assert effects == ["send-A"]
+        assert sink.read_text(encoding="utf-8") == "one effect\n"
+    with open_workspace(tmp_path) as runtime:
+        state = runtime.read({"kind": "state_current", "instance": nodes["tick"]})["value"]["value"]
+        assert state["commands"]["send-A"] == pending
+        edit_text(runtime, example, nodes, "after-stale-receipt", "another draft")
+        result = events.tick(runtime, nodes["tick"], {"refs": [nodes["text"]], "kinds": ["state"]},
+                             [command], bounds={"milliseconds": 30000})
+        assert result["commands"] == [{"id": "send-A", "status": "pending", "receipt": None}]
+        assert sink.read_text(encoding="utf-8") == "one effect\n"
+
+
+def test_real_sink_failure_acknowledges_submission_without_claiming_success_or_replay(tmp_path, example):
+    sink = tmp_path / "unwritable-sink"
+    sink.mkdir()
+    with open_workspace(tmp_path) as runtime:
+        nodes = example.setup(runtime, sink)
+        submit_tick(runtime, example, nodes, "tick-sink-failure", "failed-output")
+        state = runtime.read({"kind": "state_current", "instance": nodes["tick"]})["value"]["value"]
+        record = state["commands"]["failed-output"]
+        assert record["status"] == "accepted"
+        validate_record("Receipt", record["receipt"])
+        execution = runtime.inspect(record["receipt"]["refs"]["execution"])["body"]
+        validate_record("Execution", execution)
+        assert execution["status"] == "interrupted"
+        assert execution["dispatch"] == "unknown"
+        assert execution["error"]["code"] == "dispatch_unknown"
+        assert execution["outputs"] is None
+        assert list(sink.iterdir()) == []
+    with open_workspace(tmp_path) as runtime:
+        edit_text(runtime, example, nodes, "edit-after-sink-failure", "new draft")
+        before = runtime.changes(None, 1000)
+        result = events.tick(runtime, nodes["tick"], {"refs": [nodes["text"]], "kinds": ["state"]},
+            [example.authorization(runtime, nodes, "failed-output")], bounds={"milliseconds": 30000})
+        assert result["commands"] == [{"id": "failed-output", "status": "accepted", "receipt": record["receipt"]}]
+        after = runtime.changes(None, 1000)
+        assert {encode(h["ref"]) for h in before["changes"] if h["kind"] == "execution"} == {
+            encode(h["ref"]) for h in after["changes"] if h["kind"] == "execution"}
+        assert list(sink.iterdir()) == []
+
+
+def test_invalid_cell_declaration_and_tick_request_have_public_failures():
+    world = World()
+    del world.state["commands"]
+    with pytest.raises(ApiError) as error:
+        run(world)
+    assert_public_failure(error, "invalid_state")
+    assert world.calls == []
+    with pytest.raises(ApiError) as error:
+        events.event_definition({}, "unknown")
+    assert_public_failure(error, "invalid_declaration")
+    with pytest.raises(ApiError) as error:
+        events.execute_tick(None, {"request": {"value": {"kind": "json", "value": {}}}})
+    assert_public_failure(error, "invalid_selection")
 
 
 def process_example(workspace, *args):

@@ -46,7 +46,10 @@ fabricates an occurrence or rewrites the input.
 
 `event_definition(code, operation)` declares `select`, `match`, `project`,
 `inspect` or `tick` using the ordinary `execute(context, inputs) -> outputs` ABI.
-Inputs are tagged JSON Values in Observations. The three pure leaves return a
+Inputs and `value` outputs declare the same tagged JSON type. For example,
+Project can select all four hint fields and connect its `value` to Match's
+`event` through an ordinary current-value binding. Evaluation resolves that
+connection without submitting work. The three pure leaves return a
 JSON Value on `value`. Inspector declares `read/local_read`, accepts `ref`, and
 returns the public snapshot without evaluating the inspected producer. Tick
 has an explicit `run` action and JSON `request` input. Its conservative effects
@@ -110,7 +113,8 @@ requires the state revision read by the caller to still be current:
 1. CAS the cursor and merged observations. This records inspection only.
 2. CAS a `pending` command fingerprint before calling `invoke`.
 3. Invoke the exact authorized `execution.submit` command once.
-4. CAS its accepted/rejected receipt into the same cell.
+4. Validate that the receipt names the submitted command, then CAS its
+   accepted/rejected receipt into the same cell.
 
 A CAS conflict stops; there is no blind overwrite or internal retry. Accepted,
 rejected and pending IDs all fence later tick submissions, including duplicate
@@ -127,7 +131,9 @@ Crash windows remain visible:
 - After pending but before/while invoking: the command may be unsubmitted,
   accepted, completed, or unknown. Reopen and later ticks do not retry it.
 - After invoke but before receipt commit: the target may already have acted.
-  `reconcile_required` leaves pending; inspect actual executions and the sink.
+  A lost, invalid or mismatched acknowledgement leaves pending and returns
+  `dispatch_unknown`; inspect actual executions and the sink before any retry.
+  A valid receipt naming a different command cannot settle this attempt.
 - After receipt commit: a later deadline/error can still interrupt the outer
   tick. The persisted command record and target execution remain authoritative.
 
@@ -162,6 +168,13 @@ positive integers. Pure selection separately limits batches to 64 hints and
 262,144 encoded bytes. The cell has at most 64 observed refs, 128 command records
 and 65,536 encoded bytes; capacity exhaustion is an explicit refusal.
 
+Malformed selectors, hints, projection fields, authorizations and bounds use
+the public `invalid_selection` error category with a message describing the
+invalid input. Capacity errors use `size_limit`; admission timeouts use
+`deadline`. Pure-node failures do not change state or submit work. Explicit
+execution failures may be reported by the runtime as `dispatch_unknown` once
+the leaf has started; inspect the saved execution and owner cell to recover.
+
 Byte accounting includes requests and boundary results; it cannot prevent an
 untrusted boundary from allocating an oversized response before returning it.
 Time checks stop new admission between synchronous calls. Already dispatched
@@ -185,9 +198,11 @@ python -m pytest tests/test_events.py -q
 ```
 
 The tests count target calls under duplicate, reordered, stale and reset hints;
-check bounds and state conflicts; and exercise the installed runtime with real
-files. A subprocess exits after a sink write to check pending state and reopen
-without replay. The tests do not call a live inference provider.
+check bounds, state conflicts and public error records; and evaluate connected
+event nodes through the installed runtime. Real file checks cover a failed sink
+and injected mismatched receipts. A subprocess exits after a sink write to check
+pending state and reopen without replay. The tests do not call a live inference
+provider.
 
 Automatic scheduling, durable wake delivery, streaming, external writes,
 interrupt/resume, multi-owner transactions and cross-owner draft clearing are
