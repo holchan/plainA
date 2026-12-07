@@ -41,6 +41,12 @@ class MemorySources:
             {"kind": "capture", "ref": ref, "revision": ref["object"],
              "sha256": hashlib.sha256(data).hexdigest(), "encoding": "utf-8"}]}
 
+    def inspect(self, ref):
+        data = self.data[ref["object"]]
+        digest = hashlib.sha256(data).hexdigest()
+        return digest, {"kind": "capture", "sha256": digest, "encoding": "utf-8",
+                        "selection": None}
+
 
 def port(key, direction="out", schema=TEXT, many=False, action=False):
     return {"id": key, "direction": direction, "type": {"type": "null"} if action else schema,
@@ -104,6 +110,159 @@ def submit(runtime, node, command_id, inputs=None, parent=None):
 
 def saved(runtime, receipt, key="value"):
     return runtime.read({"kind": "execution_output", "execution": receipt["refs"]["execution"], "port": key})
+
+
+def selected_python(runtime, root, *, name="source.py", prefix="# retained prefix 🧭\n"):
+    text = 'def execute(context, inputs):\n    return {"value": {"kind": "text", "value": "range"}}\n'
+    whole = prefix + text + "# retained suffix\n"
+    selection = {"start": len(prefix), "end": len(prefix + text)}
+    file = command(runtime, "file.create", {"owner": root, "relative_path": name,
+        "content": whole, "encoding": "utf-8", "immutable": True})["refs"]["file"]
+    capture = command(runtime, "source.capture", {"file": file,
+        "selection": selection})["refs"]["capture"]
+    body = {"ports": [port("run", "in", action=True), port("value")], "defaults": {},
+        "state": EMPTY_STATE, "execution": {"behavior": "explicit", "effects": ["local_read"]},
+        "implementation": {"kind": "python", "code": {"source": capture,
+            "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "entrypoint": "execute",
+            "artifact_sha256": runtime.describe()["artifact_sha256"] or "a" * 64}}}
+    expected = {"value": {"kind": "text", "value": text}, "sources": [{
+        "kind": "capture", "ref": capture, "revision": hashlib.sha256(whole.encode("utf-8")).hexdigest(),
+        "sha256": hashlib.sha256(whole.encode("utf-8")).hexdigest(), "encoding": "utf-8",
+        "selection": selection}]}
+    return body, expected
+
+
+def test_selected_python_capture_publishes_exact_code_and_reopens(tmp_path):
+    from contextlib import closing
+    from plaina.sources import FileStore
+
+    workspace = tmp_path / "workspace"
+    with open_workspace(workspace) as runtime:
+        assert isinstance(runtime.sources, FileStore)
+        root = page(runtime)
+        body, observation = selected_python(runtime, root)
+        code = body["implementation"]["code"]
+        capture = code["source"]
+        assert observation["sources"][0]["selection"] == {"start": 20, "end": 107}
+        assert observation["sources"][0]["sha256"] != code["sha256"]
+        assert runtime.read({"kind": "capture", "capture": capture}) == observation
+        leaf = put(runtime, body)
+        assert runtime.inspect(leaf["ref"])["body"] == body
+        node = edit(runtime, root, [add("selected", leaf)])["refs"]["selected"]
+        receipt = submit(runtime, node, "selected-run")
+        result = saved(runtime, receipt)
+        assert result["value"] == {"kind": "text", "value": "range"}
+        assert {"kind": "definition", **leaf} in result["sources"]
+        # Identical executable bytes may share a cache, but retain distinct captures.
+        other_body, other_observation = selected_python(runtime, root, name="other.py", prefix="# other 🧭\n")
+        other = put(runtime, other_body)
+        assert other_body["implementation"]["code"]["sha256"] == code["sha256"]
+        assert runtime.inspect(other["ref"])["body"] == other_body
+        assert other_observation["sources"][0]["sha256"] != observation["sources"][0]["sha256"]
+        with closing(sqlite3.connect(runtime.workspace.database)) as db:
+            rows = db.execute("SELECT source FROM code WHERE sha256=?", (code["sha256"],)).fetchall()
+            assert rows == [(observation["value"]["value"].encode("utf-8"),)]
+    script = '''
+import json, sys
+from plaina.runtime import open_workspace
+workspace, capture, leaf, node, execution = json.loads(sys.argv[1])
+with open_workspace(workspace) as runtime:
+    print(json.dumps(runtime.read({"kind":"capture", "capture":capture})))
+    print(json.dumps(runtime.inspect(leaf)["body"]))
+    print(json.dumps(runtime.read({"kind":"execution_output", "execution":execution, "port":"value"})))
+    result=runtime.invoke({"id":"after-reopen", "op":"execution.submit", "args":{
+        "target":{"node":node, "port":"run"}, "expected_definition":runtime.inspect(node)["body"]["definition"]["revision"],
+        "inputs":{}, "parent":None}})
+    assert result["error"] is None, result
+    print(json.dumps(runtime.read({"kind":"execution_output", "execution":result["refs"]["execution"], "port":"value"})))
+'''
+    process = subprocess.run([sys.executable, "-B", "-c", script, json.dumps([
+        str(workspace), capture, leaf["ref"], node, receipt["refs"]["execution"]])],
+        capture_output=True, text=True, timeout=20,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    assert process.returncode == 0, process.stderr
+    reopened = [json.loads(line) for line in process.stdout.splitlines()]
+    assert reopened == [observation, body, result, result]
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("forgery", ["ref", "revision", "sha256", "selection", "omitted_selection",
+                                    "omitted_encoding", "code_digest", "container_digest", "length"])
+def test_selected_python_capture_refuses_forged_provenance(tmp_path, monkeypatch, warm, forgery):
+    from contextlib import closing
+
+    with open_workspace(tmp_path / "w") as runtime:
+        root = page(runtime)
+        body, observation = selected_python(runtime, root)
+        if warm:
+            leaf = put(runtime, body)
+            node = edit(runtime, root, [add("original", leaf)])["refs"]["original"]
+            assert saved(runtime, submit(runtime, node, "warm"))["value"]["value"] == "range"
+        with closing(sqlite3.connect(runtime.workspace.database)) as db:
+            before = db.execute("SELECT id FROM objects WHERE kind='definition'").fetchall()
+        original_read = runtime.sources.read
+
+        def forged_read(request):
+            observed = original_read(request)
+            source = observed["sources"][0]
+            if forgery == "ref":
+                source["ref"] = root
+            elif forgery in ("revision", "sha256"):
+                source[forgery] = "f" * 64
+            elif forgery == "selection":
+                source["selection"] = {"start": 21, "end": 108}
+            elif forgery.startswith("omitted_"):
+                source.pop(forgery.removeprefix("omitted_"))
+            elif forgery == "length":
+                observed["value"]["value"] += "\n"
+            return observed
+
+        if forgery in ("code_digest", "container_digest"):
+            body["implementation"]["code"]["sha256"] = (
+                "f" * 64 if forgery == "code_digest" else observation["sources"][0]["sha256"])
+        else:
+            # Corrupt only the returned observation; retained metadata/bytes remain real.
+            monkeypatch.setattr(runtime.sources, "read", forged_read)
+            if forgery == "length":
+                body["implementation"]["code"]["sha256"] = hashlib.sha256(
+                    (observation["value"]["value"] + "\n").encode("utf-8")).hexdigest()
+        result = runtime.invoke({"id": "forged", "op": "definition.put", "args": {"body": body}})
+        assert result["disposition"] == "rejected", result
+        assert result["error"]["code"] == "integrity_error", result
+        with closing(sqlite3.connect(runtime.workspace.database)) as db:
+            assert db.execute("SELECT id FROM objects WHERE kind='definition'").fetchall() == before
+
+
+@pytest.mark.parametrize("damage, error", [("foreign", "missing_reference"),
+    ("missing", "capture_missing"), ("container", "integrity_error"), ("artifact", "invalid_version")])
+def test_selected_python_capture_checks_real_retained_source(tmp_path, damage, error):
+    from contextlib import closing
+
+    with open_workspace(tmp_path / "w") as runtime:
+        root = page(runtime)
+        body, observation = selected_python(runtime, root)
+        leaf = put(runtime, body)
+        node = edit(runtime, root, [add("original", leaf)])["refs"]["original"]
+        assert saved(runtime, submit(runtime, node, "warm"))["value"]["value"] == "range"
+        code = body["implementation"]["code"]
+        if damage == "foreign":
+            code["source"]["workspace"] = "other-workspace"
+        elif damage == "missing":
+            code["source"]["object"] = "capture-missing"
+        elif damage == "artifact":
+            assert runtime.describe()["artifact_sha256"] is not None
+            code["artifact_sha256"] = "f" * 64
+        else:
+            with closing(sqlite3.connect(runtime.workspace.database)) as db, db:
+                rowid = db.execute("SELECT rowid FROM source_bodies WHERE digest=?",
+                    (observation["sources"][0]["sha256"],)).fetchone()[0]
+                # Simulate damaged storage without removing the immutability trigger.
+                with db.blobopen("source_bodies", "body", rowid) as retained:
+                    retained.write(b"!")
+        result = runtime.invoke({"id": "damaged", "op": "definition.put", "args": {"body": body}})
+        assert result["disposition"] == "rejected", result
+        assert result["error"]["code"] == error, result
+        assert saved(runtime, submit(runtime, node, "still-pinned"))["value"]["value"] == "range"
 
 
 def core(runtime, sources, sink_path):
@@ -228,6 +387,39 @@ def execute(context, inputs):
     root = page(runtime)
     node = edit(runtime, root, [add("repeat", repeat)])["refs"]["repeat"]
     return node
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_selected_native_repeat_requires_exact_host_source(tmp_path, changed):
+    from plaina.runtime import __file__ as runtime_source
+
+    sink = tmp_path / "body.txt"
+    with open_workspace(tmp_path / "w") as runtime:
+        node = repeat_graph(runtime, runtime.sources, sink, again=False)
+        ref = runtime.inspect(node)["body"]["definition"]["ref"]
+        body = runtime.inspect(ref)["body"]
+        text = Path(runtime_source).read_bytes().decode("utf-8")
+        if changed:
+            text += "\n# different native source\n"
+        prefix = "# retained 🧭\n"
+        code = body["implementation"]["code"]
+        code["source"] = runtime.sources.retain((prefix + text + "# suffix\n").encode("utf-8"),
+            selection={"start": len(prefix), "end": len(prefix + text)})
+        code["sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        result = runtime.invoke({"id": "selected-native", "op": "definition.put", "args": {"body": body}})
+        assert not sink.exists()
+        if changed:
+            assert result["disposition"] == "rejected", result
+            assert result["error"]["code"] == "invalid_declaration", result
+        else:
+            assert result["disposition"] == "accepted", result
+            ref = result["refs"]["definition"]
+            leaf = {"ref": ref, "revision": runtime.inspect(ref)["revision"]}
+            edit(runtime, runtime.inspect(node)["body"]["owner"], [
+                {"kind": "adopt", "child": "repeat", "definition": leaf}])
+            receipt = submit(runtime, node, "native-run", {"seed": {"kind": "json", "value": {}}})
+            assert saved(runtime, receipt, "result")["value"] == {"kind": "text", "value": "finished"}
+            assert sink.read_text() == "body\n"
 
 
 @pytest.mark.parametrize(("limits", "code", "count"), [

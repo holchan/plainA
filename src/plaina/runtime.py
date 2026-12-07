@@ -260,6 +260,11 @@ class Runtime:
             raise ApiError("integrity_error", "Captured native repeat implementation differs from this host")
 
     def _stage_definition(self, body):
+        """Retain executable UTF-8 bytes after verifying their capture provenance.
+
+        Code.sha256 addresses the returned text. For a selected capture, its
+        separate digest addresses the containing bytes; selection uses code points.
+        """
         with self.workspace.read() as connection:
             validate_definition(body, lambda ref: self._definition(connection, ref))
         implementation = body["implementation"]
@@ -281,9 +286,23 @@ class Runtime:
         if hashlib.sha256(source).hexdigest() != code["sha256"]:
             raise ApiError("integrity_error", "Python source digest differs")
         if not any(item["kind"] == "capture" and item["ref"] == code["source"]
-                   and item.get("sha256") == code["sha256"] and "selection" not in item
                    for item in observation["sources"]):
             raise ApiError("integrity_error", "Python source observation differs from its declared capture")
+        revision, capture = self._source_call("inspect", code["source"])
+        provenance = {"kind": "capture", "ref": code["source"], "revision": revision,
+                      "sha256": capture.get("sha256"), "encoding": capture.get("encoding")}
+        selection = capture.get("selection")
+        if selection is not None:
+            provenance["selection"] = selection
+        validate_record("Source", provenance, "integrity_error")
+        if (capture.get("kind") != "capture" or revision != provenance["sha256"]
+                or provenance not in observation["sources"]):
+            raise ApiError("integrity_error", "Python source observation differs from its declared capture")
+        if selection is None:
+            if provenance["sha256"] != code["sha256"]:
+                raise ApiError("integrity_error", "Python capture digest differs")
+        elif selection["end"] - selection["start"] != len(observation["value"]["value"]):
+            raise ApiError("integrity_error", "Python source length differs from its capture selection")
         if implementation["kind"] == "repeat":
             if code["entrypoint"] != "repeat" or source != Path(__file__).read_bytes():
                 raise ApiError("invalid_declaration", "Repeat must identify this native implementation")
