@@ -1,0 +1,61 @@
+.plaina-text-view,
+.plaina-output-view {
+  display: grid;
+  gap: 0.5rem;
+  min-width: 0;
+  font: inherit;
+  color: inherit;
+}
+
+.plaina-text-view textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 7rem;
+  resize: vertical;
+  font: inherit;
+}
+
+.plaina-text-view .plaina-view-toolbar,
+.plaina-output-view .plaina-view-toolbar {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.plaina-text-view button,
+.plaina-output-view button {
+  font: inherit;
+  padding: 0.35rem 0.65rem;
+  cursor: pointer;
+}
+
+.plaina-text-view button:disabled {
+  cursor: default;
+}
+
+.plaina-text-view .plaina-view-options:not([hidden]) {
+  display: grid;
+  gap: 0.4rem;
+  padding: 0.5rem;
+  border: 1px solid currentColor;
+}
+
+.plaina-text-view .plaina-view-options > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.plaina-text-view .plaina-view-text,
+.plaina-output-view .plaina-view-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  max-height: 24rem;
+  margin: 0;
+}
+
+.plaina-output-view button[aria-pressed="true"] {
+  font-weight: bold;
+}

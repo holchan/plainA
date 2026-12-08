@@ -6,10 +6,16 @@ import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 
 // No driver package or installed application state: each run owns a temporary profile,
 // loopback fixture server and headless browser. CDP drives real input and hit testing.
 const root = new URL('../../', import.meta.url);
+// An explicit installed directory is authoritative: never fall back to checkout assets.
+const installedAssets = process.env.PLAINA_COMPONENT_ASSETS;
+const assets = installedAssets || fileURLToPath(new URL('src/plaina/web/', root));
+const moduleURL = installedAssets ? '/components.js' : '/src/plaina/web/components.js';
+const styleURL = installedAssets ? '/components.css' : '/src/plaina/web/components.css';
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 let server, browser, profile, cdp, origin;
 let browserExited;
@@ -91,18 +97,28 @@ async function executable() {
 }
 
 before(async () => {
-  const source = await readFile(new URL('web/components.js', root));
-  const css = await readFile(new URL('web/components.css', root));
+  const source = await readFile(join(assets, 'components.js'));
+  const css = await readFile(join(assets, 'components.css'));
+  const compatibility = installedAssets ? null : {
+    js: await readFile(new URL('web/components.js', root)),
+    css: await readFile(new URL('web/components.css', root)),
+  };
   server = createServer((request, response) => {
-    if (request.url === '/components.js') {
+    if (request.url === moduleURL) {
       response.writeHead(200, { 'Content-Type': 'text/javascript' });
       response.end(source);
-    } else if (request.url === '/components.css') {
+    } else if (request.url === styleURL) {
       response.writeHead(200, { 'Content-Type': 'text/css' });
       response.end(css);
+    } else if (compatibility && request.url === '/web/components.js') {
+      response.writeHead(200, { 'Content-Type': 'text/javascript' });
+      response.end(compatibility.js);
+    } else if (compatibility && request.url === '/web/components.css') {
+      response.writeHead(200, { 'Content-Type': 'text/css' });
+      response.end(compatibility.css);
     } else if (request.url === '/') {
       response.writeHead(200, { 'Content-Type': 'text/html' });
-      response.end('<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/components.css"><title>View fixture</title><main></main>');
+      response.end(`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="${installedAssets ? './components.css' : styleURL}"><title>Text/Output fixture recipient</title><main></main>`);
     } else {
       response.writeHead(404).end();
     }
@@ -165,7 +181,7 @@ beforeEach(async () => {
   await cdp.call('Page.navigate', { url: `${origin}/` });
   await until(() => cdp.evaluate(`location.origin === ${JSON.stringify(origin)} && document.readyState === 'complete'`), 'Fixture failed to load.');
   await cdp.evaluate(`(async () => {
-    const { createTextView, createOutputView } = await import('/components.js');
+    const { createTextView, createOutputView } = await import(${JSON.stringify(installedAssets ? './components.js' : moduleURL)});
     window.host = {
       draft: {text: 'Summarize the release notes.', revision: 'r1'},
       revision: 1, calls: [], clears: [], receipts: [], editFails: false, clearFails: false,
@@ -232,6 +248,41 @@ async function settle(index, result) {
   await cdp.evaluate(`host.receipts[${index}].resolve(${JSON.stringify(result)})`);
   await until(() => cdp.evaluate(`!view.element.querySelector('[role="status"]').textContent.includes('Awaiting')`), 'Submission did not settle.');
 }
+
+test('asset entrypoints load scoped CSS and the same named factories without source fallback', async () => {
+  assert.equal(await cdp.evaluate(`getComputedStyle(view.element).display`), 'grid');
+  assert.equal(await cdp.evaluate(`getComputedStyle(document.querySelector('main')).display`), 'block');
+  if (installedAssets) {
+    for (const path of ['/web/components.js', '/web/components.css',
+      '/src/plaina/web/components.js', '/src/plaina/web/components.css']) {
+      assert.equal((await fetch(origin + path)).status, 404, 'Checkout paths are unavailable.');
+    }
+  } else {
+    assert.deepEqual(await cdp.evaluate(`(async () => {
+      const canonical = await import(${JSON.stringify(moduleURL)});
+      const compatible = await import('/web/components.js');
+      return ['createTextView', 'createOutputView'].map(name => canonical[name] === compatible[name]);
+    })()`), [true, true]);
+    await cdp.evaluate(`document.querySelector('link').href = '/web/components.css'`);
+    await until(() => cdp.evaluate(`document.styleSheets[0]?.cssRules[0]?.styleSheet?.cssRules.length > 0`),
+      'Compatibility stylesheet did not load its canonical import.');
+    assert.equal(await cdp.evaluate('getComputedStyle(view.element).display'), 'grid');
+  }
+});
+
+test('editing and holding Play send nothing before one explicit Play captures the fixture draft', async () => {
+  await replaceDraft('Review the revised release notes.\nKeep the exact final newline.\n');
+  const captured = await cdp.evaluate('host.draft');
+  const point = await position('.plaina-view-toolbar button');
+  await cdp.call('Input.dispatchMouseEvent', {type:'mousePressed', ...point, button:'left', clickCount:1});
+  await until(() => cdp.evaluate(`optionNode.getAttribute('aria-expanded') === 'true'`), 'Held Play options did not open.');
+  await cdp.call('Input.dispatchMouseEvent', {type:'mouseReleased', ...point, button:'left', clickCount:1});
+  assert.equal(await cdp.evaluate('host.calls.length'), 0);
+  await key('Escape');
+  await click('.plaina-view-toolbar button');
+  assert.deepEqual(await cdp.evaluate('host.calls'), [{draft:captured, action:'send'}]);
+  await settle(0, {status:'accepted'});
+});
 
 test('mount, edit, preview, capability changes and reopen never submit; native selection and undo survive refresh', async () => {
   await replaceDraft('Review café notes 📝\nSecond line');
