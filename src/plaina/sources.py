@@ -372,6 +372,26 @@ class FileStore:
         return {"value": {"kind": "text", "value": _decode(data, selection)},
                 "sources": [self._source("capture", request["capture"], row["digest"], selection)]}
 
+    def verify_capture_text(self, capture_ref, text):
+        """Verify exact text against retained bytes and their saved selection.
+
+        This read-only authority check never calls the observation reader or
+        reopens the current File. Offsets address Unicode code points.
+        """
+        identity = self._identity(capture_ref)
+        text = _text(text)
+        with self._transaction() as db:
+            row = self._capture(db, identity)
+            data = self._body(db, row["digest"])
+            try:
+                saved = json.loads(row["selection"]) if row["selection"] is not None else None
+            except (ValueError, TypeError):
+                raise SourceError("integrity_error", "Retained capture selection is invalid", [capture_ref]) from None
+            selection = _selection(saved)
+            self._validate_body(data, selection)
+            if text != _decode(data, selection):
+                raise SourceError("integrity_error", "Text differs from the retained capture selection", [capture_ref])
+
     @staticmethod
     def _source(kind, ref, digest, selection):
         source = {"kind": kind, "ref": ref, "revision": digest, "sha256": digest, "encoding": "utf-8"}

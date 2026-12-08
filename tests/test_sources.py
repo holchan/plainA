@@ -65,6 +65,95 @@ def child(script, *args):
                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
 
 
+@pytest.mark.parametrize("selected", [False, True])
+def test_capture_text_verification_uses_saved_bytes_without_writes_or_live_reads(store, tmp_path, monkeypatch, selected):
+    path = tmp_path / "external.py"
+    prefix = "# retained prefix 🧭\n"
+    program = 'def execute(context, inputs):\n    return {"value": {"kind": "text", "value": "range"}}\n'
+    whole = (prefix + program + "# suffix\n").encode("utf-8")
+    path.write_bytes(whole)
+    file = reference(store, path)
+    selection = {"start": 20, "end": 107}
+    capture = store.handle("source.capture", {"file": file,
+        **({"selection": selection} if selected else {})}, operation_id="capture")["capture"]
+    expected = program if selected else whole.decode("utf-8")
+    before = persistent_bytes(store.root)
+    path.unlink()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Verification must use retained authority, without reads of the current File")
+
+    monkeypatch.setattr(store, "read", forbidden)
+    monkeypatch.setattr(store, "_read_path", forbidden)
+    # Inspect SQLite's query_only flag on the real connection, rather than replacing storage.
+    original_connect = store._connect
+    statements = []
+
+    def connect():
+        db = original_connect()
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(store, "_connect", connect)
+    assert store.verify_capture_text(capture, expected) is None
+    substitute = expected.replace('"range"', '"other"')
+    assert len(substitute) == len(expected)
+    for changed in [substitute, expected + "\n", whole.decode("utf-8") if selected else program]:
+        with pytest.raises(SourceError) as error:
+            store.verify_capture_text(capture, changed)
+        assert error.value.error["code"] == "integrity_error"
+    assert "PRAGMA query_only=ON" in statements
+    assert persistent_bytes(store.root) == before
+    reopened = FileStore(store.root, store.workspace)
+    assert reopened.verify_capture_text(capture, expected) is None
+    assert persistent_bytes(store.root) == before
+
+
+@pytest.mark.parametrize("damage, code", [("foreign", "missing_reference"), ("missing", "capture_missing"),
+    ("file", "capture_missing"), ("container", "integrity_error"), ("surrogate", "invalid_utf8")])
+def test_capture_text_verification_refuses_invalid_authority(store, damage, code):
+    refs = create(store, content="🧭 range\n")
+    capture, text = refs["capture"], "🧭 range\n"
+    if damage == "foreign":
+        capture = {**capture, "workspace": "foreign"}
+    elif damage == "missing":
+        capture = {**capture, "object": "absent"}
+    elif damage == "file":
+        capture = refs["file"]
+    elif damage == "surrogate":
+        text = "\ud800"
+    else:
+        digest = sha256(text.encode("utf-8")).hexdigest()
+        with sqlite3.connect(store.database) as db:
+            rowid = db.execute("SELECT rowid FROM source_bodies WHERE digest=?", (digest,)).fetchone()[0]
+            with db.blobopen("source_bodies", "body", rowid) as body:
+                body.write(b"!")
+    before = persistent_bytes(store.root)
+    with pytest.raises(SourceError) as error:
+        store.verify_capture_text(capture, text)
+    assert error.value.error["code"] == code
+    assert persistent_bytes(store.root) == before
+
+
+@pytest.mark.parametrize("data, selection, code", [
+    (b"\xff", None, "invalid_utf8"),
+    (b"range", '{"start":-1,"end":3}', "invalid_selection"),
+    (b"range", '{"start":0,"end":6}', "invalid_selection"),
+    (b"range", "{", "integrity_error"),
+])
+def test_capture_text_verification_validates_retained_encoding_and_selection(store, data, selection, code):
+    # Model malformed retained storage without dropping immutability triggers.
+    digest = sha256(data).hexdigest()
+    with sqlite3.connect(store.database) as db:
+        db.execute("INSERT INTO source_bodies VALUES (?, ?)", (digest, data))
+        db.execute("INSERT INTO source_captures VALUES ('invalid', NULL, ?, ?, NULL, '[]')", (digest, selection))
+    before = persistent_bytes(store.root)
+    with pytest.raises(SourceError) as error:
+        store.verify_capture_text({"workspace": "notes", "object": "invalid"}, "range")
+    assert error.value.error["code"] == code
+    assert persistent_bytes(store.root) == before
+
+
 def test_reference_and_inspection_read_no_source_bytes(store, tmp_path, monkeypatch):
     missing = tmp_path / "not-created.txt"
     def forbidden_open(*args, **kwargs):
