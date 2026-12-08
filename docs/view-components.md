@@ -1,13 +1,47 @@
 # Text and output views
 
-`web/components.js` supplies editable browser ES modules for a Text draft, literal
-preview, Play options, and plain/raw output. Load `web/components.css` explicitly;
-its rules are scoped to these components. There are no runtime dependencies,
+The installed `plaina/web/components.js` supplies browser ES modules for a Text
+draft, literal preview, Play options, and plain/raw output. Serve the installed
+`plaina/web` directory and load `./components.js` and `./components.css` from it.
+Styles are scoped to these components. There are no runtime dependencies,
 network calls, registrations, provider lookups, or automatic submissions.
 
 These standalone components require host-supplied draft and submission
-operations. Workspace/node registration, package exports, persistence and real
-recipient integration are not implemented here.
+operations. Workspace/node registration, persistence and real recipient binding
+are separate host responsibilities.
+
+## Installed assets
+
+The source distribution includes the implementation under `src/plaina/web`;
+wheels install it as `plaina/web`. Locate the installed asset directory with
+Python, without relying on a source checkout:
+
+```python
+from importlib.resources import files
+
+assets = files('plaina').joinpath('web')
+print(assets.joinpath('components.js'))
+print(assets.joinpath('components.css'))
+```
+
+For a normal wheel installation, configure your static host to serve that
+directory. An HTML page served there uses:
+
+```html
+<link rel="stylesheet" href="./components.css">
+<script type="module">
+  import { createTextView, createOutputView } from './components.js';
+  // Supply the host operations shown below before mounting the views.
+</script>
+```
+
+The source-checkout `web/components.js` and `web/components.css` paths remain
+compatibility entrypoints: they re-export/import the single implementation in
+`src/plaina/web`. A source static host must expose both directories with their
+relative paths intact. Do not copy just the compatibility files into an installed
+asset directory; their source-relative imports will fail. Missing installed assets
+are installation errors, even when `import plaina` succeeds; there is no fallback
+to a source checkout. These assets do not automatically mount views in Root.
 
 ## Use
 
@@ -32,7 +66,7 @@ Host embedding example (the four operations and `actions` are supplied by the
 embedding application, not built-in plainA runtime APIs):
 
 ```js
-import { createTextView, createOutputView } from './web/components.js';
+import { createTextView, createOutputView } from './components.js';
 
 function mountViews(container, { readDraft, editDraft, clearDraft, submit, actions }) {
   const text = createTextView({ readDraft, editDraft, clearDraft, submit, actions });
@@ -158,7 +192,26 @@ instead of skipping. CDP issues actual pointer/keyboard input and reads host cal
 counts, captured text/revisions, focus/selection, visible errors, literal DOM text
 and resource size invariants.
 
-The fixture uses in-memory atomic draft operations and controllable receipts.
+By default the suite serves the package-native source assets and verifies that
+the old source entrypoints reach the same factories and scoped stylesheet. To
+test an installed directory directly, set `PLAINA_COMPONENT_ASSETS` to its absolute
+`plaina/web` path before running the same command. An explicit directory is
+authoritative; missing JS or CSS fails without reading checkout assets.
+
+With Python 3.13+, pytest 9.1.1 and setuptools 80.9.0 installed in your development
+environment, run the distribution checks:
+
+```powershell
+python -m pytest tests/test_packaged_components.py -v -s
+```
+
+These checks build an sdist, rebuild and install its wheel into a fresh environment
+outside the checkout, compare JS/CSS bytes across source, distributions and
+installation, then run this browser suite from a copied runner with the build
+source trees removed. Missing-resource and source-relative-import failures are
+tested explicitly. The static browser fixture exposes only the selected assets.
+
+The fixture recipient uses in-memory atomic draft operations and controllable receipts.
 It covers unchanged CRLF/CR/LF drafts, actual edits, terminal newline/space
 submissions and late receipts after failed edits. It also checks explicit Play,
 held options, keyboard focus, revision-checked clearing and literal output.
