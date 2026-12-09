@@ -1,0 +1,224 @@
+"""Pure, deterministic placement of browser canvas graphs."""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Mapping
+from copy import deepcopy
+import math
+from typing import Any
+
+
+class LayoutError(ValueError):
+    """Rejected graph or geometry; ``code`` never includes caller payloads."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+def _number(value: object, *, positive: bool = False, nonnegative: bool = False) -> float:
+    if type(value) not in (int, float):
+        raise LayoutError("invalid_geometry")
+    try:
+        result = float(value)
+    except OverflowError:
+        raise LayoutError("invalid_geometry") from None
+    if not math.isfinite(result) or (positive and result <= 0) or (nonnegative and result < 0):
+        raise LayoutError("invalid_geometry")
+    return result
+
+
+def _sequence(value: object, length: int) -> list | tuple:
+    if type(value) not in (list, tuple) or len(value) != length:
+        raise LayoutError("invalid_geometry")
+    return value
+
+
+def _advance(start: float, amount: float) -> float:
+    end = start + amount
+    if not math.isfinite(end) or (amount > 0 and end <= start):
+        raise LayoutError("geometry_range")
+    return end
+
+
+def _identifier(value: object) -> str:
+    if type(value) is not str or not value:
+        raise LayoutError("invalid_graph")
+    return value
+
+
+def _graph_structure(graph: object) -> dict[str, set[str]]:
+    if type(graph) is not dict or type(graph.get("nodes")) is not list or type(graph.get("edges")) is not list:
+        raise LayoutError("invalid_graph")
+    adjacency: dict[str, set[str]] = {}
+    ports: dict[str, dict[str, str]] = {}
+    for node in graph["nodes"]:
+        if type(node) is not dict:
+            raise LayoutError("invalid_graph")
+        identity = _identifier(node.get("id"))
+        if identity in adjacency or type(node.get("label")) is not str or type(node.get("ports")) is not list:
+            raise LayoutError("invalid_graph")
+        _number(node.get("x"))
+        _number(node.get("y"))
+        adjacency[identity] = set()
+        ports[identity] = {}
+        for port in node["ports"]:
+            if type(port) is not dict:
+                raise LayoutError("invalid_graph")
+            port_id = _identifier(port.get("id"))
+            direction = port.get("direction")
+            if port_id in ports[identity] or direction not in ("in", "out") or type(port.get("label")) is not str:
+                raise LayoutError("invalid_graph")
+            ports[identity][port_id] = direction
+
+    edges: set[str] = set()
+    for edge in graph["edges"]:
+        if type(edge) is not dict:
+            raise LayoutError("invalid_graph")
+        identity = _identifier(edge.get("id"))
+        if identity in edges:
+            raise LayoutError("invalid_graph")
+        edges.add(identity)
+        endpoints = []
+        for field, direction in (("source", "out"), ("target", "in")):
+            endpoint = edge.get(field)
+            if type(endpoint) is not dict:
+                raise LayoutError("invalid_graph")
+            node_id = _identifier(endpoint.get("node"))
+            port_id = _identifier(endpoint.get("port"))
+            if ports.get(node_id, {}).get(port_id) != direction:
+                raise LayoutError("invalid_graph")
+            endpoints.append(node_id)
+        adjacency[endpoints[0]].add(endpoints[1])
+    return adjacency
+
+
+def _layers(adjacency: dict[str, set[str]]) -> dict[str, int]:
+    """Condense strongly connected regions, then rank their acyclic graph."""
+    successors = {node: sorted(targets) for node, targets in adjacency.items()}
+    predecessors: dict[str, list[str]] = {node: [] for node in adjacency}
+    for source in sorted(successors):
+        for target in successors[source]:
+            predecessors[target].append(source)
+
+    # Iterative traversals also support chains beyond Python's recursion limit.
+    visited: set[str] = set()
+    finished: list[str] = []
+    for root in sorted(adjacency):
+        if root in visited:
+            continue
+        visited.add(root)
+        stack = [(root, iter(successors[root]))]
+        while stack:
+            node, children = stack[-1]
+            child = next(children, None)
+            if child is None:
+                finished.append(node)
+                stack.pop()
+            elif child not in visited:
+                visited.add(child)
+                stack.append((child, iter(successors[child])))
+
+    component: dict[str, int] = {}
+    count = 0
+    for root in reversed(finished):
+        if root in component:
+            continue
+        component[root] = count
+        pending = [root]
+        while pending:
+            for parent in predecessors[pending.pop()]:
+                if parent not in component:
+                    component[parent] = count
+                    pending.append(parent)
+        count += 1
+
+    outgoing: list[set[int]] = [set() for _ in range(count)]
+    incoming = [0] * count
+    for source, targets in successors.items():
+        for target in targets:
+            start, end = component[source], component[target]
+            if start != end and end not in outgoing[start]:
+                outgoing[start].add(end)
+                incoming[end] += 1
+    ready = deque(index for index, degree in enumerate(incoming) if degree == 0)
+    ranks = [0] * count
+    while ready:
+        start = ready.popleft()
+        for end in sorted(outgoing[start]):
+            ranks[end] = max(ranks[end], ranks[start] + 1)
+            incoming[end] -= 1
+            if incoming[end] == 0:
+                ready.append(end)
+    return {node: ranks[group] for node, group in component.items()}
+
+
+def layout_graph(
+    graph: dict[str, Any],
+    *,
+    horizontal_spacing: float = 80,
+    vertical_spacing: float = 40,
+    node_width: float = 200,
+    node_height: float = 120,
+    node_dimensions: Mapping[str, tuple[float, float]] | None = None,
+    origin: tuple[float, float] = (0, 0),
+    bounds: tuple[float, float, float, float] | None = None,
+) -> dict[str, Any]:
+    """Return a deep copy with layered ``x``/``y`` placement; never save or run it.
+
+    Dimensions and spacing are canvas units. ``node_dimensions`` overrides the
+    default width/height by node ID. Optional bounds are (x, y, width, height);
+    the complete result must fit without clipping or rescaling.
+    """
+    horizontal_spacing = _number(horizontal_spacing, nonnegative=True)
+    vertical_spacing = _number(vertical_spacing, nonnegative=True)
+    node_width = _number(node_width, positive=True)
+    node_height = _number(node_height, positive=True)
+    origin_x, origin_y = (_number(value) for value in _sequence(origin, 2))
+    rectangle = None
+    if bounds is not None:
+        left, top, width, height = _sequence(bounds, 4)
+        left, top = _number(left), _number(top)
+        right = _advance(left, _number(width, positive=True))
+        bottom = _advance(top, _number(height, positive=True))
+        rectangle = left, top, right, bottom
+
+    adjacency = _graph_structure(graph)
+    dimensions = {node: (node_width, node_height) for node in adjacency}
+    if node_dimensions is not None:
+        if not isinstance(node_dimensions, Mapping):
+            raise LayoutError("invalid_geometry")
+        for node, size in node_dimensions.items():
+            if type(node) is not str or node not in adjacency:
+                raise LayoutError("unknown_node_dimension")
+            width, height = _sequence(size, 2)
+            dimensions[node] = _number(width, positive=True), _number(height, positive=True)
+
+    columns: dict[int, list[str]] = {}
+    for node, rank in sorted(_layers(adjacency).items()):
+        columns.setdefault(rank, []).append(node)
+    positions: dict[str, tuple[float, float]] = {}
+    x = origin_x
+    for rank in sorted(columns):
+        y = origin_y
+        right = x
+        members = columns[rank]
+        for index, node in enumerate(members):
+            width, height = dimensions[node]
+            node_right, bottom = _advance(x, width), _advance(y, height)
+            right = max(right, node_right)
+            if rectangle is not None:
+                left_limit, top_limit, right_limit, bottom_limit = rectangle
+                if x < left_limit or y < top_limit or node_right > right_limit or bottom > bottom_limit:
+                    raise LayoutError("bounds_exceeded")
+            positions[node] = x, y
+            if index + 1 < len(members):
+                y = _advance(bottom, vertical_spacing)
+        if rank + 1 < len(columns):
+            x = _advance(right, horizontal_spacing)
+
+    result = deepcopy(graph)
+    for node in result["nodes"]:
+        node["x"], node["y"] = positions[node["id"]]
+    return result
