@@ -1,0 +1,135 @@
+"""Finite arithmetic and numeric comparisons through ordinary Python leaves."""
+
+import math
+import operator
+from types import MappingProxyType
+
+from plaina.api import ApiError, detached
+
+__all__ = ["calculate", "math_definition"]
+
+_OPERATIONS = MappingProxyType({
+    "add": operator.add,
+    "subtract": operator.sub,
+    "multiply": operator.mul,
+    "divide": operator.truediv,
+    "equal": operator.eq,
+    "not_equal": operator.ne,
+    "less_than": operator.lt,
+    "less_equal": operator.le,
+    "greater_than": operator.gt,
+    "greater_equal": operator.ge,
+})
+_COMPARISONS = frozenset({
+    "equal", "not_equal", "less_than", "less_equal", "greater_than", "greater_equal",
+})
+
+
+def _operation(name):
+    if type(name) is not str or name not in _OPERATIONS:
+        raise ApiError("invalid_declaration", "Unknown arithmetic or comparison operation")
+    return _OPERATIONS[name]
+
+
+def calculate(operation: str, left: int | float, right: int | float) -> int | float | bool:
+    """Compute with finite built-in numbers; reject coercion and nonfinite results.
+
+    Integers retain Python precision. Division and mixed float arithmetic use
+    Python floating-point semantics. Booleans are not numeric operands.
+    """
+    function = _operation(operation)
+    for name, value in (("left", left), ("right", right)):
+        if type(value) not in (int, float):
+            raise ApiError("invalid_command", f"{name} must be an integer or float, excluding booleans")
+        if type(value) is float and not math.isfinite(value):
+            raise ApiError("invalid_command", f"{name} must be finite")
+    if operation == "divide" and right == 0:
+        raise ApiError("invalid_result", "Division by zero; supply a nonzero right input")
+    try:
+        result = function(left, right)
+    except OverflowError:
+        raise ApiError("invalid_result", "Arithmetic overflow; use smaller operands") from None
+    if type(result) is float and not math.isfinite(result):
+        raise ApiError("invalid_result", "Arithmetic result is nonfinite; use smaller operands")
+    return result
+
+
+def _execute(operation, inputs):
+    result = calculate(operation, inputs["left"]["value"]["value"],
+                       inputs["right"]["value"]["value"])
+    return {"value": {"kind": "json", "value": result}}
+
+
+def execute_add(context, inputs):
+    return _execute("add", inputs)
+
+
+def execute_subtract(context, inputs):
+    return _execute("subtract", inputs)
+
+
+def execute_multiply(context, inputs):
+    return _execute("multiply", inputs)
+
+
+def execute_divide(context, inputs):
+    return _execute("divide", inputs)
+
+
+def execute_equal(context, inputs):
+    return _execute("equal", inputs)
+
+
+def execute_not_equal(context, inputs):
+    return _execute("not_equal", inputs)
+
+
+def execute_less_than(context, inputs):
+    return _execute("less_than", inputs)
+
+
+def execute_less_equal(context, inputs):
+    return _execute("less_equal", inputs)
+
+
+def execute_greater_than(context, inputs):
+    return _execute("greater_than", inputs)
+
+
+def execute_greater_equal(context, inputs):
+    return _execute("greater_equal", inputs)
+
+
+def _value_type(kind):
+    return {"type": "object", "required": ["kind", "value"],
+            "additionalProperties": False,
+            "properties": {"kind": {"const": "json"}, "value": {"type": kind}}}
+
+
+def math_definition(code: dict, operation: str) -> dict:
+    """Declare a stateless pure leaf backed by a retained copy of this module.
+
+    Supply the ordinary Code record with the source capture, its SHA256 and the
+    installed host artifact SHA256. Only the detached entrypoint is replaced.
+    Publication and source/artifact validation belong to Runtime.
+    """
+    _operation(operation)
+    code = detached(code)
+    code["entrypoint"] = "execute_" + operation
+    return {
+        "ports": [
+            {"id": "run", "direction": "in", "mode": "action",
+             "cardinality": "one", "type": {"type": "null"}},
+            {"id": "left", "direction": "in", "mode": "value",
+             "cardinality": "one", "type": _value_type("number")},
+            {"id": "right", "direction": "in", "mode": "value",
+             "cardinality": "one", "type": _value_type("number")},
+            {"id": "value", "direction": "out", "mode": "value",
+             "cardinality": "one",
+             "type": _value_type("boolean" if operation in _COMPARISONS else "number")},
+        ],
+        "defaults": {},
+        "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
+        "execution": {"behavior": "pure", "effects": []},
+        "implementation": {"kind": "python", "code": code},
+    }
