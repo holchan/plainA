@@ -1,0 +1,132 @@
+# Inspecting node definitions
+
+`plaina.catalog.DefinitionCatalog` supplies palette and connector consumers with
+read-only observations of the definitions persisted in an open `Workspace`.
+It uses the same canonical records as the runtime; it creates no registry,
+index, definitions, placements or executions. Import the module directly:
+
+```python
+from plaina.catalog import DefinitionCatalog
+from plaina.runtime import open_workspace
+
+with open_workspace("workspace") as runtime:
+    catalog = DefinitionCatalog(runtime.workspace)
+    page = catalog.query("text", implementation_kind="python", limit=20)
+    for entry in page["entries"]:
+        print(entry["label"], entry["execution"])
+        declaration = catalog.inspect(entry["definition"])
+        assert declaration["revision"] == entry["definition"]["revision"]
+```
+
+An empty workspace returns no entries. Declare nodes through the runtime's
+`definition.put` command or create a composition before searching. The catalog
+borrows the workspace and does not open, close or recover it. Opening a workspace
+is a separate runtime operation with its documented recovery behavior.
+
+## Query results
+
+`query(text="", *, implementation_kind=None, behavior=None, effect=None,
+direction=None, mode=None, port_type=None, offset=0, limit=100)` returns:
+
+| Field | Meaning |
+| --- | --- |
+| `entries` | Detached definition projections, ordered by object ID ascending. |
+| `total` | Number of matching definitions before pagination. |
+| `offset` | Requested offset into the matching definitions. |
+| `cursor` | Workspace change cursor observed in the same read transaction. |
+
+Each entry contains `definition` (the public `{ref, revision}` DefinitionRef),
+`label`, `label_source`, `implementation_kind`, `ports`, `execution` and
+`capabilities`. Distinct identities remain distinct even when their bodies and
+revisions match. All persisted definitions are searchable, including compositions
+and earlier definitions still retained after graph edits. This is not a list of
+placed nodes, a current-definition-family selector or a curated builtin palette.
+
+The current Definition contract has no authored display label. Python labels
+come from the declared entrypoint (`label_source="python_entrypoint"`);
+composition/repeat labels use the implementation kind
+(`label_source="implementation_kind"`). These labels need not be unique.
+Placement names do not rename a definition. Ports retain their exact declared
+`id`, `direction`, `type`, `cardinality` and `mode`; their IDs serve as labels.
+No schemas are reduced to a type name and no defaults, effects or ports are
+inferred from source code.
+
+`execution` preserves the declaration's `behavior` and ordered `effects` list.
+`capabilities` is `None` (unknown): the definition contract does not declare a
+capability inventory. Empty effects mean an empty *declared* list, not proof
+that trusted Python has no effects. Inspection does not establish environment,
+provider, source, permission or execution availability.
+
+## Explicit filtering
+
+Search is a case-insensitive literal substring (Unicode case folding) across
+the derived label, object ID, revision, implementation kind, behavior, effect
+names and port IDs. It does not search source code, state, defaults or schemas.
+Empty text matches all definitions. Whitespace is significant. No regular
+expression, SQL expression or caller callback is evaluated.
+
+All supplied filters combine with AND. `implementation_kind`, `behavior` and
+`effect` match exact, case-sensitive declarations. Unknown nonempty names match
+nothing; they do not imply a supported capability. `effect` requires membership
+in the declared effects list. `direction` is `in` or `out`; `mode` is `value`
+or `action`.
+
+Port filters must all match the **same port**. Inside the open-workspace block:
+
+```python
+matches = catalog.query(direction="in", mode="value",
+                        port_type={"type": "string"})
+```
+
+`port_type` accepts a supported schema object and matches its canonical JSON
+encoding exactly: object key order is ignored, array order and JSON scalar
+types are preserved. `{}` matches a declared `{}` schema only; omitting the
+filter leaves types unrestricted. This is a declaration search, not schema
+subsumption or a connection-validation API. The runtime remains responsible for
+validating graph edits and actual values.
+
+`offset` must be a nonnegative integer and `limit` an integer from 1 to 1000;
+booleans are refused. A page beyond the end is empty and still reports `total`.
+Each call reads current records in one transaction. Separate pages do not pin
+one snapshot across intervening edits; compare cursors and restart pagination
+if needed. Queries scan all definition metadata to compute an exact total,
+retaining at most `limit` projections plus one decoded definition. There is no
+full-text index or large-catalog latency guarantee.
+
+## Inspecting exact declarations and failures
+
+`inspect(definition)` accepts a public DefinitionRef dictionary or the
+`plaina.api.DefinitionRef` record. It returns `{ref, revision, body, cursor}` with
+the full canonical Definition body. It verifies workspace, object kind and
+revision; it never substitutes a different revision. Returned values can be
+edited locally without changing persisted records or future queries.
+
+Calls raise `plaina.api.ApiError`. Invalid query arguments or malformed
+DefinitionRefs raise `invalid_selection`; unsupported filter schemas raise
+`unsupported_schema`. Strict JSON codec errors retain their own codes. Foreign,
+missing, stale or non-definition references raise `missing_reference`. Calls
+after the workspace closes raise `interrupted`. Storage/decoding failures remain
+visible rather than returning a success-shaped empty catalog.
+
+Neither query nor inspect reads source captures, imports declared Python modules,
+evaluates ports, instantiates definitions or submits work. Selecting a palette
+entry or previewing a connector therefore has no execution consequence. Creation,
+connection and explicit Play remain separate runtime commands.
+
+## Verification
+
+From the checkout with the installed wheel on `PYTHONPATH` (see
+[development](development.md) for isolated target installation):
+
+```powershell
+python -m pytest tests/test_catalog.py tests/test_definitions.py tests/test_workspace.py -q -p no:cacheprovider
+```
+
+The catalog tests admit real source captures and definitions through runtime
+commands, query SQLite records, close and reopen the workspace, compare all
+persistent tables before/after inspection, and observe filesystem sentinels for
+unwanted module loading and invocation. They cover filters, exact schemas,
+pagination, distinct identities, detached results and visible reference errors.
+Installed-wheel packaging checks are described in [development](development.md).
+This module provides a Python adapter; browser palette and connector wiring are
+consumer responsibilities.

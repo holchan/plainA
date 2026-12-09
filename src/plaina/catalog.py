@@ -1,0 +1,94 @@
+"""Read-only projections of canonical workspace definitions; never load leaves."""
+
+from .api import ApiError, check_schema, decode, detached, encode, plain, validate_record
+
+
+def _entry(ref, revision, body):
+    implementation = body["implementation"]
+    kind = implementation["kind"]
+    # Definitions have no authored display name in plaina.local/1. Instance
+    # names belong to placements and must not become definition metadata.
+    label = implementation["code"]["entrypoint"] if kind == "python" else kind
+    return {"definition": {"ref": ref, "revision": revision},
+            "label": label,
+            "label_source": "python_entrypoint" if kind == "python" else "implementation_kind",
+            "implementation_kind": kind, "ports": body["ports"],
+            "execution": body["execution"], "capabilities": None}
+
+
+class DefinitionCatalog:
+    """Observe an already-open Workspace without owning its lifetime or state.
+
+    Calls raise ApiError on invalid arguments, stale/missing references or a
+    closed workspace. Returned dictionaries are detached observations.
+    """
+
+    def __init__(self, workspace):
+        self.workspace = workspace
+
+    def inspect(self, definition):
+        """Read the complete declaration at an exact public DefinitionRef."""
+        definition = detached(plain(definition))
+        validate_record("DefinitionRef", definition, "invalid_selection")
+        with self.workspace.read() as connection:
+            row = self.workspace.get(connection, definition["ref"], "definition")
+            if row["revision"] != definition["revision"]:
+                raise ApiError("missing_reference", "Definition revision differs", [definition["ref"]])
+            return {"ref": row["ref"], "revision": row["revision"],
+                    "body": row["body"], "cursor": self.workspace.cursor(connection)}
+
+    def query(self, text="", *, implementation_kind=None, behavior=None, effect=None,
+              direction=None, mode=None, port_type=None, offset=0, limit=100):
+        """Search declaration metadata, combining supplied filters with AND.
+
+        Port filters must match the same port. Schema equality is a declaration
+        filter, not a claim of connectability or execution availability.
+        """
+        if type(text) is not str:
+            raise ApiError("invalid_selection", "Search text must be a string")
+        for name, value in (("implementation_kind", implementation_kind),
+                            ("behavior", behavior), ("effect", effect)):
+            if value is not None and (type(value) is not str or not value):
+                raise ApiError("invalid_selection", f"{name} must be a nonempty string or None")
+        if direction is not None and direction not in ("in", "out"):
+            raise ApiError("invalid_selection", "Direction must be in, out or None")
+        if mode is not None and mode not in ("value", "action"):
+            raise ApiError("invalid_selection", "Mode must be value, action or None")
+        if (type(offset) is not int or offset < 0
+                or type(limit) is not int or not 1 <= limit <= 1000):
+            raise ApiError("invalid_selection", "Offset must be nonnegative; limit must be 1..1000")
+        if port_type is not None:
+            port_type = detached(plain(port_type))
+            if type(port_type) is not dict:
+                raise ApiError("invalid_selection", "Port type must be a schema object or None")
+            check_schema(port_type)
+        encoded_type = None if port_type is None else encode(port_type)
+        needle = text.casefold()
+        entries = []
+        total = 0
+        with self.workspace.read() as connection:
+            cursor = self.workspace.cursor(connection)
+            rows = connection.execute(
+                "SELECT id,revision,body FROM objects WHERE kind='definition' ORDER BY id")
+            for row in rows:
+                entry = _entry(self.workspace.ref(row["id"]), row["revision"], decode(row["body"]))
+                execution = entry["execution"]
+                if (implementation_kind is not None and implementation_kind != entry["implementation_kind"]
+                        or behavior is not None and behavior != execution["behavior"]
+                        or effect is not None and effect not in execution["effects"]):
+                    continue
+                if any(value is not None for value in (direction, mode, port_type)):
+                    if not any((direction is None or port["direction"] == direction)
+                               and (mode is None or port["mode"] == mode)
+                               and (encoded_type is None or encode(port["type"]) == encoded_type)
+                               for port in entry["ports"]):
+                        continue
+                terms = [entry["label"], row["id"], row["revision"], entry["implementation_kind"],
+                         execution["behavior"], *execution["effects"],
+                         *(port["id"] for port in entry["ports"])]
+                if needle and not any(needle in term.casefold() for term in terms):
+                    continue
+                if offset <= total < offset + limit:
+                    entries.append(entry)
+                total += 1
+        return {"entries": entries, "total": total, "offset": offset, "cursor": cursor}
