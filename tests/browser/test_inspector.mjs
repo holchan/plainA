@@ -1,0 +1,369 @@
+import assert from 'node:assert/strict';
+import { after, before, beforeEach, test } from 'node:test';
+import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
+
+// No driver package or installed application state: each run owns a temporary profile,
+// loopback fixture server and headless browser. CDP drives real input and hit testing.
+const root = new URL('../../', import.meta.url);
+// An explicit installed directory is authoritative: never fall back to checkout assets.
+const installedAssets = process.env.PLAINA_INSPECTOR_ASSETS;
+const assets = installedAssets || fileURLToPath(new URL('src/plaina/web/', root));
+const moduleURL = installedAssets ? '/inspector.js' : '/src/plaina/web/inspector.js';
+const styleURL = installedAssets ? '/inspector.css' : '/src/plaina/web/inspector.css';
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+let server, browser, profile, cdp, origin;
+let browserExited;
+const browserErrors = [];
+
+class CDP {
+  constructor(socket) {
+    this.socket = socket;
+    this.sequence = 0;
+    this.pending = new Map();
+    socket.addEventListener('message', event => {
+      const value = JSON.parse(event.data);
+      if (value.method === 'Runtime.exceptionThrown') browserErrors.push(value.params.exceptionDetails.text);
+      if (!value.id) return;
+      const request = this.pending.get(value.id);
+      if (!request) return;
+      this.pending.delete(value.id);
+      clearTimeout(request.timer);
+      if (value.error) request.reject(new Error(JSON.stringify(value.error)));
+      else request.resolve(value.result);
+    });
+    socket.addEventListener('close', () => {
+      for (const request of this.pending.values()) {
+        clearTimeout(request.timer);
+        request.reject(new Error('Browser connection closed.'));
+      }
+      this.pending.clear();
+    });
+  }
+
+  call(method, params = {}) {
+    const id = ++this.sequence;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Browser command timed out: ${method}`));
+      }, 8_000);
+      this.pending.set(id, { resolve, reject, timer });
+      this.socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evaluate(expression) {
+    const response = await this.call('Runtime.evaluate', {
+      expression, awaitPromise: true, returnByValue: true,
+    });
+    if (response.exceptionDetails) {
+      throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text);
+    }
+    return response.result.value;
+  }
+}
+
+async function until(check, message) {
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline) {
+    const value = await check();
+    if (value) return value;
+    await delay(20);
+  }
+  throw new Error(message);
+}
+
+async function executable() {
+  if (process.env.PLAINA_BROWSER) {
+    await access(process.env.PLAINA_BROWSER);
+    return process.env.PLAINA_BROWSER;
+  }
+  const candidates = process.platform === 'win32' ? [
+    'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  ] : process.platform === 'darwin' ? [
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ] : ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'];
+  for (const candidate of candidates) {
+    try { await access(candidate); return candidate; } catch { /* Probe known executable locations. */ }
+  }
+  throw new Error('Headless browser prerequisite missing. Set PLAINA_BROWSER to a Chromium executable.');
+}
+
+before(async () => {
+  const source = await readFile(join(assets, 'inspector.js'));
+  const css = await readFile(join(assets, 'inspector.css'));
+  server = createServer((request, response) => {
+    if (request.url === moduleURL) {
+      response.writeHead(200, { 'Content-Type': 'text/javascript' });
+      response.end(source);
+    } else if (request.url === styleURL) {
+      response.writeHead(200, { 'Content-Type': 'text/css' });
+      response.end(css);
+    } else if (request.url === '/') {
+      response.writeHead(200, { 'Content-Type': 'text/html' });
+      response.end(`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="${installedAssets ? './inspector.css' : styleURL}"><title>Node inspector fixture</title><main></main>`);
+    } else {
+      response.writeHead(404).end();
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  origin = `http://127.0.0.1:${server.address().port}`;
+  profile = await mkdtemp(join(process.platform === 'win32' ? 'C:/tmp' : tmpdir(), 'plaina-inspector-browser-'));
+  browser = spawn(await executable(), [
+    '--headless=new', '--no-first-run', '--no-default-browser-check',
+    '--disable-background-networking', '--remote-debugging-address=127.0.0.1',
+    '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
+  ], { windowsHide: true, stdio: 'ignore' });
+  browserExited = new Promise((resolve, reject) => {
+    browser.once('exit', resolve);
+    browser.once('error', reject);
+  });
+  // Observe spawn failures immediately rather than leaving an unhandled rejection.
+  browserExited.catch(() => {});
+  const port = await until(async () => {
+    try {
+      const value = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0];
+      return /^\d+$/.test(value) ? value : false;
+    } catch (error) {
+      // Windows can deny reads while Chromium is publishing this file.
+      if (!['ENOENT', 'EBUSY'].includes(error.code)) throw error;
+      return false;
+    }
+  }, 'Browser did not publish its debugging port.');
+  const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  const socket = new WebSocket(pages.find(page => page.type === 'page').webSocketDebuggerUrl);
+  await once(socket, 'open');
+  cdp = new CDP(socket);
+  await cdp.call('Page.enable');
+  await cdp.call('Runtime.enable');
+  await cdp.call('Emulation.setDeviceMetricsOverride', { width: 1000, height: 1000, deviceScaleFactor: 1, mobile: false });
+});
+
+after(async () => {
+  try {
+    if (cdp) {
+      // Closing the browser may close the socket before its acknowledgement.
+      await cdp.call('Browser.close').catch(error => {
+        if (!/connection closed/i.test(error.message)) throw error;
+      });
+      await until(() => browser.exitCode !== null, 'Headless browser did not exit.');
+      await browserExited;
+    } else if (browser && browser.exitCode === null) {
+      browser.kill();
+      await browserExited;
+    }
+  } finally {
+    if (server) await new Promise(resolve => server.close(resolve));
+    if (profile) await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+  assert.deepEqual(browserErrors, [], 'No uncaught browser exceptions');
+});
+
+beforeEach(async () => {
+  await cdp.call('Page.navigate', { url: `${origin}/` });
+  await until(() => cdp.evaluate(`location.origin === ${JSON.stringify(origin)} && document.readyState === 'complete'`), 'Fixture failed to load.');
+  await cdp.evaluate(`(async () => {
+    const { mountInspector } = await import(${JSON.stringify(moduleURL)});
+    window.mountInspector = mountInspector;
+    window.host = {node: {id: 'text-1', label: 'Summarize notes',
+      inputs: {text: 'Release notes', count: 2, enabled: true, optional: null,
+        nested: {tags: ['release', false, 3]}}, x: 25, ports: [{id: 'text', direction: 'in'}]}};
+    window.original = JSON.stringify(host);
+    window.changes = [];
+    window.runs = 0;
+    window.view = mountInspector({container: document.querySelector('main'), state: host,
+      onChange: node => { changes.push(node); if (window.echo) view.setState({node}); },
+      onRun: () => runs++});
+    window.label = document.querySelector('[name="label"]');
+    window.inputs = document.querySelector('[name="inputs"]');
+  })()`);
+});
+
+async function click(selector) {
+  const point = await cdp.evaluate(`(() => {
+    const element = document.querySelector(${JSON.stringify(selector)});
+    element.scrollIntoView({block: 'center'});
+    const box = element.getBoundingClientRect();
+    return {x: box.x + box.width / 2, y: box.y + box.height / 2};
+  })()`);
+  await cdp.call('Input.dispatchMouseEvent', {type: 'mousePressed', ...point, button: 'left', clickCount: 1});
+  await cdp.call('Input.dispatchMouseEvent', {type: 'mouseReleased', ...point, button: 'left', clickCount: 1});
+}
+
+async function key(key, modifiers = 0) {
+  const codes = {Tab: 9, Enter: 13, a: 65};
+  await cdp.call('Input.dispatchKeyEvent', {type: 'keyDown', key,
+    code: key.length === 1 ? `Key${key.toUpperCase()}` : key,
+    windowsVirtualKeyCode: codes[key], modifiers, ...(key === 'Enter' ? {text: '\r'} : {})});
+  await cdp.call('Input.dispatchKeyEvent', {type: 'keyUp', key, modifiers});
+}
+
+async function edit(selector, text) {
+  await click(selector);
+  await key('a', process.platform === 'darwin' ? 4 : 2);
+  await cdp.call('Input.insertText', {text});
+}
+
+const labelSelector = '[name="label"]';
+const inputsSelector = '[name="inputs"]';
+
+test('selection, visible labelled controls, scoped CSS and explicit keyboard apply', async () => {
+  assert.deepEqual(await cdp.evaluate(`({label: label.value, inputs: JSON.parse(inputs.value),
+    labels: [label.labels[0].textContent, inputs.labels[0].textContent],
+    rootDisplay: getComputedStyle(document.querySelector('.plaina-inspector')).display,
+    hostDisplay: getComputedStyle(document.querySelector('main')).display})`), {
+    label: 'Summarize notes',
+    inputs: {text: 'Release notes', count: 2, enabled: true, optional: null, nested: {tags: ['release', false, 3]}},
+    labels: ['Label', 'Inputs (JSON object)'], rootDisplay: 'grid', hostDisplay: 'block',
+  });
+  await edit(labelSelector, 'Draft summary');
+  await edit(inputsSelector, '{"text":"New notes","items":[null,true,4,{"name":"café"}],"__proto__":{"safe":true}}');
+  assert.equal(await cdp.evaluate('changes.length'), 0, 'Editing is only a draft.');
+  await key('Tab');
+  assert.equal(await cdp.evaluate('document.activeElement.textContent'), 'Apply changes');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate('changes'), [{
+    id: 'text-1', label: 'Draft summary',
+    inputs: JSON.parse('{"text":"New notes","items":[null,true,4,{"name":"café"}],"__proto__":{"safe":true}}'),
+    x: 25, ports: [{id: 'text', direction: 'in'}],
+  }]);
+  assert.equal(await cdp.evaluate('JSON.stringify(host) === original && runs === 0'), true);
+  await cdp.evaluate(`changes[0].ports[0].id = 'changed'; changes[0].inputs.items[3].name = 'changed'`);
+  assert.equal(await cdp.evaluate('JSON.stringify(host) === original'), true, 'Callback payload is detached.');
+});
+
+test('invalid JSON, non-object inputs and overflowing numbers show errors without callbacks', async () => {
+  for (const invalid of ['{"text":', '{"x":1,}', 'null', '[]', 'false', '12', '"text"', '{"n":1e400}', '{"nested":[1e400]}']) {
+    await edit(inputsSelector, invalid);
+    await click('button');
+    assert.deepEqual(await cdp.evaluate(`({calls: changes.length, invalid: inputs.getAttribute('aria-invalid'),
+      errorVisible: !!document.querySelector('[role="alert"]').getBoundingClientRect().height,
+      hasError: document.querySelector('[role="alert"]').textContent.length > 0,
+      draft: inputs.value, untouched: JSON.stringify(host) === original, runs})`), {
+      calls: 0, invalid: 'true', errorVisible: true, hasError: true, draft: invalid, untouched: true, runs: 0,
+    });
+  }
+  await edit(inputsSelector, '{}');
+  assert.equal(await cdp.evaluate(`inputs.getAttribute('aria-invalid')`), 'false');
+  await click('button');
+  assert.deepEqual(await cdp.evaluate('changes[0].inputs'), {});
+});
+
+test('unchanged state preserves draft fields, DOM identity, focus, cursor and parse error', async () => {
+  await edit(labelSelector, 'Unapplied label');
+  await cdp.evaluate('label.setSelectionRange(2, 7)');
+  await cdp.evaluate('view.setState(JSON.parse(original))');
+  assert.deepEqual(await cdp.evaluate(`({same: label === document.querySelector('[name="label"]'),
+    focus: document.activeElement === label, text: label.value, start: label.selectionStart, end: label.selectionEnd})`),
+  {same: true, focus: true, text: 'Unapplied label', start: 2, end: 7});
+  await edit(inputsSelector, '{"draft":');
+  await cdp.evaluate(`inputs.setSelectionRange(3, 6); view.setState(JSON.parse(original))`);
+  assert.deepEqual(await cdp.evaluate(`({same: inputs === document.querySelector('[name="inputs"]'),
+    focus: document.activeElement === inputs, text: inputs.value, start: inputs.selectionStart,
+    end: inputs.selectionEnd, invalid: inputs.getAttribute('aria-invalid'), calls: changes.length})`),
+  {same: true, focus: true, text: '{"draft":', start: 3, end: 6, invalid: 'true', calls: 0});
+  await cdp.call('Input.insertText', {text: 'xy'});
+  assert.equal(await cdp.evaluate('inputs.value'), '{"dxyt":');
+});
+
+test('echoed valid changes preserve JSON formatting and focus through unrelated updates', async () => {
+  await cdp.evaluate('window.echo = true');
+  await edit(inputsSelector, '{ "first" : [1, 2], "last" : null }');
+  await cdp.evaluate('inputs.setSelectionRange(5, 9)');
+  // Real submit input, followed by focus restoration to test a later state notification.
+  await click('button');
+  await click(inputsSelector);
+  await cdp.evaluate(`inputs.setSelectionRange(5, 9);
+    view.setState({node: {...changes[0], x: 90, inputs: {last: null, first: [1, 2]}}})`);
+  assert.deepEqual(await cdp.evaluate(`({text: inputs.value, start: inputs.selectionStart,
+    end: inputs.selectionEnd, focus: document.activeElement === inputs, calls: changes.length})`),
+  {text: '{ "first" : [1, 2], "last" : null }', start: 5, end: 9, focus: true, calls: 1});
+  await edit(labelSelector, 'Renamed again');
+  await click('button');
+  assert.equal(await cdp.evaluate('changes[1].x'), 90, 'Proposals preserve current host metadata.');
+});
+
+test('external updates replace only changed fields and switching selection discards old drafts', async () => {
+  await edit(inputsSelector, '{"draft":');
+  await cdp.evaluate(`inputs.setSelectionRange(2, 5);
+    view.setState({node: {...host.node, label: 'External label'}})`);
+  assert.deepEqual(await cdp.evaluate(`({label: label.value, draft: inputs.value,
+    focus: document.activeElement === inputs, start: inputs.selectionStart, end: inputs.selectionEnd})`),
+  {label: 'External label', draft: '{"draft":', focus: true, start: 2, end: 5});
+  await cdp.evaluate(`view.setState({node: {...host.node, inputs: {external: 9}}})`);
+  assert.deepEqual(await cdp.evaluate('JSON.parse(inputs.value)'), {external: 9});
+  assert.equal(await cdp.evaluate(`inputs.getAttribute('aria-invalid')`), 'false');
+  await edit(labelSelector, 'Old node draft');
+  await cdp.evaluate(`view.setState({node: {id: 'file-2', label: 'Read notes', inputs: {path: 'notes.txt'}}})`);
+  assert.equal(await cdp.evaluate('label.value'), 'Read notes');
+  await click('button');
+  assert.deepEqual(await cdp.evaluate('changes'), [{id: 'file-2', label: 'Read notes', inputs: {path: 'notes.txt'}}]);
+  await cdp.evaluate('view.setState({node: null})');
+  assert.deepEqual(await cdp.evaluate(`({visible: document.querySelector('form').hidden,
+    empty: document.querySelector('.plaina-inspector > p').textContent, fields: [label.value, inputs.value], runs})`),
+  {visible: true, empty: 'Select a node to edit its properties.', fields: ['', ''], runs: 0});
+  await cdp.evaluate('view.setState(host)');
+  assert.equal(await cdp.evaluate('label.value'), 'Summarize notes');
+});
+
+test('malicious labels, input keys and values remain literal and never execute', async () => {
+  const malicious = '<img src=x onerror="window.attacked=1"><script>window.attacked=2</script>';
+  const data = {node: {id: malicious, label: malicious, inputs: {[malicious]: malicious}}};
+  await cdp.evaluate(`view.setState(${JSON.stringify(data)})`);
+  assert.equal(await cdp.evaluate('label.value'), malicious);
+  assert.deepEqual(await cdp.evaluate('JSON.parse(inputs.value)'), data.node.inputs);
+  await click('button');
+  assert.deepEqual(await cdp.evaluate('changes[0]'), data.node);
+  await edit(labelSelector, malicious + ' edited');
+  await click('button');
+  assert.equal(await cdp.evaluate('changes[1].label'), malicious + ' edited');
+  assert.deepEqual(await cdp.evaluate(`({elements: document.querySelectorAll('main img, main script').length,
+    attacked: !!window.attacked, runs})`), {elements: 0, attacked: false, runs: 0});
+});
+
+test('instances own DOM and listeners; destroy is isolated and stops detached controls', async () => {
+  await cdp.evaluate(`window.otherContainer = document.createElement('aside');
+    document.body.append(otherContainer);
+    window.otherCalls = [];
+    window.other = mountInspector({container: otherContainer, state: {node: null}, onChange: n => otherCalls.push(n)});
+    window.errorIds = Array.from(document.querySelectorAll('[role="alert"]'), element => element.id);
+    window.oldForm = document.querySelector('form');
+    window.sibling = document.createElement('p'); sibling.textContent = 'Caller content';
+    document.querySelector('main').append(sibling);
+    view.destroy(); view.destroy(); view.setState(host);
+    oldForm.dispatchEvent(new Event('submit', {bubbles: true, cancelable: true}));
+    other.setState({node: {id: 'other', label: 'Other node', inputs: {}}});`);
+  assert.deepEqual(await cdp.evaluate(`({main: document.querySelector('main').textContent,
+    calls: changes.length, roots: document.querySelectorAll('.plaina-inspector').length})`),
+  {main: 'Caller content', calls: 0, roots: 1});
+  assert.equal(await cdp.evaluate('new Set(errorIds).size'), 2, 'Error descriptions belong to each instance.');
+  await edit('aside [name="label"]', 'Independent edit');
+  await click('aside button');
+  assert.deepEqual(await cdp.evaluate('otherCalls'), [{id: 'other', label: 'Independent edit', inputs: {}}]);
+});
+
+test('invalid host state is rejected atomically and callback failure keeps a visible draft', async () => {
+  const errors = await cdp.evaluate(`(() => {
+    const invalid = [{}, {node: {id:'x', label:'x', inputs:[]}},
+      {node: {...host.node, inputs: {n: Infinity}}}, {node: {...host.node, inputs: {bad: undefined}}}];
+    return invalid.map(value => { try { view.setState(value); return false; } catch { return true; } });
+  })()`);
+  assert.deepEqual(errors, [true, true, true, true]);
+  assert.equal(await cdp.evaluate('label.value'), 'Summarize notes');
+  await cdp.evaluate(`view.destroy(); window.attempts = 0;
+    view = mountInspector({container: document.querySelector('main'), state: host,
+      onChange: () => { attempts++; throw Error('Host edit refused'); }});`);
+  await edit(labelSelector, 'Retained draft');
+  await click('button');
+  assert.deepEqual(await cdp.evaluate(`({attempts, label: document.querySelector('[name="label"]').value,
+    status: document.querySelector('[role="status"]').textContent, untouched: JSON.stringify(host) === original})`),
+  {attempts: 1, label: 'Retained draft', status: 'Could not apply changes. Your draft is retained; try again.', untouched: true});
+});

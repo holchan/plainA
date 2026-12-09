@@ -1,0 +1,171 @@
+/** Selection-driven property editor. The caller owns selection and accepted state. */
+function snapshot(value, ancestors = new Set()) {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value !== 'object' || ancestors.has(value)
+      || (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype)) {
+    throw new TypeError('Inspector state must contain only JSON-compatible values.');
+  }
+  ancestors.add(value);
+  const copy = Array.isArray(value)
+    ? Array.from(value, item => snapshot(item, ancestors))
+    : Object.fromEntries(Object.entries(value).map(([key, item]) => [key, snapshot(item, ancestors)]));
+  ancestors.delete(value);
+  return copy;
+}
+
+function stateSnapshot(state) {
+  const copy = snapshot(state);
+  const node = copy?.node;
+  if (!copy || Array.isArray(copy) || (node !== null && (!node || Array.isArray(node)
+      || typeof node.id !== 'string' || !node.id || typeof node.label !== 'string'
+      || !node.inputs || typeof node.inputs !== 'object' || Array.isArray(node.inputs)))) {
+    throw new TypeError('Inspector state needs node: null or a node with id, label and inputs object.');
+  }
+  return copy;
+}
+
+function equalJSON(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object'
+      || Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length
+    && keys.every(key => Object.hasOwn(b, key) && equalJSON(a[key], b[key]));
+}
+
+function parseInputs(text) {
+  let inputs;
+  try {
+    inputs = JSON.parse(text);
+  } catch {
+    throw new TypeError('Invalid JSON. Use double-quoted keys and values, without trailing commas.');
+  }
+  if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) {
+    throw new TypeError('Inputs must be a JSON object, for example {"text": "Notes"}.');
+  }
+  // JSON.parse accepts overflowing numbers (for example 1e400) as Infinity.
+  return snapshot(inputs);
+}
+
+export function mountInspector({ container, state, onChange }) {
+  if (!container || container.nodeType !== 1 || !container.ownerDocument) {
+    throw new TypeError('Inspector container must be a DOM element.');
+  }
+  if (typeof onChange !== 'function') throw new TypeError('Inspector onChange callback is required.');
+  let current = stateSnapshot(state);
+  let destroyed = false;
+  const document = container.ownerDocument;
+  const element = (tag, text) => {
+    const result = document.createElement(tag);
+    if (text !== undefined) result.textContent = text;
+    return result;
+  };
+  const root = element('section');
+  root.className = 'plaina-inspector';
+  root.setAttribute('aria-label', 'Node properties');
+  const empty = element('p', 'Select a node to edit its properties.');
+  const form = element('form');
+  const labelField = element('label', 'Label');
+  const label = element('textarea');
+  label.name = 'label';
+  label.rows = 2;
+  labelField.append(label);
+  const inputsField = element('label', 'Inputs (JSON object)');
+  const inputs = element('textarea');
+  inputs.name = 'inputs';
+  inputs.rows = 10;
+  inputs.spellcheck = false;
+  inputsField.append(inputs);
+  const error = element('p', '');
+  error.className = 'plaina-inspector-error';
+  const errorId = document.defaultView.crypto.getRandomValues(new Uint32Array(4));
+  error.id = `plaina-inspector-error-${Array.from(errorId, part => part.toString(16)).join('-')}`;
+  error.setAttribute('role', 'alert');
+  inputs.setAttribute('aria-describedby', error.id);
+  const apply = element('button', 'Apply changes');
+  apply.type = 'submit';
+  const status = element('p', '');
+  status.setAttribute('role', 'status');
+  form.append(labelField, inputsField, error, apply, status);
+  root.append(element('h2', 'Node properties'), empty, form);
+  const events = new document.defaultView.AbortController();
+
+  function validateInputs() {
+    try {
+      const value = parseInputs(inputs.value);
+      error.textContent = '';
+      inputs.setAttribute('aria-invalid', 'false');
+      return value;
+    } catch (cause) {
+      error.textContent = cause.message;
+      inputs.setAttribute('aria-invalid', 'true');
+      return null;
+    }
+  }
+
+  function render(previous) {
+    const node = current.node;
+    empty.hidden = node !== null;
+    form.hidden = node === null;
+    if (!node) {
+      label.value = '';
+      inputs.value = '';
+      error.textContent = '';
+      status.textContent = '';
+      return;
+    }
+    const changedSelection = previous?.id !== node.id;
+    if (changedSelection || previous.label !== node.label) {
+      if (label.value !== node.label) label.value = node.label;
+    }
+    if (changedSelection || !equalJSON(previous.inputs, node.inputs)) {
+      let draftMatches = false;
+      try { draftMatches = equalJSON(parseInputs(inputs.value), node.inputs); } catch { /* Replace superseded invalid draft. */ }
+      if (changedSelection || !draftMatches) inputs.value = JSON.stringify(node.inputs, null, 2);
+      validateInputs();
+    }
+    if (changedSelection || !equalJSON(previous, node)) status.textContent = '';
+  }
+
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (destroyed || !current.node) return;
+    const parsed = validateInputs();
+    if (parsed === null) {
+      inputs.focus();
+      return;
+    }
+    const updated = snapshot({ ...current.node, label: label.value, inputs: parsed });
+    status.textContent = '';
+    try {
+      onChange(updated);
+      if (!destroyed && current.node?.id === updated.id) status.textContent = 'Changes proposed.';
+    } catch {
+      status.textContent = 'Could not apply changes. Your draft is retained; try again.';
+    }
+  }, { signal: events.signal });
+  inputs.addEventListener('input', () => {
+    status.textContent = '';
+    validateInputs();
+  }, { signal: events.signal });
+  label.addEventListener('input', () => { status.textContent = ''; }, { signal: events.signal });
+  render(null);
+  container.append(root);
+
+  return {
+    setState(nextState) {
+      if (destroyed) return;
+      const next = stateSnapshot(nextState);
+      const previous = current.node;
+      current = next;
+      render(previous);
+    },
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      events.abort();
+      root.remove();
+    },
+  };
+}
