@@ -1,0 +1,63 @@
+.plaina-tabs {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  font: 1rem system-ui, sans-serif;
+}
+
+.plaina-tabs .plaina-tabs-list {
+  display: flex;
+  min-width: 0;
+  overflow-x: auto;
+  padding: 0.25rem;
+}
+
+.plaina-tabs .plaina-tabs-item {
+  display: flex;
+  flex: 0 0 auto;
+  border: 1px solid #777;
+  border-radius: 0.25rem;
+}
+
+.plaina-tabs button {
+  color: #202020;
+  background: #f4f4f4;
+  border: 0;
+  padding: 0.5rem 0.75rem;
+  font: inherit;
+  cursor: pointer;
+}
+
+.plaina-tabs [role="tab"] {
+  max-width: 20rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plaina-tabs [aria-selected="true"] {
+  color: #102747;
+  background: #dceaff;
+  box-shadow: inset 0 -3px #245894;
+}
+
+.plaina-tabs button:focus-visible {
+  outline: 2px solid #245894;
+  outline-offset: -3px;
+}
+
+.plaina-tabs .plaina-tabs-close {
+  min-width: 2.25rem;
+}
+
+.plaina-tabs .plaina-tabs-reopen {
+  flex: 0 0 auto;
+  border: 1px solid #777;
+  border-radius: 0.25rem;
+}
+
+.plaina-tabs button:disabled {
+  color: #666;
+  cursor: default;
+}
