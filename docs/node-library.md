@@ -1,0 +1,169 @@
+# Data transformation nodes
+
+`plaina.node_library.node_definition(code, operation)` builds ordinary immutable
+Runtime definition bodies. Publish them with `definition.put`, place them with
+`graph.edit`, and connect their value ports. There is no separate registry or
+executor. All eight operations are pure, have empty instance state, declare no
+effects, and make no network, model or process calls. Construction and editing
+do not activate work.
+
+## Ports and values
+
+Each node has one output named `value`. Inputs and outputs use the Runtime's
+tagged Values: text is `{"kind":"text","value":"..."}` and JSON is
+`{"kind":"json","value":...}`. A JSON string remains a JSON Value; it is not
+implicitly converted to a text Value.
+Runtime detaches and normalizes JSON records, so object key order and original
+JSON spelling/whitespace are not preserved by a decode/encode graph.
+
+| Operation | Inputs | Output / behavior |
+| --- | --- | --- |
+| `decode_json` | `input`: one text | JSON: parse one strict JSON document. |
+| `encode_json` | `input`: one JSON | Text: compact JSON with Unicode preserved. |
+| `encode_text` | `input`: one text | JSON array of integer UTF-8 octets (0–255). |
+| `decode_text` | `input`: one JSON octet array | Text: strict UTF-8, without replacement or trimming. |
+| `select` | `input`: one JSON; `path`: one JSON array of strings/nonnegative integers | JSON: select nested object keys/array indices. Empty path returns the entire input. |
+| `collect` | `items`: many JSON | JSON array of payloads, preserving order, duplicates, nulls and nested arrays. |
+| `concat` | `items`: many JSON arrays | JSON array: concatenate exactly one level. |
+| `merge` | `items`: many JSON objects | JSON object: merge disjoint keys; duplicate keys fail even when values agree. |
+
+An unbound `many` input produces `[]` for `collect`/`concat` and `{}` for `merge`.
+Bindings use unique integer `order` values, independent of insertion order.
+The Runtime supplies a many input as one Observation whose payload is an array
+of tagged Values. These adapters consume that actual ABI. Explicit submission
+of many inputs is unsupported by Runtime; use graph bindings. Outputs always
+have cardinality `one`, including JSON array outputs.
+
+Use `path: {"kind":"json","value":["rows",0,"name"]}` in instance settings or
+bind a compatible path output. Segments are literal: a slash or dot in a key
+has no special meaning. Numeric strings select object keys; integer segments
+select array indices. Negative indices, booleans and implicit coercions are
+unsupported. Missing and null remain distinct: selecting a present null succeeds;
+selecting an absent key fails. There is no fallback value, recursive search,
+expression evaluator, filtering language or implicit reference dereferencing.
+
+Graph compatibility uses Runtime's structural schema comparison. General JSON
+ports share the same schema, with member shape checks for `concat` and `merge`
+at consumption. Octet and path ports have narrower schemas; a general JSON
+output cannot be connected to them solely because its current value happens to
+fit. Supply a tagged setting or an explicitly typed producer. Text ports match
+the existing Text/Join declarations.
+
+## Run a composition
+
+From the repository, make `src` importable (`$env:PYTHONPATH = 'src'` in
+PowerShell) or use an installed package containing these modules. The following
+example captures actual adapter source, parses a report, selects its names,
+collects them in binding order, and serializes the result through real Runtime.
+It owns a temporary workspace and removes it after closing the host.
+
+```python
+import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+import plaina.node_library as library
+from plaina.runtime import open_workspace
+
+
+def accepted(runtime, operation, args):
+    receipt = runtime.invoke({"id": uuid4().hex, "op": operation, "args": args})
+    if receipt["error"] is not None:
+        raise RuntimeError(receipt["error"])
+    return receipt["refs"]
+
+
+with TemporaryDirectory() as directory:
+    with open_workspace(directory) as runtime:
+        source = Path(library.__file__).read_bytes()
+        code = {
+            "source": runtime.sources.retain(source),
+            "sha256": hashlib.sha256(source).hexdigest(),
+            "artifact_sha256": runtime.describe()["artifact_sha256"] or "a" * 64,
+            "entrypoint": "unused",  # node_definition selects the entrypoint
+        }
+        definitions = {}
+        for operation in ("decode_json", "select", "collect", "encode_json"):
+            ref = accepted(runtime, "definition.put", {
+                "body": library.node_definition(code, operation)})["definition"]
+            definitions[operation] = {"ref": ref, "revision": runtime.inspect(ref)["revision"]}
+        root = accepted(runtime, "composition.create", {"name": "Report"})["composition"]
+        placements = [
+            ("parse", "decode_json", {"input": {"kind": "text", "value":
+                '{"rows":[{"name":"Ada"},{"name":"Lin"}]}'}}),
+            ("first", "select", {"path": {"kind": "json", "value": ["rows", 0, "name"]}}),
+            ("second", "select", {"path": {"kind": "json", "value": ["rows", 1, "name"]}}),
+            ("names", "collect", {}),
+            ("format", "encode_json", {}),
+        ]
+        edits = [{"kind": "add", "child": {"key": key, "definition": definitions[operation],
+                                            "settings": settings}}
+                 for key, operation, settings in placements]
+        for source_key, target_key, port, order in [
+            ("parse", "first", "input", 0), ("parse", "second", "input", 0),
+            ("second", "names", "items", 20), ("first", "names", "items", 10),
+            ("names", "format", "input", 0),
+        ]:
+            edits.append({"kind": "connect", "binding": {
+                "source": {"child": source_key, "port": "value"},
+                "target": {"child": target_key, "port": port}, "order": order, "read": "current"}})
+        nodes = accepted(runtime, "graph.edit", {"composition": root,
+            "expected_revision": runtime.inspect(root)["body"]["graph_revision"], "edits": edits})
+        result = runtime.evaluate({"node": nodes["format"], "port": "value"})
+        assert result["value"] == {"kind": "text", "value": '["Ada","Lin"]'}
+        assert {"kind": "definition", **definitions["select"]} in result["sources"]
+```
+
+The example's `a` digest is an explicit author pin for a source checkout with no
+installed artifact identity; it is not evidence of a built wheel. Installed
+hosts must use their reported artifact hash. `code` must name an immutable
+UTF-8 source capture of `node_library.py` with the matching SHA256. The builder
+returns detached data, overwrites `entrypoint`, and leaves publication/integrity
+validation to Runtime. `runtime.sources.retain` is the current host's Python
+capture boundary; hosts without source support cannot publish these leaves.
+
+Captured source imports the installed `plaina.api` and `plaina.serialization`.
+Runtime pins the adapter bytes and host artifact, not a recursively captured
+dependency environment. See [runtime](runtime.md) for installed-artifact,
+trusted-Python and reopening limits.
+
+## Revisions, errors and limits
+
+Adapters return Values; Runtime adds the consumed input sources and definition
+revision to output Observations. Selection/formatting do not promote data into
+instructions or overwrite its provenance. Current evaluation recomputes using
+current upstream state. Explicit downstream activation captures the inputs and
+revisions it consumes; saved execution outputs retain those facts across later
+edits and reopening. Pure nodes have no `run` action and do not implicitly start
+an explicit producer. Use an ordinary explicit consumer to publish an occurrence.
+
+Codec failures retain the existing safe codes, such as `invalid_json`,
+`duplicate_key`, `invalid_unicode`, `invalid_utf8`, `non_finite_number`,
+`byte_limit`, `depth_limit` and `value_limit`. Selection reports `missing_key`,
+`invalid_index` or `invalid_selection`. Collection member-shape errors report
+`invalid_collection`; merge collisions report `duplicate_key`. Runtime returns
+its own schema/type errors before calling the adapter when a tagged input is
+incompatible. Unknown operation names raise `ApiError` with `invalid_declaration`.
+Errors contain no input payloads. Fix the input or binding and explicitly retry
+the intended consumer; no node retries automatically.
+
+The existing [serialization limits](serialization.md#resource-limits) apply:
+1 MiB UTF-8, 64 container levels and 100,000 value occurrences by default.
+JSON collection/selection outputs use the same codec validator. Limits are not
+configurable through these nodes. Runtime also enforces its own cumulative
+retained-value and envelope bounds. An octet array costs more than raw bytes and
+may reach those bounds before the text codec's byte ceiling. No streaming,
+base64 or arbitrary binary Value is supplied. Operations do not mutate input
+containers; callers of the trusted leaf ABI must not mutate them concurrently.
+
+Run the behavioral checks with the configured Python environment:
+
+```powershell
+$env:PYTHONPATH = 'src'
+python -m pytest tests/test_node_library.py -q
+```
+
+Tests exercise actual Runtime graphs, SQLite/FileStore capture retention,
+ordered many bindings, invalid inputs, source digests, source-state revisions,
+explicit activation replay, saved outputs after reopening, and the example above.
