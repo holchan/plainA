@@ -1,0 +1,95 @@
+# Node property inspector
+
+Select a node to edit its label and inputs. Inputs are a JSON object: strings,
+finite numbers, booleans, null, arrays and nested objects are supported. Quote
+strings and keys with double quotes. Use `{}` to clear all inputs. Invalid JSON,
+arrays or scalars at the top level, and numbers that overflow to infinity show
+an error beside the editor. Correct the JSON before applying.
+
+Editing is a local draft. **Apply changes** emits one valid node proposal through
+`onChange`; it does not execute the node or establish that anything was saved.
+The caller accepts the proposal and supplies the resulting state with `setState`.
+A thrown synchronous callback error retains the draft and shows a retry message.
+
+## Mounting
+
+Serve `inspector.js` and `inspector.css` from `plaina/web`, then load the stylesheet
+and import the named ES module export. The component uses native DOM controls and
+has no framework dependencies.
+
+```js
+import { mountInspector } from './inspector.js';
+
+let selected = { id: 'text-1', label: 'Summarize notes',
+  inputs: { text: 'Release notes', concise: true } };
+const inspector = mountInspector({
+  container: document.querySelector('#properties'),
+  state: { node: selected },
+  onChange(updatedNode) {
+    selected = updatedNode;
+    inspector.setState({ node: selected });
+  },
+});
+
+// On selection change:
+inspector.setState({ node: null });
+// On host teardown:
+inspector.destroy();
+```
+
+`mountInspector({container, state, onChange})` requires a DOM element, plain JSON
+state `{node: null | {id, label, inputs}}`, and a synchronous callback. A selected
+node requires a nonempty string ID, string label and inputs object. Extra node
+properties are retained in proposals. State and callback payloads are detached
+copies: neither editing nor callback-side mutation changes caller state. Invalid
+host state throws `TypeError` before changing the existing view. Supply valid,
+resolved JSON data; functions, undefined, cycles, class instances and non-finite
+numbers are unsupported.
+
+The returned handle exposes only `setState(state)` and `destroy()`. Mounting
+appends one owned section and preserves existing container children. Destruction
+removes that section and its listeners, is idempotent, and makes later state
+updates inert. Separate mounts have independent DOM, drafts and callbacks.
+
+## Selection and editing
+
+The caller owns accepted state and selection. For the same node ID, a field's
+unchanged accepted value leaves its draft, DOM element, focus and cursor intact,
+including incomplete JSON. JSON object key order alone is not a value change.
+When an accepted field changes externally, only that field's draft is replaced.
+An echoed inputs proposal preserves matching JSON formatting and cursor. Textareas
+use the browser's native LF newline representation.
+
+Switching IDs replaces both drafts. Clearing selection hides the controls, clears
+drafts and shows “Select a node to edit its properties.” There is no per-node draft
+cache; the host must protect unsent drafts before switching selection or teardown
+if it needs recovery. `setState` never emits a change callback.
+
+All user strings are literal text or textarea values. Labels are associated with
+their controls; parse errors have an alert role, an editor description and
+`aria-invalid`. Tab reaches the Apply button and Enter activates it. No run
+callback, implicit fetch, persistence, model request or global instance is used.
+The callback's return value is ignored; asynchronous persistence and visible save
+results belong to the host. The editor does not validate definition-specific input
+schemas or resolve concurrent host writes; there is no revision/conflict protocol.
+
+## Verification
+
+From the repository root, with Node.js 22+ and Chromium installed:
+
+```powershell
+node --test tests/browser/test_inspector.mjs
+```
+
+The tests use actual pointer/keyboard input through CDP, a loopback server and an
+isolated headless browser profile. Missing browser or asset prerequisites fail;
+there are no skipped acceptance cases. Windows scratch profiles live under
+`C:/tmp`. Set `PLAINA_BROWSER` to a Chromium executable outside the standard
+Chrome/Edge locations. Set `PLAINA_INSPECTOR_ASSETS` to an explicit `plaina/web`
+directory to exercise installed assets; missing files fail without source fallback.
+
+Checks cover valid proposals, invalid JSON and overflowing numbers, caller
+immutability, unchanged and echoed update stability, changed selection and empty
+selection, literal malicious text, separate instances, teardown and callback
+failure. Host selection wiring, durable workspace writes, definition validation,
+assistive technology and IME interaction need application-level verification.
