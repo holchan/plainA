@@ -1,0 +1,194 @@
+"""Bounded, detached graph selection edits without storage or execution."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from plaina.serialization import Limits, SerializationError, decode_json, encode_json
+
+MAX_NODES = 1_000
+MAX_EDGES = 5_000
+MAX_PORTS = 256
+MAX_COORDINATE = 1_000_000_000
+GRAPH_LIMITS = Limits(max_bytes=1_048_576, max_depth=32, max_values=100_000)
+
+
+class ClipboardError(ValueError):
+    """Rejected edit with a stable code that never includes graph values."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+@dataclass(frozen=True)
+class CopyResult:
+    graph: dict
+    excluded_edge_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PasteResult:
+    graph: dict
+    node_ids: dict[str, str]
+    edge_ids: dict[str, str]
+
+
+def _detach(value: object) -> object:
+    # The codec accepts exact built-ins only: no deepcopy/serialization hooks.
+    try:
+        return decode_json(encode_json(value, limits=GRAPH_LIMITS), limits=GRAPH_LIMITS)
+    except SerializationError as error:
+        raise ClipboardError(error.code) from None
+
+
+def _identity(value: object) -> str:
+    if (type(value) is not str or not value or len(value) > 256
+            or any(ord(character) < 32 or ord(character) == 127 for character in value)):
+        raise ClipboardError("invalid_id")
+    try:
+        if len(value.encode("utf-8")) > 256:
+            raise ClipboardError("invalid_id")
+    except UnicodeEncodeError:
+        raise ClipboardError("invalid_id") from None
+    return value
+
+
+def _coordinate(value: object) -> int | float:
+    if (type(value) not in (int, float) or not -MAX_COORDINATE <= value <= MAX_COORDINATE
+            or (type(value) is float and not math.isfinite(value))):
+        raise ClipboardError("invalid_position")
+    return value
+
+
+def _validate_graph(graph: object) -> None:
+    if type(graph) is not dict or not {"nodes", "edges"} <= graph.keys():
+        raise ClipboardError("invalid_graph")
+    nodes, edges = graph["nodes"], graph["edges"]
+    if type(nodes) is not list or type(edges) is not list:
+        raise ClipboardError("invalid_graph")
+    if len(nodes) > MAX_NODES or len(edges) > MAX_EDGES:
+        raise ClipboardError("graph_limit")
+    ports_by_node = {}
+    for node in nodes:
+        if type(node) is not dict or not {"id", "label", "x", "y", "ports"} <= node.keys():
+            raise ClipboardError("invalid_node")
+        identity = _identity(node["id"])
+        if identity in ports_by_node:
+            raise ClipboardError("duplicate_node_id")
+        if type(node["label"]) is not str:
+            raise ClipboardError("invalid_node")
+        _coordinate(node["x"])
+        _coordinate(node["y"])
+        if type(node["ports"]) is not list or len(node["ports"]) > MAX_PORTS:
+            raise ClipboardError("invalid_ports")
+        ports = {}
+        for port in node["ports"]:
+            if (type(port) is not dict or not {"id", "label", "direction"} <= port.keys()
+                    or type(port["label"]) is not str or port["direction"] not in ("in", "out")):
+                raise ClipboardError("invalid_ports")
+            port_id = _identity(port["id"])
+            if port_id in ports:
+                raise ClipboardError("duplicate_port_id")
+            ports[port_id] = port["direction"]
+        ports_by_node[identity] = ports
+    edge_ids = set()
+    for edge in edges:
+        if type(edge) is not dict or not {"id", "source", "target"} <= edge.keys():
+            raise ClipboardError("invalid_edge")
+        identity = _identity(edge["id"])
+        if identity in edge_ids:
+            raise ClipboardError("duplicate_edge_id")
+        edge_ids.add(identity)
+        for side, direction in (("source", "out"), ("target", "in")):
+            endpoint = edge[side]
+            if type(endpoint) is not dict or not {"node", "port"} <= endpoint.keys():
+                raise ClipboardError("invalid_endpoint")
+            node_id, port_id = _identity(endpoint["node"]), _identity(endpoint["port"])
+            if node_id not in ports_by_node or ports_by_node[node_id].get(port_id) != direction:
+                raise ClipboardError("invalid_endpoint")
+
+
+def _graph_snapshot(graph: object) -> dict:
+    snapshot = _detach(graph)
+    _validate_graph(snapshot)
+    return snapshot
+
+
+def copy_selection(graph: dict, selected_node_ids: list[str]) -> CopyResult:
+    """Copy selected nodes and internal edges; report crossing edges in graph order."""
+    snapshot = _graph_snapshot(graph)
+    selected = _detach(selected_node_ids)
+    if type(selected) is not list or len(selected) > MAX_NODES:
+        raise ClipboardError("invalid_selection")
+    identities = set()
+    for identity in selected:
+        _identity(identity)
+        if identity in identities:
+            raise ClipboardError("duplicate_selection")
+        identities.add(identity)
+    if not identities <= {node["id"] for node in snapshot["nodes"]}:
+        raise ClipboardError("unknown_selection")
+    nodes = [node for node in snapshot["nodes"] if node["id"] in identities]
+    edges, excluded = [], []
+    for edge in snapshot["edges"]:
+        source = edge["source"]["node"] in identities
+        target = edge["target"]["node"] in identities
+        if source and target:
+            edges.append(edge)
+        elif source or target:
+            excluded.append(edge["id"])
+    return CopyResult({"nodes": nodes, "edges": edges}, tuple(excluded))
+
+
+def paste_selection(
+    graph: dict,
+    selection: dict,
+    *,
+    id_factory: Callable[[str, str], str],
+    offset: dict,
+) -> PasteResult:
+    """Return an edited graph; call only the explicit ID factory, once per record.
+
+    ``id_factory(kind, old_id)`` must return a fresh string. Validation/collision
+    failures publish nothing; the caller owns any ID allocator side effects.
+    """
+    target = _graph_snapshot(graph)
+    copied = _graph_snapshot(selection)
+    delta = _detach(offset)
+    if type(delta) is not dict or delta.keys() != {"x", "y"}:
+        raise ClipboardError("invalid_offset")
+    dx, dy = _coordinate(delta["x"]), _coordinate(delta["y"])
+    if not callable(id_factory):
+        raise ClipboardError("invalid_factory")
+    if (len(target["nodes"]) + len(copied["nodes"]) > MAX_NODES
+            or len(target["edges"]) + len(copied["edges"]) > MAX_EDGES):
+        raise ClipboardError("graph_limit")
+    for node in copied["nodes"]:
+        node["x"] = _coordinate(node["x"] + dx)
+        node["y"] = _coordinate(node["y"] + dy)
+
+    # Reserve both namespaces, including original clipboard identities, so even
+    # pasting into an empty graph cannot retain an original node or edge ID.
+    reserved = {record["id"] for snapshot in (target, copied)
+                for collection in ("nodes", "edges") for record in snapshot[collection]}
+    node_ids, edge_ids = {}, {}
+    for kind, records, mapping in (("node", copied["nodes"], node_ids),
+                                    ("edge", copied["edges"], edge_ids)):
+        for record in records:
+            old_id = record["id"]
+            new_id = _identity(id_factory(kind, old_id))
+            if new_id in reserved:
+                raise ClipboardError("id_collision")
+            reserved.add(new_id)
+            mapping[old_id] = new_id
+            record["id"] = new_id
+    for edge in copied["edges"]:
+        edge["source"]["node"] = node_ids[edge["source"]["node"]]
+        edge["target"]["node"] = node_ids[edge["target"]["node"]]
+    target["nodes"].extend(copied["nodes"])
+    target["edges"].extend(copied["edges"])
+    # Generated IDs/expanded state must obey the same complete output budget.
+    return PasteResult(_graph_snapshot(target), node_ids, edge_ids)
