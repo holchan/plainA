@@ -1,0 +1,424 @@
+import assert from 'node:assert/strict';
+import { after, before, beforeEach, test } from 'node:test';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { access, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+// Use the existing product suite's driver-free Chromium boundary. Each run owns
+// its server, browser and profile; no installed workspace or user data is read.
+let server, browser, profile, cdp, origin, browserExited;
+const browserErrors = [];
+
+class CDP {
+  sequence = 0;
+  pending = new Map();
+
+  constructor(socket) {
+    this.socket = socket;
+    socket.addEventListener('message', event => {
+      const value = JSON.parse(event.data);
+      if (value.method === 'Runtime.exceptionThrown') browserErrors.push(value.params.exceptionDetails.text);
+      const request = this.pending.get(value.id);
+      if (!request) return;
+      this.pending.delete(value.id);
+      clearTimeout(request.timer);
+      if (value.error) request.reject(new Error(JSON.stringify(value.error)));
+      else request.resolve(value.result);
+    });
+    socket.addEventListener('close', () => {
+      for (const request of this.pending.values()) {
+        clearTimeout(request.timer);
+        request.reject(new Error('Browser connection closed.'));
+      }
+      this.pending.clear();
+    });
+  }
+
+  call(method, params = {}) {
+    const id = ++this.sequence;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Browser command timed out: ${method}`));
+      }, 8_000);
+      this.pending.set(id, { resolve, reject, timer });
+      this.socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evaluate(expression) {
+    const value = await this.call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (value.exceptionDetails) {
+      throw new Error(value.exceptionDetails.exception?.description || value.exceptionDetails.text);
+    }
+    return value.result.value;
+  }
+}
+
+async function until(check, message) {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const value = await check();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error(message);
+}
+
+async function executable() {
+  if (process.env.PLAINA_BROWSER) {
+    await access(process.env.PLAINA_BROWSER);
+    return process.env.PLAINA_BROWSER;
+  }
+  const candidates = process.platform === 'win32' ? [
+    'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  ] : process.platform === 'darwin' ? [
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ] : ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'];
+  for (const candidate of candidates) {
+    try { await access(candidate); return candidate; } catch { /* Probe installed browsers. */ }
+  }
+  throw new Error('Headless browser prerequisite missing. Set PLAINA_BROWSER to a Chromium executable.');
+}
+
+before(async () => {
+  const binary = await executable();
+  const source = await readFile(new URL('../../src/plaina/web/shortcuts.js', import.meta.url));
+  server = createServer((request, response) => {
+    if (request.url === '/shortcuts.js') {
+      response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(source);
+    } else if (request.url === '/') {
+      response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`<!doctype html>
+        <title>Scoped workspace shortcut fixture</title>
+        <input id="outsideInput" value="Outside draft">
+        <div id="outside" tabindex="0">Outside workspace</div>
+        <section id="workspace" tabindex="0">
+          <div id="canvas" tabindex="0">Canvas selection</div>
+          <input id="input" value="Input draft">
+          <textarea id="textarea">Text draft</textarea>
+          <select id="select"><option>First</option><option>Second</option></select>
+          <div id="editable" contenteditable="true">Editable <span id="editableChild">draft</span></div>
+          <div id="plainEditor" contenteditable="plaintext-only">Plain draft</div>
+          <div id="customEditor" role="textbox" tabindex="0">Custom editor</div>
+          <div id="shadow"></div>
+        </section>
+        <section id="other" tabindex="0">Another workspace</section>`);
+    } else response.writeHead(404).end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  origin = `http://127.0.0.1:${server.address().port}`;
+  const scratch = process.platform === 'win32' ? 'C:/tmp' : tmpdir();
+  await mkdir(scratch, { recursive: true });
+  profile = await mkdtemp(join(scratch, 'plaina-shortcuts-browser-'));
+  browser = spawn(binary, [
+    '--headless=new', '--no-first-run', '--no-default-browser-check',
+    '--disable-background-networking', '--remote-debugging-address=127.0.0.1',
+    '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
+  ], { windowsHide: true, stdio: 'ignore' });
+  browserExited = new Promise((resolve, reject) => {
+    browser.once('exit', resolve);
+    browser.once('error', reject);
+  });
+  browserExited.catch(() => {});
+  const port = await until(async () => {
+    if (browser.exitCode !== null) throw new Error(`Browser exited early: ${browser.exitCode}`);
+    try {
+      const value = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0];
+      return /^\d+$/.test(value) ? value : false;
+    } catch (error) {
+      if (!['ENOENT', 'EBUSY'].includes(error.code)) throw error;
+      return false;
+    }
+  }, 'Browser did not publish its debugging port.');
+  const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  const socket = new WebSocket(pages.find(page => page.type === 'page').webSocketDebuggerUrl);
+  await once(socket, 'open');
+  cdp = new CDP(socket);
+  await cdp.call('Page.enable');
+  await cdp.call('Runtime.enable');
+});
+
+after(async () => {
+  try {
+    if (cdp) {
+      await cdp.call('Browser.close').catch(error => {
+        if (!/connection closed/i.test(error.message)) throw error;
+      });
+      await until(() => browser.exitCode !== null, 'Browser did not exit.');
+      await browserExited;
+    } else if (browser && browser.exitCode === null) {
+      browser.kill();
+      await browserExited;
+    }
+  } finally {
+    if (server) await new Promise(resolve => server.close(resolve));
+    if (profile) await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+  assert.deepEqual(browserErrors, [], 'No uncaught browser failures');
+});
+
+beforeEach(async () => {
+  await cdp.call('Page.navigate', { url: origin });
+  await until(() => cdp.evaluate(`location.origin === ${JSON.stringify(origin)} && document.readyState === 'complete'`),
+    'Fixture did not load.');
+  await cdp.evaluate(`(async () => {
+    window.bindShortcuts = (await import('/shortcuts.js')).bindShortcuts;
+    window.workspace = document.querySelector('#workspace');
+    window.calls = [];
+    window.events = [];
+    window.commands = {
+      delete: event => calls.push(['delete', event.defaultPrevented]),
+      selectAll: event => calls.push(['selectAll', event.defaultPrevented]),
+      undo: event => calls.push(['undo', event.defaultPrevented]),
+      redo: event => calls.push(['redo', event.defaultPrevented]),
+      openSearch: event => calls.push(['openSearch', event.defaultPrevented]),
+      run: event => calls.push(['run', event.defaultPrevented]),
+    };
+    window.binding = bindShortcuts({container: workspace, commands});
+    document.addEventListener('keydown', event => events.push({
+      key: event.key, prevented: event.defaultPrevented, repeat: event.repeat, trusted: event.isTrusted,
+    }));
+    document.querySelector('#shadow').attachShadow({mode: 'open'}).innerHTML = '<input value="Shadow draft">';
+  })()`);
+});
+
+async function focus(selector) {
+  await cdp.evaluate(`document.querySelector(${JSON.stringify(selector)}).focus()`);
+  assert.equal(await cdp.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(selector)})`), true);
+}
+
+async function down(key, modifiers = 0, autoRepeat = false) {
+  const codes = { Enter: 13, Delete: 46, Backspace: 8, Escape: 27 };
+  await cdp.call('Input.dispatchKeyEvent', {
+    type: 'keyDown', key, modifiers, autoRepeat,
+    code: key.length === 1 ? `Key${key.toUpperCase()}` : key,
+    windowsVirtualKeyCode: codes[key] || key.toUpperCase().charCodeAt(0),
+    ...(key === 'Enter' ? { text: '\r' } : {}),
+  });
+}
+
+async function key(key, modifiers = 0) {
+  await down(key, modifiers);
+  await cdp.call('Input.dispatchKeyEvent', { type: 'keyUp', key, modifiers });
+}
+
+const names = () => cdp.evaluate('calls.map(call => call[0])');
+const nativeMod = process.platform === 'darwin' ? 4 : 2;
+
+test('real focused key events dispatch the documented commands for Control and Meta', async () => {
+  await focus('#canvas');
+  await key('Delete');
+  await key('Backspace');
+  for (const modifier of [2, 4]) {
+    await key('a', modifier);
+    await key('z', modifier);
+    await key('Z', modifier | 8);
+    await key('y', modifier);
+    await key('k', modifier);
+    await key('Enter', modifier);
+  }
+  assert.deepEqual(await names(), [
+    'delete', 'delete',
+    'selectAll', 'undo', 'redo', 'redo', 'openSearch', 'run',
+    'selectAll', 'undo', 'redo', 'redo', 'openSearch', 'run',
+  ]);
+  assert.equal(await cdp.evaluate('calls.every(call => call[1])'), true, 'Defaults are canceled before handlers run.');
+  assert.equal(await cdp.evaluate('events.every(event => event.trusted && event.prevented)'), true);
+  await focus('#workspace');
+  await key('Delete');
+  assert.equal((await names()).at(-1), 'delete', 'The container itself can own focus.');
+});
+
+test('native text edits, selection and undo remain native and never Run', async () => {
+  for (const selector of ['#input', '#textarea']) {
+    await focus(selector);
+    const original = await cdp.evaluate(`document.querySelector('${selector}').value`);
+    await key('a', nativeMod);
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      const field = document.querySelector('${selector}');
+      return [field.selectionStart, field.selectionEnd];
+    })()`), [0, original.length]);
+    await cdp.call('Input.insertText', { text: 'Revised draft' });
+    await key('z', nativeMod);
+    assert.equal(await cdp.evaluate(`document.querySelector('${selector}').value`), original);
+    await key('a', nativeMod);
+    await key('Backspace');
+    assert.equal(await cdp.evaluate(`document.querySelector('${selector}').value`), '');
+    await key('Enter', nativeMod);
+    await key('Enter');
+  }
+  assert.deepEqual(await names(), []);
+  assert.equal(await cdp.evaluate('events.every(event => event.trusted && !event.prevented)'), true);
+});
+
+test('editable elements, inherited editable content, roles and open shadow editors keep shortcuts', async () => {
+  for (const selector of ['#input', '#textarea', '#select', '#editable', '#plainEditor', '#customEditor', '#shadow']) {
+    if (selector === '#shadow') {
+      await cdp.evaluate(`document.querySelector('#shadow').shadowRoot.querySelector('input').focus()`);
+    } else await focus(selector);
+    for (const [value, modifiers] of [['Delete', 0], ['a', nativeMod], ['z', nativeMod],
+      ['Z', nativeMod | 8], ['k', nativeMod], ['Enter', nativeMod]]) {
+      await key(value, modifiers);
+    }
+  }
+  // A nested target must not bypass the contenteditable ancestor's protection.
+  assert.equal(await cdp.evaluate(`(() => {
+    const child = document.querySelector('#editableChild');
+    const event = new KeyboardEvent('keydown', {key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true});
+    child.dispatchEvent(event);
+    return event.defaultPrevented;
+  })()`), false);
+  assert.deepEqual(await names(), []);
+  assert.equal(await cdp.evaluate('events.every(event => !event.prevented)'), true);
+});
+
+test('outside focus and another mounted workspace do not dispatch to this workspace', async () => {
+  await cdp.evaluate(`window.otherCalls = [];
+    window.otherBinding = bindShortcuts({container: document.querySelector('#other'),
+      commands: {run: () => otherCalls.push('run')}});`);
+  for (const selector of ['#outside', '#outsideInput']) {
+    await focus(selector);
+    await key('Delete');
+    await key('a', nativeMod);
+    await key('z', nativeMod);
+    await key('k', nativeMod);
+    await key('Enter', nativeMod);
+  }
+  assert.deepEqual(await names(), []);
+  assert.equal(await cdp.evaluate('events.every(event => !event.prevented)'), true);
+  await focus('#other');
+  await key('Enter', nativeMod);
+  assert.deepEqual(await cdp.evaluate('otherCalls'), ['run']);
+  assert.deepEqual(await names(), []);
+});
+
+test('omitted handlers, ordinary Enter and extra modifiers are not consumed', async () => {
+  await cdp.evaluate(`binding.destroy(); binding = bindShortcuts({container: workspace, commands: {run: commands.run}});`);
+  await focus('#canvas');
+  for (const [value, modifiers] of [
+    ['Delete', 0], ['Backspace', 0], ['a', nativeMod], ['z', nativeMod],
+    ['y', nativeMod], ['k', nativeMod], ['f', nativeMod], ['Escape', 0],
+    ['Enter', 0], ['Enter', 8], ['Enter', nativeMod | 8],
+    ['Enter', nativeMod | 1], ['Enter', 6],
+  ]) await key(value, modifiers);
+  assert.deepEqual(await names(), []);
+  assert.equal(await cdp.evaluate('events.every(event => !event.prevented)'), true);
+  await key('Enter', nativeMod);
+  assert.deepEqual(await names(), ['run']);
+});
+
+test('held command keys are consumed once per press, including Run and Delete', async () => {
+  await focus('#canvas');
+  for (const [value, modifiers] of [
+    ['Delete', 0], ['a', nativeMod], ['z', nativeMod],
+    ['Z', nativeMod | 8], ['k', nativeMod], ['Enter', nativeMod],
+  ]) {
+    await down(value, modifiers);
+    await down(value, modifiers, true);
+    await down(value, modifiers, true);
+    await cdp.call('Input.dispatchKeyEvent', {type: 'keyUp', key: value, modifiers});
+  }
+  assert.deepEqual(await names(), ['delete', 'selectAll', 'undo', 'redo', 'openSearch', 'run']);
+  assert.equal(await cdp.evaluate('events.filter(event => event.repeat).length'), 12);
+  assert.equal(await cdp.evaluate('events.every(event => event.trusted && event.prevented)'), true);
+  await key('Enter', nativeMod);
+  assert.deepEqual(await names(), ['delete', 'selectAll', 'undo', 'redo', 'openSearch', 'run', 'run']);
+});
+
+test('composition signals and legacy IME keys inhibit commands until composition ends', async () => {
+  await focus('#canvas');
+  // Lifecycle signals are injected; the intervening key events still use real CDP input.
+  await cdp.evaluate(`workspace.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}))`);
+  await key('Delete');
+  await key('Enter', nativeMod);
+  await key('k', nativeMod);
+  await cdp.evaluate(`workspace.dispatchEvent(new CompositionEvent('compositionend', {bubbles: true}))`);
+  assert.deepEqual(await cdp.evaluate(`[
+    new KeyboardEvent('keydown', {key: 'Enter', ctrlKey: true, isComposing: true, bubbles: true, cancelable: true}),
+    new KeyboardEvent('keydown', {key: 'Enter', ctrlKey: true, keyCode: 229, bubbles: true, cancelable: true}),
+  ].map(event => { workspace.dispatchEvent(event); return event.defaultPrevented; })`), [false, false]);
+  assert.deepEqual(await names(), []);
+  assert.equal(await cdp.evaluate('events.every(event => !event.prevented)'), true);
+  await key('Enter', nativeMod);
+  assert.deepEqual(await names(), ['run']);
+  // Leaving a composing surface cannot strand the workspace in composition mode.
+  await cdp.evaluate(`workspace.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}))`);
+  await focus('#outside');
+  await focus('#canvas');
+  await key('Enter', nativeMod);
+  assert.deepEqual(await names(), ['run', 'run']);
+});
+
+test('already consumed events and nested bindings issue at most one command', async () => {
+  await cdp.evaluate(`document.querySelector('#canvas').addEventListener('keydown', event => event.preventDefault(), {once: true});`);
+  await focus('#canvas');
+  await key('Enter', nativeMod);
+  assert.deepEqual(await names(), []);
+  await cdp.evaluate(`window.nestedCalls = [];
+    window.nestedBinding = bindShortcuts({container: document.querySelector('#canvas'),
+      commands: {run: () => nestedCalls.push('run')}});`);
+  await key('Enter', nativeMod);
+  assert.deepEqual(await cdp.evaluate('nestedCalls'), ['run']);
+  assert.deepEqual(await names(), []);
+  assert.equal(await cdp.evaluate('events.length'), 2, 'Events still bubble to observers.');
+  await cdp.evaluate('nestedBinding.destroy()');
+  await key('Enter', nativeMod);
+  assert.deepEqual(await names(), ['run']);
+});
+
+test('destroy is idempotent, removes composition listeners and permits a clean remount', async () => {
+  await focus('#canvas');
+  await cdp.evaluate('binding.destroy(); binding.destroy()');
+  await key('Delete');
+  await key('Enter', nativeMod);
+  assert.deepEqual(await names(), []);
+  assert.equal(await cdp.evaluate('events.every(event => !event.prevented)'), true);
+  await cdp.evaluate(`binding = bindShortcuts({container: workspace, commands});
+    workspace.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}));
+    binding.destroy();
+    binding = bindShortcuts({container: workspace, commands});`);
+  await key('Enter', nativeMod);
+  assert.deepEqual(await names(), ['run']);
+  assert.equal(await cdp.evaluate(`(() => {
+    workspace.remove();
+    const event = new KeyboardEvent('keydown', {key: 'Delete', bubbles: true, cancelable: true});
+    workspace.dispatchEvent(event);
+    return event.defaultPrevented;
+  })()`), false, 'Detached roots are inactive.');
+  assert.deepEqual(await names(), ['run']);
+  await cdp.evaluate('document.body.append(workspace)');
+  await focus('#canvas');
+  await key('Delete');
+  assert.deepEqual(await names(), ['run', 'delete']);
+});
+
+test('only own supplied functions are captured and invalid bindings fail before listening', async () => {
+  assert.deepEqual(await cdp.evaluate(`(() => {
+    const failures = [];
+    for (const options of [
+      {container: document, commands}, {container: workspace, commands: null},
+      {container: workspace, commands: {run: true}},
+      {container: workspace, commands: {run: commands.run, typo: () => {}}},
+    ]) {
+      try { bindShortcuts(options); failures.push(false); }
+      catch (error) { failures.push(error instanceof TypeError); }
+    }
+    binding.destroy();
+    window.supplied = Object.create({run: commands.run});
+    supplied.delete = commands.delete;
+    binding = bindShortcuts({container: workspace, commands: supplied});
+    supplied.delete = () => calls.push(['replacement']);
+    return failures;
+  })()`), [true, true, true, true]);
+  await focus('#canvas');
+  await key('Enter', nativeMod);
+  assert.deepEqual(await names(), [], 'Inherited run is not supplied authority.');
+  assert.equal(await cdp.evaluate('events.at(-1).prevented'), false);
+  await key('Delete');
+  assert.deepEqual(await names(), ['delete'], 'Handlers are captured at bind time.');
+});
