@@ -6,6 +6,7 @@ from importlib.resources import files
 import signal
 import socket
 import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 
 from .api import ApiError, MAX_BYTES, decode, encode, validate_record
@@ -19,6 +20,7 @@ for _name in ("components", "workbench", "canvas", "tabs", "inspector", "palette
 
 REQUEST_TIMEOUT = 5
 MAX_CONNECTIONS = 16
+REJECTION_TIMEOUT = 1
 
 
 class _HTTPError(Exception):
@@ -53,6 +55,10 @@ class WorkspaceServer(ThreadingHTTPServer):
         if type(port) is not int or not 0 <= port <= 65535:
             raise ValueError("Port must be an integer in 0..65535")
         self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self._rejection_slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self._rejection_lock = threading.Lock()
+        self._rejections = set()
+        self._closing = threading.Event()
         self.runtime = None
         super().__init__((host, port), _Handler, bind_and_activate=False)
         try:
@@ -69,12 +75,21 @@ class WorkspaceServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
-            try:
-                request.settimeout(REQUEST_TIMEOUT)
-                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\n"
-                                b"Content-Length: 0\r\nConnection: close\r\n\r\n")
-            finally:
-                self.shutdown_request(request)
+            # Rejected peers must never hold the listener or admitted slots.
+            # Once cleanup capacity is full, close without promising a 503.
+            with self._rejection_lock:
+                if self._closing.is_set() or not self._rejection_slots.acquire(blocking=False):
+                    self.shutdown_request(request)
+                    return
+                worker = threading.Thread(target=self._reject_request, args=(request,))
+                self._rejections.add(worker)
+                try:
+                    worker.start()
+                except BaseException:
+                    self._rejections.remove(worker)
+                    self._rejection_slots.release()
+                    self.shutdown_request(request)
+                    raise
             return
         try:
             super().process_request(request, client_address)
@@ -82,16 +97,58 @@ class WorkspaceServer(ThreadingHTTPServer):
             self._slots.release()
             raise
 
+    def _reject_request(self, request):
+        deadline = time.monotonic() + REJECTION_TIMEOUT
+        try:
+            request.settimeout(min(REQUEST_TIMEOUT, REJECTION_TIMEOUT))
+            request.sendall(b"HTTP/1.0 503 Service Unavailable\r\n"
+                            b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            # Closing unread request bytes can discard the response on Windows.
+            # Publish EOF and drain off the listener, with one overall deadline.
+            request.shutdown(socket.SHUT_WR)
+            remaining = MAX_BYTES
+            while remaining and not self._closing.is_set():
+                budget = deadline - time.monotonic()
+                if budget <= 0:
+                    break
+                request.settimeout(min(0.05, budget))
+                try:
+                    chunk = request.recv(min(65536, remaining))
+                except TimeoutError:
+                    continue
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            # A rejected request never reached the runtime; disconnect is final.
+            pass
+        finally:
+            try:
+                self.shutdown_request(request)
+            finally:
+                with self._rejection_lock:
+                    self._rejections.discard(threading.current_thread())
+                    self._rejection_slots.release()
+
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
             self._slots.release()
 
+    def shutdown(self):
+        self._closing.set()
+        super().shutdown()
+
     def server_close(self):
+        self._closing.set()
         try:
             super().server_close()
         finally:
+            with self._rejection_lock:
+                workers = tuple(self._rejections)
+            for worker in workers:
+                worker.join()
             if self.runtime is not None:
                 self.runtime.close()
                 self.runtime = None

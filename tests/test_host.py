@@ -435,6 +435,142 @@ def test_connection_limit_rejects_excess_and_shutdown_waits_for_accepted_operati
         assert reopened.changes()["changes"]
 
 
+@pytest.mark.parametrize("slow_sender", [False, True], ids=["hold-open", "slow-sender"])
+def test_rejected_peer_does_not_stall_admission_or_shutdown(tmp_path, monkeypatch, slow_sender):
+    monkeypatch.setattr(host, "MAX_CONNECTIONS", 1)
+    started, release, finished, stop_sending, closed = (threading.Event() for _ in range(5))
+    server = host.WorkspaceServer(tmp_path / "workspace", port=0)
+    invoke = server.runtime.invoke
+    process = server.process_request_thread
+
+    def delayed(command):
+        started.set()
+        assert release.wait(5)
+        return invoke(command)
+
+    def tracked(request, address):
+        process(request, address)
+        finished.set()  # Admission capacity has been released.
+
+    monkeypatch.setattr(server.runtime, "invoke", delayed)
+    monkeypatch.setattr(server, "process_request_thread", tracked)
+    serving_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+    serving_thread.start()
+    rejected = None
+    sender = None
+
+    def close():
+        server.shutdown()
+        server.server_close()
+        closed.set()
+
+    closer = threading.Thread(target=close)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as client:
+            result = client.submit(command, server, "composition.create", {"name": "Saved"})
+            try:
+                assert started.wait(5)
+                rejected = socket.create_connection(server.server_address, timeout=2)
+                rejected.sendall((f"GET /api/describe HTTP/1.1\r\n"
+                                  f"Host: 127.0.0.1:{server.server_port}\r\n\r\n").encode())
+                response = HTTPResponse(rejected)
+                response.begin()
+                assert response.status == 503
+                assert response.read() == b""
+
+                def send_slowly():
+                    while not stop_sending.wait(0.02):
+                        try:
+                            rejected.sendall(b"x")
+                        except OSError:
+                            return
+
+                if slow_sender:
+                    sender = threading.Thread(target=send_slowly)
+                    sender.start()
+                release.set()
+                assert result.result(5)["disposition"] == "accepted"
+                assert finished.wait(5)
+                with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=1)) as fresh:
+                    fresh.request("GET", "/api/describe")
+                    admitted = fresh.getresponse()
+                    assert admitted.status == 200
+                    assert json.loads(admitted.read())["id"] == "plaina.local/1"
+                closer.start()
+                assert closed.wait(1), "Shutdown waited for the rejected peer"
+                # Rejected peer has never closed its write side.
+                with open_workspace(tmp_path / "workspace") as reopened:
+                    assert reopened.changes()["changes"]
+            finally:
+                release.set()
+    finally:
+        stop_sending.set()
+        if sender is not None:
+            sender.join(2)
+        if rejected is not None:
+            rejected.close()
+        if closer.ident is None:
+            closer.start()
+        closer.join(10)
+        serving_thread.join(10)
+        assert not closer.is_alive() and not serving_thread.is_alive()
+
+
+def test_rejection_cleanup_has_finite_capacity_and_an_overall_deadline(tmp_path, monkeypatch):
+    monkeypatch.setattr(host, "MAX_CONNECTIONS", 1)
+    monkeypatch.setattr(host, "REJECTION_TIMEOUT", 0.2)
+    admitted, cleaned, stop_sending = (threading.Event() for _ in range(3))
+    with serving(tmp_path / "workspace") as server:
+        finish = server.finish_request
+        reject = server._reject_request
+
+        def track_admission(request, address):
+            admitted.set()
+            finish(request, address)
+
+        def track_cleanup(request):
+            reject(request)
+            cleaned.set()
+
+        monkeypatch.setattr(server, "finish_request", track_admission)
+        monkeypatch.setattr(server, "_reject_request", track_cleanup)
+        with closing(socket.create_connection(server.server_address, timeout=2)) as accepted:
+            accepted.sendall(b"GET ")  # Occupy the sole handler without completing a request.
+            assert admitted.wait(2)
+            with closing(socket.create_connection(server.server_address, timeout=2)) as rejected:
+                rejected.sendall(b"GET ")
+                response = HTTPResponse(rejected)
+                response.begin()
+                assert response.status == 503
+                assert response.read() == b""
+
+                def send_slowly():
+                    while not stop_sending.wait(0.01):
+                        try:
+                            rejected.sendall(b"x")
+                        except OSError:
+                            return
+
+                sender = threading.Thread(target=send_slowly)
+                sender.start()
+                try:
+                    # Cleanup has one slot too. An extra peer is closed promptly.
+                    with closing(socket.create_connection(server.server_address, timeout=0.1)) as excess:
+                        assert excess.recv(1) == b""
+                    assert cleaned.wait(0.75), "Slow bytes extended the overall drain deadline"
+                    # The cleanup slot is reusable even though the original peer
+                    # has kept its write side open throughout.
+                    with closing(socket.create_connection(server.server_address, timeout=1)) as next_peer:
+                        response = HTTPResponse(next_peer)
+                        response.begin()
+                        assert response.status == 503
+                        assert response.read() == b""
+                finally:
+                    stop_sending.set()
+                    sender.join(2)
+                    assert not sender.is_alive()
+
+
 def test_remote_bind_is_refused_before_creating_workspace(tmp_path):
     workspace = tmp_path / "unused"
     for address in ("0.0.0.0", "::", "localhost", "192.0.2.1"):
