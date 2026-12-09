@@ -1,0 +1,143 @@
+# Copy and paste graph selections
+
+`plaina.graph_clipboard` copies selected canvas nodes and their internal edges,
+then pastes them with fresh node/edge identities and an explicit position offset.
+These are synchronous Python data transformations. The caller owns the graph,
+clipboard, ID allocation and publication of an accepted edit. Neither operation
+saves, executes nodes, invokes graph callbacks, accesses the system clipboard,
+or calls a browser `onChange`/`onRun` handler.
+
+## Use
+
+```python
+from plaina.graph_clipboard import copy_selection, paste_selection
+
+graph = {
+    "nodes": [
+        {"id": "notes", "label": "Text", "x": 10, "y": 20,
+         "ports": [{"id": "value", "label": "Value", "direction": "out"}],
+         "value": {"text": "Keep this draft"}},
+        {"id": "preview", "label": "Preview", "x": 200, "y": 20,
+         "ports": [{"id": "text", "label": "Text", "direction": "in"}]},
+    ],
+    "edges": [{"id": "content", "source": {"node": "notes", "port": "value"},
+               "target": {"node": "preview", "port": "text"}}],
+}
+
+copied = copy_selection(graph, ["notes", "preview"])
+assert copied.excluded_edge_ids == ()
+
+def allocate(kind, old_id):
+    # Example for one paste. Use an allocator unique across repeated edits.
+    return f"copy-{kind}-{old_id}"
+
+pasted = paste_selection(graph, copied.graph, id_factory=allocate,
+                         offset={"x": 40, "y": 60})
+assert pasted.node_ids == {"notes": "copy-node-notes", "preview": "copy-node-preview"}
+assert pasted.edge_ids == {"content": "copy-edge-content"}
+assert pasted.graph["nodes"][2]["x"] == 50
+assert pasted.graph["nodes"][2]["y"] == 80
+assert len(graph["nodes"]) == 2  # Caller chooses whether to publish pasted.graph.
+
+partial = copy_selection(graph, ["notes"])
+assert partial.excluded_edge_ids == ("content",)
+assert partial.graph["edges"] == []
+```
+
+`copy_selection(graph, selected_node_ids)` requires a built-in list of unique,
+existing node IDs. It returns `CopyResult(graph, excluded_edge_ids)`. The returned
+graph contains only `nodes` and `edges`, in source graph order, with original
+positions and identities. The exclusion tuple reports edges with exactly one
+selected endpoint, in source edge order. Edges with neither endpoint selected
+are omitted without a report. Empty selections are valid. Duplicate selections
+and unknown node IDs are errors; nothing is silently ignored.
+
+`paste_selection(graph, selection, *, id_factory, offset)` accepts the copied
+graph (or an independently supplied valid graph), and returns
+`PasteResult(graph, node_ids, edge_ids)`. It appends copied nodes/edges to the
+destination in order, preserving destination graph metadata. Clipboard graph
+metadata is not pasted. `offset` must contain exactly `x` and `y`; both are
+mandatory even for a zero shift. Only the top-level node coordinates move.
+Ports, nested node values, edge attributes and endpoint attributes are preserved.
+Only node/edge `id` fields and endpoint `node` references are remapped. Opaque
+references inside values keep their contents; they are not resolved or rewritten.
+
+The factory receives `("node", old_id)` for each node followed by
+`("edge", old_id)` for each edge. Each record requests one ID, without retries.
+Every new ID must differ from all destination and clipboard node/edge IDs and
+all previously generated IDs, across both namespaces. Port IDs remain local to
+their node and are not regenerated. An empty paste never invokes the factory.
+The maps associate original IDs with the corresponding new IDs.
+
+## Graph shape and bounds
+
+The accepted shape follows the browser canvas record contract:
+
+| Record | Required fields |
+| --- | --- |
+| Graph | `nodes`: list of nodes; `edges`: list of edges. |
+| Node | `id`, string `label`, numeric `x` and `y`, list `ports`. |
+| Port | `id`, string `label`, `direction`: `"in"` or `"out"`. |
+| Edge | `id`, `source`, `target`. |
+| Endpoint | `node`: existing node ID; `port`: existing port ID on that node. |
+
+Sources must refer to output ports; targets must refer to input ports. Node IDs
+and edge IDs are unique within their respective collections, and port IDs are
+unique within a node. Self edges, cycles and parallel edges are supported.
+The module does not check value types against port types or enforce runtime
+connection cardinality. Entire graphs are validated, including unselected edges.
+
+Extra fields are accepted as literal JSON data. Inputs must use exact built-in
+dicts, lists, strings, integers, finite floats, booleans and `None`, with string
+object keys. No subclasses, tuples, iterators, functions or custom objects are
+coerced. Invalid Unicode, non-finite numbers and cyclic containers are rejected.
+Strings containing markup or code are preserved literally. There are no copy,
+conversion or execution hooks. Returned containers are detached from every input,
+from repeated calls and from other occurrences of an aliased input container.
+Frozen result wrappers contain caller-editable graphs/maps.
+
+Each complete input and output graph is limited to 1,048,576 compact UTF-8 JSON
+bytes, 32 container levels and 100,000 key/value occurrences using
+`plaina.serialization`. Selection and offset data use the same codec bounds.
+Graphs allow at most 1,000 nodes, 5,000 edges and 256 ports per node. IDs contain
+1–256 UTF-8 bytes without C0 controls or DEL. Coordinates and offsets are finite
+numbers in canvas units within ±1,000,000,000, excluding booleans. Shifted
+coordinates must also remain in range. These fixed limits include combined paste
+output; a small clipboard can still overflow a nearly full destination.
+
+## Failures and ownership
+
+`ClipboardError`, a `ValueError`, exposes a stable `code`; its message is that
+code and never echoes graph values. Schema errors use `invalid_graph`,
+`invalid_node`, `invalid_ports`, `invalid_edge`, `invalid_endpoint`, `invalid_id`,
+`invalid_position`, `invalid_offset` or `invalid_factory`. Identity/selection
+errors use `duplicate_node_id`, `duplicate_edge_id`, `duplicate_port_id`,
+`duplicate_selection`, `unknown_selection`, `invalid_selection` or `id_collision`.
+Collection bounds use `graph_limit`; JSON validation/budget failures retain the
+[serialization error code](serialization.md).
+
+Correct rejected data or request another explicit paste with a fresh allocator.
+There is no partial graph return or input mutation on failure. Factory exceptions
+propagate unchanged. The explicit trusted ID factory is the only callback invoked;
+its side effects cannot be rolled back. Shape, offset and count checks precede
+allocation; final serialized output checks can fail after IDs were allocated.
+The allocator must return bounded strings and must not mutate the caller's graph.
+There is no deadline or sandbox for that trusted callable. Avoid concurrent input
+mutation during snapshotting. Publication against a concurrently edited workspace
+requires the caller's own revision/transaction boundary; this module supplies no
+persistence, undo history, browser wiring or execution rollback.
+
+## Verification
+
+With the package importable and pytest installed, run from the repository root:
+
+```text
+python -m pytest tests/test_graph_clipboard.py tests/test_serialization.py -q -p no:cacheprovider
+```
+
+Tests use independent expected graph records for copy, JSON roundtrip, paste and
+recopy; incoming/outgoing boundary edges; offsets; cycles and self edges; preserved
+ports, values and attributes; collisions and allocator failures; hostile objects;
+finite size/depth/count limits; and independent nested mutation checks. This
+establishes the Python graph-edit boundary. Actual browser clipboard gestures and
+publishing the edit to workspace storage are outside this API.
