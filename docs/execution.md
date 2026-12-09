@@ -1,0 +1,117 @@
+# Bounded callback execution
+
+`plaina.execution.JobExecutor` runs explicitly submitted generic Python node
+callbacks on a fixed set of local threads. It owns only its queue and in-memory
+job records. Construction, inspection and editing do not submit callbacks.
+There are no dependencies beyond the standard library.
+
+```python
+from plaina.execution import JobExecutor
+from plaina.text import join
+
+with JobExecutor(concurrency=2, queue_limit=8, max_jobs=32) as executor:
+    first = executor.submit(join, ["alpha", "beta"])
+    second = executor.submit(join, ["one", "two"])
+    assert executor.wait(first, timeout=5).value == "alphabeta"
+    assert executor.wait(second, timeout=5).value == "onetwo"
+    assert executor.inspect(first).status == "completed"
+    executor.forget(first)
+```
+
+## Admission and observation
+
+All three constructor limits are positive integers (booleans are refused).
+`concurrency=1` bounds simultaneously claimed callbacks, `queue_limit=64` bounds
+accepted but unclaimed callbacks, and `max_jobs=1024` bounds all retained records,
+including queued, running and terminal jobs. Limits apply per executor, not
+across multiple executors or processes. Even an idle worker must claim a job
+before it leaves the waiting queue. Pending claims are FIFO; simultaneous
+workers may enter or finish callback code in a different order.
+
+| API | Result |
+| --- | --- |
+| `submit(callback, *args, **kwargs)` | Accept one invocation and return its opaque string ID. Nonblocking; raises `queue.Full` when either capacity limit is reached, or `ExecutorClosed` after shutdown starts. Refused submissions never invoke the callback. Noncallables raise `TypeError`. |
+| `inspect(id)` | Immutable `JobResult` state snapshot with `id`, `status`, `value` and `error`. |
+| `jobs()` | Tuple of retained snapshots in submission order. |
+| `wait(id, timeout=None)` | Terminal snapshot. An elapsed wait raises `TimeoutError` and leaves the job untouched; it does not establish an unknown effect or cancel work. |
+| `cancel(id)` | `True` only if cancellation wins the atomic race with worker claim. Removes queued work and immediately frees a queue slot. Returns `False` for running or terminal jobs. |
+| `forget(id)` | Remove and return a terminal record, freeing a retained-record slot. Active jobs raise `ValueError`. No records are automatically evicted. |
+| `shutdown(wait=True, cancel_pending=False)` | Reject new submissions, drain accepted work and join all workers. With `cancel_pending=True`, cancel unclaimed work. With `wait=False`, return while running callbacks continue and publish their actual results. A later call can join them. |
+
+Unknown or forgotten IDs raise `KeyError`. A concurrent `forget` can also cause a
+waiter to receive `KeyError`; callers coordinate consumption/removal. A snapshot
+remains the observation it originally represented after later transitions.
+Arguments, returned values and exceptions are Python object references, not
+detached JSON. Capture/copy mutable inputs explicitly before submitting when
+later edits must not affect a run. Results are not automatically logged or
+serialized; handle their potentially sensitive contents accordingly.
+
+## Outcomes and effects
+
+Jobs transition from `queued` to `running` when a worker claims them, then to
+`completed`, `failed` or `unknown`. Cancellation before claim produces
+`cancelled` without calling the callback. After claim, cancellation returns
+`False` even if the worker has not yet entered callback code.
+
+A normal return is `completed`, including a return value of `None`. Ordinary
+exceptions produce `failed`, retaining the original exception in `error`.
+This reports callback failure; it does not assert that partial external effects
+were undone. `OutcomeUnknown`, `TimeoutError`, `ConnectionError`, and abnormal
+`BaseException` interruptions produce `unknown` with the original exception.
+Callbacks must raise `OutcomeUnknown` for other ambiguous effect boundaries:
+
+```python
+from plaina.execution import OutcomeUnknown
+
+def publish(send, reconcile_id, payload):
+    acknowledgement = send(reconcile_id, payload)
+    if acknowledgement is None:
+        raise OutcomeUnknown("Inspect the destination using the reconciliation ID")
+    return acknowledgement
+```
+
+The executor neither infers outcomes from returned dictionaries nor reconciles
+external effects. Inspect the actual destination before deciding on a deliberate
+new submission. Failed and unknown callbacks are never retried. Calling
+`submit` again, even with the same callback/arguments, creates a distinct job.
+Retained failures occupy capacity until explicitly forgotten, so ignoring
+results eventually causes visible backpressure rather than silent data loss.
+Limits bound job counts, not payload bytes. Retained exceptions can keep their
+tracebacks and referenced objects alive; callers own payload sizes and retention.
+
+## Runtime ownership and shutdown
+
+Callbacks run outside queue locks. They can inspect, cancel, or submit without
+blocking state observation, subject to admission limits. Waiting for unfinished
+work in the same executor or joining it from a callback raises `RuntimeError`
+to avoid a bounded-pool deadlock; `shutdown(wait=False)` is allowed there.
+
+The existing [foreground Runtime](runtime.md) remains the workspace owner.
+This executor does not wrap `Runtime.invoke`, open another host, or change
+Workspace/Runtime synchronization. Do not pass the same mutable Runtime,
+Workspace, connection or other unsafe resource to overlapping callbacks. Resolve
+inputs on the owning foreground path, run independent computations or use
+separately owned resources in callbacks, then publish validated outcomes through
+that owner. The executor cannot detect resource sharing hidden inside closures.
+It does not register callbacks as persisted graph definitions or automatically
+turn a returned runtime receipt into a terminal graph outcome.
+
+Use the context manager or call `shutdown` before closing resources callbacks
+use. Context exit drains and joins even when the body raises. Workers are
+non-daemon threads; shutdown cannot force-stop arbitrary Python or undo effects.
+A hung callback can delay joining and process exit. Supply deadlines at the
+actual I/O boundary. Threads provide useful overlap for waiting/I/O; CPU-bound
+Python does not gain a parallelism guarantee.
+
+Queue acceptance and results are in memory only. They are not durable workspace
+occurrences, archive contents, crash recovery or exactly-once delivery. Process
+exit loses them; the executor does not replay callbacks after restart. A
+nonwaiting shutdown leaves running jobs visibly `running` until they settle;
+it does not pretend they were cancelled or declare them unknown prematurely.
+
+Run the behavioral checks from the checkout with the project Python environment
+and this checkout's `src` on `PYTHONPATH`:
+
+```powershell
+python -m pytest tests/test_execution.py -q
+```
