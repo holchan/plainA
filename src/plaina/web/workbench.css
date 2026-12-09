@@ -1,0 +1,36 @@
+.wb-workspace {
+  --wb-border: #c9d1da;
+  box-sizing: border-box;
+  min-height: 100vh;
+  padding: 1rem;
+  color: #1d2939;
+  background: #f5f7fa;
+  font: 1rem/1.5 system-ui, sans-serif;
+}
+.wb-workspace *, .wb-workspace *::before, .wb-workspace *::after { box-sizing: border-box; }
+.wb-workspace h1 { margin: 0 0 .6rem; font-size: 1.5rem; }
+.wb-workspace button, .wb-workspace input, .wb-workspace select, .wb-workspace textarea { font: inherit; }
+.wb-workspace button { cursor: pointer; min-height: 2.2rem; }
+.wb-workspace button:disabled { cursor: default; }
+.wb-workspace :focus-visible { outline: 3px solid #1a63be; outline-offset: 2px; }
+.wb-workspace .wb-toolbar { display: flex; flex-wrap: wrap; gap: .5rem; }
+.wb-workspace .wb-status { min-height: 1.5em; margin: .6rem 0; }
+.wb-workspace .wb-tabs { margin-bottom: .8rem; }
+.wb-workspace .wb-body { display: grid; grid-template-columns: minmax(11rem, 16rem) minmax(20rem, 1fr) minmax(14rem, 20rem); gap: .8rem; }
+.wb-workspace .wb-body > *, .wb-workspace .wb-dashboard { min-width: 0; padding: .6rem; border: 1px solid var(--wb-border); border-radius: .4rem; background: white; }
+.wb-workspace .wb-canvas { min-height: 28rem; height: 56vh; overflow: hidden; margin-top: .6rem; }
+.wb-workspace .wb-canvas > * { min-height: 100%; }
+.wb-workspace .wb-connections { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; border: 1px solid var(--wb-border); }
+.wb-workspace .wb-connections select { max-width: 12rem; }
+.wb-workspace .wb-dashboard { margin-top: .8rem; overflow: auto; }
+.wb-workspace .wb-inspector input, .wb-workspace .wb-inspector textarea { max-width: 100%; }
+.wb-workspace [hidden] { display: none !important; }
+@media (max-width: 1000px) {
+  .wb-workspace .wb-body { grid-template-columns: minmax(10rem, 14rem) minmax(0, 1fr); }
+  .wb-workspace .wb-inspector { grid-column: 1 / -1; }
+}
+@media (max-width: 600px) {
+  .wb-workspace { padding: .5rem; }
+  .wb-workspace .wb-body { grid-template-columns: minmax(0, 1fr); }
+  .wb-workspace .wb-canvas { height: 28rem; }
+}

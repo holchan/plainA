@@ -1,0 +1,229 @@
+# Browser workspace
+
+The workspace shell composes the canvas, tabs, palette, inspector and execution
+dashboard. It owns the accepted local workspace snapshot; components receive
+copies and report proposals through their published callbacks. Opening, editing,
+connecting, selecting and switching tabs never invoke an executor.
+
+## Open the page
+
+Serve the complete `plaina/web` asset directory over HTTP. From a source checkout:
+
+```powershell
+python -m http.server 8000 --bind 127.0.0.1 --directory src/plaina/web
+```
+
+Open `http://127.0.0.1:8000/`. The directory must contain `workbench.js`,
+`workbench.css`, `index.html` and the `canvas`, `tabs`, `palette`, `inspector` and
+`dashboard` JS/CSS pairs. Missing components produce a startup error, never a
+replacement implementation. For an installed wheel, locate this directory with
+`importlib.resources.files('plaina').joinpath('web')` and serve it instead.
+
+The initial graph contains a Text output connected to a Display input. Use the
+palette to add nodes. **Inspect node** selects the node whose label and inputs
+appear in the inspector; selection belongs to the shell and does not depend on
+an undocumented canvas selection callback. Apply inspector changes explicitly.
+The canvas owns its own visual selection and geometry interactions.
+
+Connect output and input ports using the canvas, or the labelled **Connect ports**
+controls below it. The shell connection controls accept only published port
+directions and suppress duplicate endpoint pairs. They provide a keyboard route
+that also works when canvas visual selection differs from inspector selection.
+Changing a graph updates the inspector choices and accepted topology immediately.
+
+**New graph** creates an empty independent page. Tabs switch between graphs.
+Closing a tab retains its page by ID, so reopening restores its authored contents.
+No tab action runs, reloads or deletes a graph. Replacing the workspace with Load
+or `setState` resets the tab component's transient close history.
+
+**Save** writes the captured snapshot to browser `localStorage`. **Load** explicitly
+reads it. Mounting and refreshing the page always start with the example; they
+do not load storage or replay work. Storage is scoped to the browser profile and
+HTTP origin, including its port. It is a local convenience, not a filesystem,
+archive, server durability or cross-window conflict protocol. Storage quota and
+access failures remain visible; newer edits made during a save remain unsaved.
+
+The static page has no configured executor. **Run graph** explicitly calls its
+adapter and displays **Run rejected** with the unavailable-executor explanation.
+It creates no success or usage records. Supply an execution adapter when embedding
+the workspace to run real work.
+
+## Mount API
+
+Imports have no DOM, storage or execution effects. Load `workbench.css` and the
+five component stylesheets yourself, then:
+
+```js
+import {mountWorkspace, createExampleState} from './workbench.js';
+
+const workspace = mountWorkspace({
+  container: document.querySelector('#workspace'),
+  state: createExampleState(),
+  adapter: {
+    load: () => repository.loadWorkspace(),
+    save: snapshot => repository.saveWorkspace(snapshot), // => {status: 'saved'}
+    run: request => executor.submit(request),             // => run receipt below
+    reconcile: request => executor.lookup(request.id),    // optional
+  },
+});
+
+// Explicitly supplied observations, including current telemetry:
+workspace.setState(nextWorkspaceSnapshot);
+const detachedSnapshot = workspace.getState();
+workspace.destroy();
+```
+
+`repository` and `executor` above are application-owned examples, not shipped
+backend APIs. All three required adapter methods may return directly or return
+a Promise. Methods are called as adapter methods, preserving their `this`.
+`reconcile` is optional. No fetch, framework, singleton, model request, polling,
+autosave or event subscription is installed by the shell.
+
+The default state is a fresh example on every mount. State is plain JSON with
+finite numbers, this versioned shape and the component node/port contracts:
+
+```js
+{
+  version: 1,
+  tabs: {tabs: [{id: 'notes', title: 'Notes graph'}], activeId: 'notes'},
+  pages: [{
+    id: 'notes', selectedId: 'text-1',
+    graph: {
+      nodes: [{id: 'text-1', definitionId: 'text', label: 'Notes', x: 60, y: 70,
+        inputs: {text: 'Release notes'},
+        ports: [{id: 'text', label: 'Text', direction: 'out'}]}],
+      edges: [],
+    },
+  }],
+  definitions: [{id: 'text', title: 'Text', inputs: {text: ''},
+    ports: [{id: 'text', label: 'Text', direction: 'out'}]}],
+  executions: [],
+}
+```
+
+IDs are unique within each collection. Open tabs require retained pages; an empty
+tab list uses `activeId: null`. A page uses `selectedId: null` for no inspector
+selection. Edges use `{id, source:{node,port}, target:{node,port}}`, referencing
+existing output/input ports respectively. Definitions' optional `inputs` default
+to `{}` for new nodes. Node `inputs` may be omitted and appear as `{}` in the
+inspector. Added nodes copy the canonical definition by ID, including ports and
+inputs; component callback-side mutations cannot change the catalogue.
+
+Canvas updates own topology, positions, labels and ports. The canvas receives
+only those fields. Proposals copy only those fields back; existing shell-owned
+inputs and definition identity survive both omitted fields and stale values in
+canvas proposals. Inspector updates
+change only the selected node's label and inputs. Caller data, adapter arguments,
+`getState` results and component arguments are detached copies. Definition titles
+and definition port labels must be nonempty, matching the palette's constraints.
+Invalid initial or replacement snapshots throw before adoption; invalid loaded
+snapshots leave the current workspace intact. Replacement applies component
+views before publishing accepted state. If a component rejects application,
+the shell restores the prior accepted views and retains tab close history; a
+subsequent Save captures the prior snapshot. If view restoration itself fails,
+the shell reports that recovery failure and blocks Run until a successful
+replacement or remount. Later Save or Load failures still report their settled
+result alongside the remount guidance; neither clears the Run fence. Save can
+still capture the retained accepted snapshot even when views need recovery.
+A load arriving after a local edit is not applied;
+the status asks the user to Load again if replacement is intended. `setState`
+never saves or runs and does not clear an unresolved run fence.
+
+Each mount appends its own root, preserving unrelated container children. Handles
+and listeners belong to that mount. `destroy()` is idempotent and removes them;
+later `setState` is inert. Disposal ignores pending UI results and does not cancel
+or undo adapter effects. `getState()` remains a detached copy of the last local
+snapshot. The embedding application must preserve any unsent inspector drafts
+before changing selection, replacing the workspace or destroying the mount.
+
+## Adapter results and execution evidence
+
+- `load()` returns a complete version-1 workspace snapshot.
+- `save(snapshot)` returns `{status:'saved'}` only after its declared persistence
+  boundary succeeds. An exception or another result displays a save failure.
+- `run(request)` receives `{id, pageId, ids, graph}`. The graph and IDs are captured
+  at the explicit Run action; later edits cannot modify that request. The toolbar
+  runs every node in the active graph; canvas `onRun(ids)` passes its explicit
+  subset. Empty or unknown IDs never reach the adapter.
+- A run or reconciliation returns `{status:'accepted'|'rejected'|'unknown',
+  message?:string, executions?:[...]}`. Acceptance establishes admission at the
+  adapter's boundary, not execution completion. Messages render literally.
+  `executions`, when present, replaces the dashboard snapshot with actual adapter
+  observations. Omit unavailable timestamps and usage; the shell invents neither
+  execution rows nor success, durations or zero usage.
+
+Only one Load, Save, Run or reconciliation awaits acknowledgement per mount.
+Editing stays available. A thrown/rejected run or malformed receipt means its
+outcome is unknown. The shell blocks another Run and workspace Load until an
+explicit **Check run outcome** obtains a definite accepted or rejected receipt.
+`reconcile(request)` receives the original captured request and ID. Without that
+callback the fence remains visible and the check control is disabled. No timeout
+or automatic retry guesses an outcome. Save remains available after an unknown
+run and never retries that run.
+
+Request IDs correlate attempts within a mount; they do not establish remote
+idempotency. The application owns durable admission, cross-mount admission,
+unresolved-outcome recovery after reload/disposal, deduplication, authorization,
+validation, runtime binding, queue policy and cancellation. Definitions and graphs
+here are authored browser data; their names do not register backend operations.
+No archive, filesystem or native execution conformance is claimed by this shell.
+
+`createLocalAdapter(storage, key = 'plaina.workspace.v1')` is the explicit static
+page adapter. It accesses the supplied Storage-compatible object only on Load or
+Save, acknowledges synchronous `setItem`, and always rejects Run as unconfigured.
+It does not validate graphs independently of `mountWorkspace`.
+
+## Browser verification
+
+Use Node.js 22+ and installed Chromium/Chrome/Edge. Set `PLAINA_BROWSER` to an
+explicit executable if it is outside standard locations. The suite owns a hidden
+headless browser, an ephemeral static server and a temporary profile (`C:/tmp` on
+Windows). Missing browsers or assets fail; required checks never silently skip.
+
+```powershell
+node --test tests/browser/test_workbench.mjs
+```
+
+This default mode requires all five real component modules and styles. It drives
+adding, inspector editing, keyboard connection selection, explicit Run, tabs,
+browser-storage reload, failure/reconciliation and cleanup. It checks captured
+adapter arguments, retained state and visible DOM rather than claimed success.
+`PLAINA_WORKSPACE_ASSETS` may name a complete authoritative installed `plaina/web`
+directory; missing installed files never fall back to checkout assets.
+
+To check composition with the real tabs, palette, inspector and dashboard while
+the canvas prerequisite is absent, explicitly substitute only its boundary:
+
+```powershell
+$env:PLAINA_WORKSPACE_FIXTURE_COMPONENTS = 'canvas'
+node --test tests/browser/test_workbench.mjs
+Remove-Item Env:PLAINA_WORKSPACE_FIXTURE_COMPONENTS
+```
+
+`PLAINA_WORKSPACE_FIXTURE_COMPONENTS` accepts comma-separated component names.
+Every component not named must exist at the selected asset path. Inspector
+editing uses the published `name=label` and `name=inputs` controls. Tests cover
+rejected Load and `setState` snapshots against the real palette when supplied,
+checking retained data, rendered fields and the following Save. The canvas
+fixture also exposes explicit stale proposals and an application failure after
+rendering, to check field ownership and restoration of partially updated views.
+Recovery checks also reject later Save and Load acknowledgements after both
+application and rollback fail, checking visible failure and remount guidance,
+retained data, reenabled persistence controls and a continuing Run fence.
+Those injected sequences establish shell behavior, not native canvas behavior.
+
+For shell-only development before any component assets are available:
+
+```powershell
+$env:PLAINA_WORKSPACE_CONTRACT_FIXTURES = '1'
+node --test tests/browser/test_workbench.mjs
+Remove-Item Env:PLAINA_WORKSPACE_CONTRACT_FIXTURES
+```
+
+This explicitly serves minimal test-only component boundaries with the published
+callbacks and inspector field names, while driving the real shell and a real
+browser. It additionally checks canvas callback forwarding and field ownership.
+Fixture-mode results
+establish shell behavior only; they do not qualify real canvas geometry,
+component validation/navigation, combined styles, or combined application
+integration. Run default mode and the component suites after those assets land.
