@@ -2,11 +2,13 @@
 
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 import zipfile
 
 import pytest
@@ -156,8 +158,14 @@ def installed_package(tmp_path_factory):
 
 
 def test_wheel_import_and_operations_without_source_path_or_dev_dependencies(installed_package):
-    python, scratch, _, _ = installed_package
+    python, scratch, extracted, runtime = installed_package
+    project = tomllib.loads((extracted / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    modules = sorted(
+        name.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+        for name in runtime if name.endswith(".py")
+    )
     output = run(str(python), "-I", "-c", """
+import importlib
 import importlib.metadata as metadata
 import importlib.util
 import json
@@ -170,17 +178,63 @@ location = pathlib.Path(plaina.__file__).resolve()
 assert location.is_relative_to(pathlib.Path(sys.prefix).resolve()), location
 assert importlib.util.find_spec('pytest') is None
 package = metadata.metadata('plaina')
-assert all('extra == "dev"' in requirement for requirement in metadata.requires('plaina') or [])
+requirements = metadata.requires('plaina') or []
+assert [item for item in requirements if 'extra == "dev"' not in item] == json.loads(sys.argv[1])
+modules = json.loads(sys.argv[2])
+for name in modules:
+    module = importlib.import_module(name)
+    assert pathlib.Path(module.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()), name
 print(json.dumps({
     'name': package['Name'], 'version': metadata.version('plaina'),
     'python': package['Requires-Python'],
+    'modules': modules,
     'result': template('Review:\\n${body}', {'body': join((text('α'), text(' 東京\\r\\n')), '|')}),
 }))
-""", cwd=scratch)
+""", json.dumps(project["dependencies"]), json.dumps(modules), cwd=scratch)
     assert json.loads(output) == {
         "name": "plaina", "version": "0.1.0", "python": ">=3.13",
+        "modules": modules,
         "result": "Review:\nα| 東京\r\n",
     }
+    assert run(str(python), "-I", "-m", "pip", "check", cwd=scratch).strip() == "No broken requirements found."
+
+
+def test_installed_graph_preview_play_and_replay_across_processes(installed_package):
+    python, scratch, extracted, _ = installed_package
+    example = scratch / "standalone-graph.py"
+    shutil.copyfile(extracted / "examples/graph.py", example)
+    workspace = scratch / "standalone-workspace"
+    sink = workspace / "output.txt"
+    # The example writes a text stream, whose newline is platform-native.
+    line = ("alphabeta" + os.linesep).encode("utf-8")
+
+    def invoke(*args):
+        output = run(str(python), "-I", "-X", "utf8", str(example), str(workspace), *args, cwd=scratch)
+        assert "Preview: alphabeta\n" in output
+        return output
+
+    invoke()
+    assert not sink.exists(), "Opening and previewing must not execute the sink."
+    first = invoke("--play", "p1")
+    assert "Output: alphabeta\n" in first
+    assert sink.read_bytes() == line
+    assert invoke("--play", "p1") == first, "A reopened host must return the original occurrence."
+    assert sink.read_bytes() == line, "Replaying a command must not repeat its effect."
+    second = invoke("--play", "p2")
+    assert "Output: alphabeta\n" in second
+    assert second != first, "A deliberate repeat must create a new occurrence."
+    assert sink.read_bytes() == line * 2
+
+
+def test_installed_archive_retains_and_reopens_exact_file_bytes(installed_package):
+    python, scratch, extracted, _ = installed_package
+    output = run(str(python), "-I", "-X", "utf8", str(extracted / "examples/archives.py"), cwd=scratch)
+    assert output == (
+        "Retained text: 'alpha😀\\r\\nβeta\\n'\n"
+        "Members: ['研究/notes.txt']\n"
+        "Published: 1 immutable File\n"
+        "Reopened bytes: exact\n"
+    )
 
 
 def test_example_runs_against_installed_wheel_from_outside_checkout(installed_package):

@@ -42,6 +42,28 @@ To build a wheel for a local consumer after the development install:
 Install the resulting wheel by its actual path in the consumer's own isolated
 environment. This is a local package boundary; nothing here publishes a release.
 
+The complete regression suite requires an installed wheel's artifact identity;
+source-only or editable imports do not satisfy its installed-runtime checks.
+In your own local development environment, replace the editable install with the
+built wheel before running it. Also install Node.js 22+ and a Chromium browser as
+described in [browser checks](view-components.md#browser-checks):
+
+```powershell
+.venv/Scripts/python.exe -m pip install --no-index --no-deps --force-reinstall .venv/wheels/plaina-0.1.0-py3-none-any.whl
+.venv/Scripts/python.exe -B -m pytest tests -q -p no:cacheprovider --basetemp .venv/full-test-tmp
+node --test tests/browser/test_components.mjs
+```
+
+The Python suite includes browser checks against installed wheel assets. Package
+checks import every shipped Python module, compare installed runtime dependency
+metadata to the project declaration, run `pip check`, and exercise graph preview,
+explicit Play, command replay and archive/File persistence in isolated processes.
+They install only into their own temporary environment. A missing browser is a
+failed prerequisite, not a passing skip. When using a shared dependency environment,
+never install this project into it: install the wheel with `pip install --target` into a
+dedicated temporary directory and set `PYTHONPATH` to that directory for the test
+run instead. Keep packaging installations and test scratch directories separate.
+
 ## Text operations
 
 Import functions from `plaina.text`. These editable Python leaves have no mutable
@@ -73,23 +95,19 @@ write `$${body}` to request literal `${body}`. Errors do not include input text.
 
 ## Definition boundary and current limits
 
-The functions are ordinary reusable leaves for a forthcoming definition registry.
-A registry exposing them must declare `{"behavior": "pure", "effects": []}`.
-Join and template are stateless; their intended state declaration shape
-is `{"schema": {"type": "object", "additionalProperties": false}, "initial": {}}`.
-Text's editable draft belongs to a future instance's declared `{text: string}`
-state and its independent revision. This function only preserves the resolved
-value it receives; it owns no draft, capture or revision.
+The functions remain ordinary reusable leaves. `plaina.definitions.text_definition`
+provides node declarations for Text and Join with pure behavior and no effects.
+Join has empty state; each placed Text instance owns its
+independent `{text: string}` state and revision. The direct `text` function only
+preserves the resolved string it receives. Template is available as a direct Python
+function; this adapter does not declare a Template node.
 
-There is no registry/decorator or `execute(context, inputs)` adapter here. The
-registry must bind ports, validated state, implementation source/artifact
-identity and a leaf calling convention. This package does not define that
-registration interface. Pure leaf declarations must not make an effectful
-upstream producer implicitly executable.
-
-Direct composition runs only the Text functions. Graph Play, editing through a
-canvas, autosave, persistence, source-revision capture and delivery are not
-implemented. Compatibility with a plainO harness has not been established.
+The runtime binds declared ports, validated state and captured implementation
+source/artifact identity to its `execute(context, inputs)` leaf convention.
+See [graph execution](runtime.md) and `examples/graph.py` for publication, placement,
+preview and explicit Play. A pure value read never implicitly plays an effectful
+upstream producer. A complete browser canvas and integrated autosave remain
+unimplemented; the [browser views](view-components.md) require host operations.
 
 ## Compose and extend Text operations
 
@@ -122,5 +140,5 @@ after changing behavior, and keep examples consistent with the public signatures
 and errors. A consumer installed from a wheel needs a rebuilt and reinstalled
 wheel to use those edits.
 
-See [architecture](architecture.md) for the package boundary and the workspace
-capabilities that are not implemented yet.
+See [architecture](architecture.md) for the package boundary, implemented workspace
+capabilities and remaining product work.

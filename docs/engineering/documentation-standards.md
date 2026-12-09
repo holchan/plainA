@@ -1,6 +1,6 @@
 # Documentation and source standards
 
-Status: proposed engineering contract. Documentation should let a person or agent use, change, verify, and recover the system without reconstructing the whole conversation. Detail belongs where it answers a real question; volume is not evidence of correctness.
+Scope: the standalone plainA workspace described in [architecture](../architecture.md). Legacy imported guidance is locally superseded; guidance-origin.json retains its original source hashes. Documentation should let a person or agent use, change, verify and recover the system without reconstructing the whole conversation. Detail belongs where it answers a real question; volume is not evidence of correctness.
 
 ## Authority and purpose
 

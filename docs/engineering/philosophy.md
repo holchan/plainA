@@ -1,14 +1,14 @@
-# plainA and plainO engineering philosophy
+# plainA engineering philosophy
 
-These principles guide implementation and review. They are grounded in the current user discussion and the frozen contexto_chatbot research. They are not evidence that an implementation satisfies them. A reviewer cites a concrete behavior, tradeoff and consequence, not merely a slogan.
+These locally maintained principles guide implementation and review of the standalone node canvas and workspace. Product scope includes workspace persistence, files and archives, generic nodes and ports, triggers, concurrent execution and queue policies, browser UI, tabs and telemetry. See [architecture](../architecture.md) for implementation status. Legacy imported guidance is locally superseded; [guidance-origin.json](guidance-origin.json) retains its original source and hashes. Principles are not evidence that an implementation satisfies them. A reviewer cites a concrete behavior, tradeoff and consequence.
 
 ## Product and composition
 
 1. **One compositional model.** Meaningful execution, data access, resources and presentation are available through nodes. Git, environments, library/catalogue, tabs, layout and model tools do not become privileged parallel products. A native leaf exposes the real boundary it implements.
-2. **Easy first, deep when opened.** A user can start plainO and converse immediately. The actual instructions, context, tools, loop, files and views can be opened and changed. Do not force users to construct a harness before asking a question or replace real internals with a decorative graph.
+2. **Easy first, deep when opened.** A user should be able to open a workspace and compose useful operations directly. Definitions, ports, files, execution and views remain inspectable and editable. Do not replace real internals with a decorative graph.
 3. **Reuse the smallest useful vocabulary.** A specialist is normally an arrangement of general operations. Add a primitive for a real atomic boundary or missing capability, not a profession. Good: documentation helper built from search/read/select/request/reply. Bad: opaque DocumentationAgent with hidden queue and memory policy.
 4. **Compositions are real programs.** The graph shown is the graph executed. Definition, placement, state, execution and presentation have explicit relationships. Nesting does not require an OS process, disk transaction or model call per box.
-5. **plainA supplies general capability; plainO composes it.** plainA must work without importing plainO. plainO must use supported plainA interfaces and ordinary node definitions. Avoid mirrored runtimes, hidden assistant-only capabilities and duplicated canonical state across repositories.
+5. **Own the complete workspace boundary.** plainA supplies its own generic capabilities through public package interfaces and ordinary node definitions. Installed use must not depend on adjacent repositories or private external subsystems. Avoid hidden application-only capabilities and duplicated canonical state.
 
 ## Values, state and time
 

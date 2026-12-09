@@ -1,6 +1,6 @@
 # Git commits, branches and integration
 
-These rules apply to both product repositories and their Workbench tasks. Git records authored changes; it does not rewind remote effects, restore processes or replace operational recovery records.
+These rules apply to the standalone plainA repository and its Workbench tasks. Legacy imported guidance is locally superseded; original source hashes remain in guidance-origin.json. Git records authored changes; it does not rewind remote effects, restore processes or replace operational recovery records.
 
 ## Branch ownership
 
@@ -38,11 +38,11 @@ These rules apply to both product repositories and their Workbench tasks. Git re
 23. Resolve conflicts in the owning task checkout. Do not merge around a failed test, globally waive baseline failures, weaken a verifier or accept fake evidence to keep throughput high.
 24. A report-only analysis has completed evidence, not a new product commit. An ancestry check has established ancestry, not behavior. Dashboard progress must distinguish those outcomes.
 
-## Two repositories and releases
+## Package boundaries and releases
 
-25. plainA owns generic workspace/node capabilities. plainO consumes a documented public plainA contract. Avoid circular imports, copied kernels, dependency on an author's working directory and private API shortcuts.
-26. Coordinate an interface change by documenting compatibility, landing/verifying the provider change, then testing the consumer against the intended provider revision. Keep the previous supported path where required; fail clearly when versions do not fit.
-27. Record the actual dependency revision/range and relevant contract tests. Do not silently run plainO against whichever mutable plainA checkout happens to be adjacent on this machine.
+25. plainA owns its standalone workspace/node capabilities as described in ../architecture.md. Avoid circular imports, copied kernels, dependency on an author's working directory and private API shortcuts.
+26. Document compatibility for public interface changes and verify installed consumers against the intended package artifact. Keep the previous supported path where required; fail clearly when versions do not fit.
+27. Declare actual dependency revisions/ranges and relevant contract tests. Verify a built wheel in isolation; do not resolve undeclared dependencies from adjacent mutable checkouts.
 28. Retain task branches/evidence until integration and needed recovery are established. Cleanup is a deliberate owned action, not a global deletion of all unmerged work.
 29. Local commits do not authorize remote publication, destructive history rewriting, credential changes or tags/releases. Those actions follow the actual user's authorization and recorded release process.
 
@@ -50,5 +50,5 @@ These rules apply to both product repositories and their Workbench tasks. Git re
 
 - Good: scoped behavior/test/docs candidate, exact staged diff, real failure reproduction and actual merged-candidate verification.
 - Bad: 40 unrelated files, `Update everything`, mocked persistence, ignored failed browser test and an integration receipt pointing at the old main commit.
-- Good: separate compatible plainA and plainO commits with a tested consumer/provider pair.
+- Good: a standalone package commit tested from its rebuilt installed wheel with declared dependencies.
 - Bad: modifying both shared roots simultaneously and declaring them atomically integrated without a supported protocol.

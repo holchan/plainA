@@ -1,6 +1,6 @@
 # Code and review standards
 
-Status: proposed engineering contract for plainA and the scoped Engineering repair. These rules are not already enforced merely because this file exists. Task prompts, tools, tests, and independent reviews must adopt the relevant rules before we claim compliance.
+Scope: the standalone plainA workspace described in [architecture](../architecture.md). Legacy imported guidance is locally superseded; guidance-origin.json retains its original source hashes. These rules guide code and review, but are not automatically enforced merely because this file exists. Task prompts, tools, tests and independent reviews must apply the relevant rules before we claim compliance.
 
 Apply rules proportionally. A rule buys correctness, comprehensibility, useful performance, or maintainability; it does not justify a framework or approval step without a concrete need. A documented exception identifies the affected behavior, reason, and verification in the existing task. It does not start another planning campaign.
 
@@ -13,7 +13,7 @@ Apply rules proportionally. A rule buys correctness, comprehensibility, useful p
 - **CODE-05 — Make abstraction earn its cost.** Add a module or interface for a distinct responsibility, caller, failure boundary, or useful substitution. Avoid single-use forwarding layers, universal ontologies, configurable frameworks with one consumer, and a class per trivial operation.
 - **CODE-06 — Preserve a simple direct path.** A plain answer or deterministic transformation does not require an architect, memory extractor, reviewer model, workflow, or durable Work object. Additional model calls need a concrete information, capability, or assurance benefit.
 - **CODE-07 — Expose actual implementation boundaries.** Opening a composition shows the graph that runs. A primitive identifies its source/dependencies. An external harness remains labelled external until its internals really have been exposed. No fake tool proposals presented as native execution.
-- **CODE-08 — Give progression one owner.** One loop owns a conversation's model/tool continuation. Native Codex and plainA cannot both continue the same turn independently. Tools return correlated results to that owner.
+- **CODE-08 — Give progression one owner.** One runtime owner advances an execution. An external host and plainA cannot independently continue the same occurrence. Tools return correlated results to that owner.
 
 ## Interfaces and values
 

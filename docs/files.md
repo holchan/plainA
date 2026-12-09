@@ -1,7 +1,8 @@
 # Files and retained passages
 
 `plaina.sources.FileStore` implements bounded local File/reference, current read,
-capture read, immutable owned creation and File rename. It works without plainO.
+capture read, immutable owned creation and File rename. It is part of the standalone
+workspace package.
 Referencing or inspecting a File never opens or copies its source bytes. Reading
 current content explicitly retains exact bytes; opening a capture uses those bytes
 even after the source changes or disappears.
@@ -209,6 +210,6 @@ collision checks add filesystem work. There are no measured latency, memory-use
 or long-history scaling guarantees, and no lifetime retention quota is enforced
 by this module.
 
-Compatibility with an installed plainA/plainO package pair and runtime
-receipt/change/state-CAS integration is not yet verified. Browser interaction and
-live-provider behavior are outside this module's scope.
+FileStore tests cover its own persistence and recovery boundary; runtime tests
+exercise it through public commands. Browser interaction and live-provider
+behavior are outside this module's scope.

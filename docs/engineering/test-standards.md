@@ -1,6 +1,6 @@
 # Test and qualification standards
 
-Status: proposed engineering contract. Tests provide scoped evidence. They do not prove the whole product correct, and this file does not establish that any listed checks have already run.
+Scope: the standalone plainA workspace described in [architecture](../architecture.md). Legacy imported guidance is locally superseded; guidance-origin.json retains its original source hashes. Tests provide scoped evidence. They do not prove the whole product correct, and this file does not establish that any listed checks have already run.
 
 ## What to test
 
@@ -65,4 +65,4 @@ Status: proposed engineering contract. Tests provide scoped evidence. They do no
 
 A receipt records the relevant requirement/scenario, candidate/base/merged-tree and source revisions, environment/tool versions, exact command, exit status, result counts, stdout/stderr/artifact locations, prerequisites, and independent reviewer/qualifier where required. Use one concise summary with links to the real evidence. A long narrative or a model's confidence cannot replace missing output.
 
-The exact original 28-witness/8-crash/28-mutant research set is not present merely because its counts appear in a document. Recover or reconstruct it with explicit provenance and a source mapping. Do not claim that reconstruction is the original suite or that all cases passed before execution.
+Imported research is historical evidence, not an installed-package qualification suite. Verify generic workspace behavior through real persistence, process and browser boundaries where claimed. Do not claim that reconstructed tests are original source evidence or passed before execution.

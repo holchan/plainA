@@ -1038,7 +1038,7 @@ def test_retained_input_admission_stops_before_leaf(tmp_path):
 
 
 def test_generic_gated_read_body_uses_current_state_and_retained_results(tmp_path, monkeypatch):
-    """Simulated inference + real FileStore, not a qualified plainO consumer."""
+    """Simulated inference with real FileStore; no live-provider conformance claim."""
     import types
     from plaina.runtime import __file__ as runtime_source
     source = '''

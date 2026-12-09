@@ -2,16 +2,12 @@
 
 import json
 import math
-from pathlib import Path
 import sys
 import tracemalloc
 
 import pytest
 
-# This independent leaf can be checked before the package owner's packaging slice lands.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-
-from plaina.serialization import (  # noqa: E402
+from plaina.serialization import (
     Limits,
     SerializationError,
     decode_json,
