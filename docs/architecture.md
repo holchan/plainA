@@ -1,35 +1,69 @@
 # plainA boundaries
 
-The current package provides three pure Python operations in `plaina.text`:
-`text`, `join` and `template`. They preserve a supplied string, join ordered
-strings and substitute named text values. Applications can call and compose them
-directly; see [development](development.md) for installation, signatures, errors
-and runnable examples.
+plainA owns a standalone node canvas and workspace. Its product responsibilities
+are workspace persistence, files and archives, generic node definitions and ports,
+composition, explicit triggers, concurrent execution and queue policies, browser
+UI, tabs and telemetry. These are product requirements, not a claim that every
+capability is already implemented. They do not depend on another product, an
+adjacent source checkout or a conversational harness.
 
-## Package and state ownership
+## Installed package contract
 
-plainA requires CPython 3.13 or later and has no runtime dependencies. It does not
-import or require plainO. The Python functions have no mutable module state, file
-access, provider calls or implicit input resolution. The caller supplies resolved
-strings and owns drafts, storage and delivery. Calls return strings or raise
-validation errors; they do not create activations or capture source revisions.
+The package requires CPython 3.13 or later and has no runtime dependencies.
+Development dependencies and the build backend are declared in `pyproject.toml`.
+The wheel contains the runtime modules and browser assets; the source distribution
+also contains public guides, examples and tests. Package checks rebuild a wheel
+from the source distribution and exercise it in a fresh environment outside the
+checkout, with no development packages installed.
 
-The wheel contains the runtime package. The source distribution also includes
-public guides, examples and tests, so it can be used to edit the Python leaves
-and rebuild a wheel. Direct Python composition is the available extension path;
-there is no node registration API or execution-context adapter in this package.
+Consumers use public `plaina` modules and the `plaina.local/1` runtime interface.
+`describe()` reports operations, artifact identity, limits and disabled capabilities;
+`require_capabilities` rejects incompatible interfaces or missing operations.
+No private external subsystem or machine-local source path is a package contract.
+See [development](development.md) for installation and checks.
 
-## Workspace direction and current limits
+## Current capabilities and ownership
 
-plainA is intended to provide node definitions, composition, values/references,
-activation, workspace persistence, resource/process operations and composable
-presentation. That workspace is not implemented here: there is no canvas, graph
-Play, autosave, persisted instance state, source-revision capture or conversational
-harness. The Text functions alone do not supply these capabilities.
+- [Workspace and runtime](runtime.md): the foreground host owns persisted
+  definitions, placed instances, state revisions, graph commands, explicit
+  executions and their receipts. Definitions declare ports, effects and state.
+  Accepted executions pin code and topology; instance state remains separately
+  owned. Pure current-value evaluation does not play an explicit producer.
+- [Files](files.md): FileStore owns registered Files, immutable source captures
+  and recoverable publication journals. External files remain references; retained
+  captures preserve the bytes consumed. Filesystem publication and the runtime
+  database have separate documented durability boundaries.
+- [Archives](archives.md): ZIP reading, selected text decoding, capture export and
+  explicit publication use ordinary File references and owned outputs.
+- [Events](events.md): change hints, pure selection/projection and an explicit
+  trigger tick use public runtime commands. Inspection or matching alone submits
+  no work. The caller owns occurrence identity and scheduling.
+- [Queue policy](queue-policy.md): ordering and finite release plans operate on
+  detached snapshots. A supplied queue adapter owns storage and atomic claims;
+  the planner does not implement a durable queue or worker scheduler.
+- [Browser components](view-components.md): Text drafts, literal preview, Play
+  options and plain/raw output are installed assets. A host supplies draft and
+  submission operations. Views do not own workspace truth or promise persistence.
+- [Text leaves](development.md#text-operations): `text`, `join` and `template`
+  transform resolved strings without I/O or mutable module state. Node declaration
+  adapters are provided separately in `plaina.definitions`.
 
-In the node model, authored definitions, mutable instance state and an activation's
-captured inputs and implementation revision have distinct roles. The
-[definition boundary](development.md#definition-boundary-and-current-limits)
-describes the intended pure-leaf declarations and the missing registry binding.
-plainO is intended to consume public plainA operations as a separate package;
-compatibility with a plainO harness is not established by direct Text calls.
+Editing, previewing, connecting and restoring views must not submit work. Explicit
+Play or a trigger creates an occurrence. Authored definitions, mutable instance
+state, captured execution evidence and derived presentation remain distinct.
+Unknown dispatch outcomes require reconciliation before a potentially duplicate
+effect; a successful local receipt does not prove a remote consequence completed.
+
+## Remaining product work
+
+The current runtime executes synchronously in a foreground host. It has no
+background scheduler, automatic continuation or forced interruption of trusted
+Python. Concurrent execution and durable queue admission need their own tested
+ownership and recovery boundaries; queue planning alone does not establish them.
+
+Browser components do not yet form a complete canvas/editor application. Integrated
+workspace autosave, tabs and telemetry UI remain product work. Raw change hints and
+execution records are available, but do not establish an end-to-end telemetry
+pipeline. Custom Python runs as trusted code, not in a security sandbox. Native
+providers and external process integrations require evidence at their own real
+boundaries before compatibility or lifecycle guarantees can be claimed.

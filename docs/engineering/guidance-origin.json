@@ -1,6 +1,8 @@
 {
   "schema": "plain/engineering-guidance/1",
-  "status": "initial operational guidance snapshot; detailed independent review is pending",
+  "status": "legacy imported guidance locally superseded by standalone plainA guidance",
+  "provenance_scope": "source_packet, package_manifest_sha256 and each source/sha256 below describe the original import only, not the current edited files; original source files were not rewritten",
+  "current_contract": "docs/architecture.md",
   "source_packet": "C:\\PlainEDA_Engineering\\design\\plainA",
   "package_manifest_sha256": "9cd01d1a4013ed08813196ed5bcd3bfcda7ed54a49c40618b0689cf3de1db261",
   "files": [
@@ -35,5 +37,5 @@
       "sha256": "baa23c965348ba506e01e999989200c78f6a1c7a0e73487ae92e316df19d64ab"
     }
   ],
-  "update_policy": "Source proposals are reviewed and deliberately adopted as tracked product changes. Do not silently rewrite active-task instructions or treat this snapshot as runtime dependency on Engineering."
+  "update_policy": "Maintain standalone guidance as explicit tracked product changes. Retain original import provenance as historical evidence; do not invent replacement origins or treat the original source packet as a runtime dependency."
 }

@@ -58,8 +58,7 @@ def persistent_bytes(root):
 
 
 def child(script, *args):
-    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
-               PYTHONDONTWRITEBYTECODE="1")
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     return subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", script, *map(str, args)],
                           env=env, capture_output=True, text=True, encoding="utf-8", timeout=15,
                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)

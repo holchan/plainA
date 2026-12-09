@@ -6,8 +6,8 @@ Workbench is the live authority. These guidelines define how developers use it; 
 
 - Create clear outcomes, exact owned files, accepted interfaces, code-start dependencies, integration dependencies, relevant source requirements and observable acceptance before dispatch.
 - Parallelize independent code, source study, UI trials, documentation and tests. Do not release an implementation that depends on an undecided interface merely to keep a slot occupied.
-- Keep requested and observed model/effort visible: Sol 6.1/max for architecture and independent design critique, high for implementation unless the user changes that policy. Native process count and actual upstream request count are different measurements.
-- Respect the configured three keys at ten concurrent requests each. Thirty is configured capacity, not a speed guarantee. Keep local CPU/RAM, native desktop capacity, provider rate limits and interactive latency visible.
+- Keep requested and observed model/effort visible and separate. Use the assignment's configured execution policy. Native process count and actual upstream request count are different measurements.
+- Respect configured concurrency and resource limits. Capacity is not a speed guarantee. Keep local CPU/RAM, native desktop capacity, provider rate limits and interactive latency visible.
 - A standing reviewer is an available role that receives relevant candidate/change events. Do not buy repeated model calls asking whether anything changed. Batch cheap mechanical checks; escalate concrete semantic issues.
 
 ## Roles and responsibilities
@@ -31,8 +31,8 @@ These roles may be separate workers for substantial/risky slices. Do not require
 - Results identify actual candidate/base/revisions, executed commands, results/artifacts and limitations. Do not copy whole source archives into every handoff or retain hidden reasoning as product authority.
 - Complete means the relevant obligation's evidence supports completion. Analysis, candidate commit, qualification, integration and user acceptance remain distinct states.
 
-## Two-product coordination
+## Standalone product ownership
 
-Use two source repositories: C:/plainA and C:/plainO. plainA must remain useful without plainO; plainO is a normal consumer/composition package. Shared interface ownership is explicit and changes are serialized where needed. Test both independently and as a pinned compatible pair. Avoid duplicating a runtime or creating undocumented imports into another checkout.
+plainA owns workspace persistence, files and archives, generic nodes and ports, triggers, concurrent execution and queue policies, browser UI, tabs and telemetry. Work in the assigned product checkout. Interfaces and dependencies must be declared and tested through the installed package; no adjacent repository is an implicit prerequisite. Serialize shared interface changes where needed and keep state ownership explicit.
 
-Project-local guidance is a tracked snapshot with origin/version information. Proposed rule changes are reviewed and adopted explicitly; do not silently overwrite instructions while a worker is executing. Each task reads the actual applicable instructions and records the meaningful source bindings.
+Project-local guidance is maintained here. Legacy imported guidance is locally superseded, with original source/version hashes retained in guidance-origin.json as historical provenance. Product requirements and implementation status live in ../architecture.md. Proposed rule changes are adopted as explicit tracked changes; no source packet is a runtime dependency. Each task reads the actual applicable instructions and records meaningful source bindings.

@@ -1,6 +1,6 @@
 # plainA engineering
 
-plainA provides generic node definitions, composition, values/references, activation, workspace persistence, resource/process operations and composable presentation. It must remain useful without plainO and must not import a private plainO subsystem.
+plainA owns a standalone node canvas and workspace: workspace persistence, files and archives, generic nodes and ports, triggers, concurrent execution and queue policies, browser UI, tabs and telemetry. Product code uses declared dependencies and public interfaces; it must not rely on adjacent source checkouts or private external subsystems. See docs/architecture.md for implemented capabilities and remaining limits.
 
 Before editing, read the task acceptance, docs/architecture.md and the relevant docs/engineering/ guidance: philosophy.md, code-standards.md, test-standards.md, documentation-standards.md, git-standards.md and collaboration.md. Distinguish explicit user requirements, accepted contracts, open alternatives and historical assistant proposals.
 
