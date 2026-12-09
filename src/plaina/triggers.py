@@ -1,0 +1,367 @@
+"""Pure planning for caller-driven manual, interval and selected-event triggers.
+
+This module computes candidate occurrences only. It starts no clock, thread,
+subscription or execution. Callers own persisted state and must atomically save
+the state returned by :func:`claim` with their own durable delivery record when
+they need recovery across process failure.
+"""
+
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
+from fractions import Fraction
+from hashlib import sha256
+from itertools import islice
+import json
+
+from plaina import events
+from plaina.api import decode, encode
+
+
+MAX_TRIGGERS = 256
+MAX_EVENTS = events.MAX_BATCH
+MAX_CLAIMS = 1024
+
+
+def _text(value, name):
+    if type(value) is not str or not value or len(value) > 256:
+        raise ValueError(f"{name} must be a nonempty string of at most 256 characters")
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeError:
+        raise ValueError(f"{name} must be valid UTF-8") from None
+    return value
+
+
+def _number(value, name, *, positive=False):
+    if type(value) not in (int, Fraction):
+        raise ValueError(f"{name} must be an integer or Fraction")
+    value = Fraction(value)
+    if (positive and value <= 0) or (not positive and value < 0):
+        raise ValueError(f"{name} is outside its valid range")
+    return value
+
+
+def _scope_id(scope, trigger_id):
+    return (_text(scope, "scope"), _text(trigger_id, "trigger_id"))
+
+
+def _bounded(values, limit, label):
+    result = tuple(islice(iter(values), limit + 1))
+    if len(result) > limit:
+        raise ValueError(f"{label} exceeds the limit of {limit}")
+    return result
+
+
+@dataclass(frozen=True)
+class Manual:
+    """A manual definition activated only by a caller-supplied request ID."""
+
+    id: str
+    scope: str = "default"
+
+    def __post_init__(self):
+        _scope_id(self.scope, self.id)
+
+
+@dataclass(frozen=True)
+class Interval:
+    """A fixed-cadence interval anchored at ``start`` in caller time units."""
+
+    id: str
+    every: int | Fraction
+    start: int | Fraction = 0
+    missed: str = "coalesce"
+    scope: str = "default"
+
+    def __post_init__(self):
+        _scope_id(self.scope, self.id)
+        _number(self.every, "every", positive=True)
+        _number(self.start, "start")
+        if self.missed not in ("all", "coalesce", "skip"):
+            raise ValueError("missed must be all, coalesce or skip")
+
+
+@dataclass(frozen=True, init=False)
+class SelectedEvent:
+    """A trigger for public ``plaina.events`` reference/kind selections."""
+
+    id: str
+    scope: str = "default"
+    _selector_json: bytes = field(repr=False)
+
+    def __init__(self, id: str, selector: dict, scope: str = "default"):
+        _scope_id(scope, id)
+        # Use the existing public event contract to validate selector shape.
+        events.select({"changes": [], "cursor": "trigger-validation", "reset": False}, selector)
+        object.__setattr__(self, "id", id)
+        object.__setattr__(self, "scope", scope)
+        object.__setattr__(self, "_selector_json", encode(selector))
+
+    @property
+    def selector(self) -> dict:
+        """Return a detached view of the retained selector."""
+        return decode(self._selector_json)
+
+
+@dataclass(frozen=True, init=False)
+class Occurrence:
+    """One proposed delivery with a deterministic identity and cause."""
+
+    id: str
+    scope: str
+    trigger_id: str
+    kind: str
+    cause: str
+    scheduled_at: Fraction | None = None
+    interval_slot: int | None = None
+    _event_json: bytes = field(repr=False)
+
+    def __init__(self, id: str, scope: str, trigger_id: str, kind: str, cause: str,
+                 scheduled_at: Fraction | None = None, event: dict | None = None,
+                 interval_slot: int | None = None):
+        object.__setattr__(self, "id", id)
+        object.__setattr__(self, "scope", scope)
+        object.__setattr__(self, "trigger_id", trigger_id)
+        object.__setattr__(self, "kind", kind)
+        object.__setattr__(self, "cause", cause)
+        object.__setattr__(self, "scheduled_at", scheduled_at)
+        object.__setattr__(self, "interval_slot", interval_slot)
+        object.__setattr__(self, "_event_json", encode(event))
+
+    @property
+    def event(self) -> dict | None:
+        """Return detached event evidence without changing its captured identity."""
+        return decode(self._event_json)
+
+
+@dataclass(frozen=True)
+class State:
+    """Caller-owned dedupe, cancellation and interval progress snapshot."""
+
+    claimed: frozenset[str] = frozenset()
+    cancelled: frozenset[tuple[str, str]] = frozenset()
+    interval_through: tuple[tuple[str, str, int], ...] = ()
+
+    def __post_init__(self):
+        if type(self.claimed) is not frozenset or len(self.claimed) > 65536:
+            raise ValueError("claimed must be a bounded frozenset")
+        for identity in self.claimed:
+            _text(identity, "claimed occurrence ID")
+        if type(self.cancelled) is not frozenset or len(self.cancelled) > MAX_TRIGGERS:
+            raise ValueError("cancelled must be a bounded frozenset")
+        for key in self.cancelled:
+            if type(key) not in (tuple, list) or len(key) != 2:
+                raise ValueError("cancelled entries must contain scope and trigger ID")
+            _scope_id(*key)
+        if type(self.interval_through) is not tuple or len(self.interval_through) > MAX_TRIGGERS:
+            raise ValueError("interval_through must be a bounded tuple")
+        seen = set()
+        for row in self.interval_through:
+            if type(row) is not tuple or len(row) != 3:
+                raise ValueError("interval progress entries must be triples")
+            scope, trigger_id, slot = row
+            key = _scope_id(scope, trigger_id)
+            if key in seen or type(slot) is not int or slot < 0:
+                raise ValueError("interval progress must have unique IDs and nonnegative slots")
+            seen.add(key)
+
+    def cancel(self, trigger: Manual | Interval | SelectedEvent) -> "State":
+        """Return state with this trigger scope cancelled; no work is emitted."""
+        if not isinstance(trigger, (Manual, Interval, SelectedEvent)):
+            raise ValueError("trigger must be a trigger definition")
+        key = _scope_id(trigger.scope, trigger.id)
+        return replace(self, cancelled=self.cancelled | {key})
+
+    def resume(self, trigger: Manual | Interval | SelectedEvent) -> "State":
+        """Return state with this trigger scope enabled again."""
+        if not isinstance(trigger, (Manual, Interval, SelectedEvent)):
+            raise ValueError("trigger must be a trigger definition")
+        key = _scope_id(trigger.scope, trigger.id)
+        return replace(self, cancelled=self.cancelled - {key})
+
+
+@dataclass(frozen=True)
+class Plan:
+    """Frozen proposal container. Claiming it returns a new caller-owned State."""
+
+    occurrences: tuple[Occurrence, ...]
+    skipped_through: tuple[tuple[str, str, int], ...] = ()
+
+
+def _digest(value):
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return sha256(encoded).hexdigest()
+
+
+def _occurrence(scope, trigger_id, kind, cause, **fields):
+    identity = {"scope": scope, "trigger": trigger_id, "kind": kind, "cause": cause}
+    if "event" in fields:
+        identity["event"] = fields["event"]
+    occurrence_id = _digest(identity)
+    return Occurrence(occurrence_id, scope, trigger_id, kind, cause, **fields)
+
+
+def due(triggers: Iterable[Manual | Interval | SelectedEvent], now: int | Fraction,
+        event_batch: dict, state: State, *, manual_requests: Iterable[tuple[str, str, str]] = (),
+        max_occurrences: int = MAX_CLAIMS) -> Plan:
+    """Plan due occurrences from supplied time, event hints, requests and state.
+
+    ``manual_requests`` contains ``(scope, trigger_id, request_id)`` triples.
+    Event hints are matched through ``plaina.events``;
+    duplicate identical hints collapse to one occurrence. Reset batches never
+    create event occurrences. The returned plan does not mutate ``state``.
+    """
+    now = _number(now, "now")
+    if type(state) is not State:
+        raise ValueError("state must be a State snapshot")
+    if type(max_occurrences) is not int or not 1 <= max_occurrences <= MAX_CLAIMS:
+        raise ValueError(f"max_occurrences must be from 1 to {MAX_CLAIMS}")
+    trigger_rows = _bounded(triggers, MAX_TRIGGERS, "trigger definitions")
+    keys = []
+    for trigger in trigger_rows:
+        if not isinstance(trigger, (Manual, Interval, SelectedEvent)):
+            raise ValueError("triggers must be Manual, Interval or SelectedEvent definitions")
+        keys.append(_scope_id(trigger.scope, trigger.id))
+    if len(keys) != len(set(keys)):
+        raise ValueError("trigger IDs must be unique within each scope")
+
+    if type(event_batch) is not dict:
+        raise ValueError("event_batch must use the public event batch contract")
+    # A shared validation call handles batch bounds and required fields.
+    events.select(event_batch, {"refs": [{"workspace": "trigger-validation", "object": "trigger-validation"}],
+                                 "kinds": ["trigger-validation"]})
+    if type(event_batch["changes"]) is not list or len(event_batch["changes"]) > MAX_EVENTS:
+        raise ValueError("event batch exceeds the public event limit")
+
+    request_rows = _bounded(manual_requests, MAX_CLAIMS, "manual requests")
+    requests = set()
+    for request in request_rows:
+        if type(request) not in (tuple, list) or len(request) != 3:
+            raise ValueError("manual requests must be (scope, trigger_id, request_id) triples")
+        requests.add((_text(request[0], "scope"), _text(request[1], "trigger_id"),
+                      _text(request[2], "request_id")))
+
+    progress = {(scope, trigger_id): slot for scope, trigger_id, slot in state.interval_through}
+    if len(progress) != len(state.interval_through) or any(type(slot) is not int or slot < 0 for slot in progress.values()):
+        raise ValueError("interval progress must contain unique IDs and nonnegative slots")
+    planned = []
+    skips = []
+    for trigger in trigger_rows:
+        scope, trigger_id = trigger.scope, trigger.id
+        if (scope, trigger_id) in state.cancelled:
+            continue
+        if isinstance(trigger, Manual):
+            for requested_scope, requested_id, request_id in sorted(requests):
+                if (requested_scope, requested_id) == (scope, trigger_id):
+                    occurrence = _occurrence(scope, trigger_id, "manual", request_id)
+                    if occurrence.id not in state.claimed:
+                        planned.append(occurrence)
+        elif isinstance(trigger, Interval):
+            every, start = Fraction(trigger.every), Fraction(trigger.start)
+            if now < start:
+                continue
+            last = int((now - start) // every)
+            first = progress.get((scope, trigger_id), -1) + 1
+            if first > last:
+                continue
+            if trigger.missed == "all":
+                slots = range(first, min(last + 1, first + max_occurrences))
+            elif trigger.missed == "coalesce":
+                slots = (last,)
+            elif last > first:
+                skips.append((scope, trigger_id, last))
+                continue
+            else:
+                slots = (first,)
+            for slot in slots:
+                scheduled = start + every * slot
+                occurrence = _occurrence(scope, trigger_id, "interval",
+                    f"slot:{slot}@{scheduled.numerator}/{scheduled.denominator}",
+                    scheduled_at=scheduled, interval_slot=slot)
+                if occurrence.id not in state.claimed:
+                    planned.append(occurrence)
+        else:
+            if event_batch["reset"]:
+                continue
+            matches = {}
+            for hint in event_batch["changes"]:
+                if events.match(hint, trigger.selector):
+                    occurrence = _occurrence(scope, trigger_id, "event", "selected event",
+                                             event=hint)
+                    matches[occurrence.id] = occurrence
+            planned.extend(item for identity, item in sorted(matches.items())
+                           if identity not in state.claimed)
+
+    planned.sort(key=lambda item: (item.scope, item.trigger_id,
+                                   item.interval_slot if item.interval_slot is not None else -1,
+                                   item.id))
+    return Plan(tuple(planned[:max_occurrences]), tuple(sorted(skips)))
+
+
+def claim(plan: Plan, state: State, *, occurrence_ids: Iterable[str] | None = None) -> tuple[tuple[Occurrence, ...], State]:
+    """Claim selected proposals in a new snapshot, without delivering effects.
+
+    Repeating a claim against the returned state yields no duplicate IDs.
+    Persist this state with the caller's durable delivery/outbox transaction;
+    this in-memory helper is not a cross-process atomic claim primitive.
+    """
+    if type(plan) is not Plan or type(state) is not State:
+        raise ValueError("claim requires a Plan and State")
+    requested = None if occurrence_ids is None else set(_bounded(occurrence_ids, MAX_CLAIMS, "occurrence IDs"))
+    available = {item.id: item for item in plan.occurrences}
+    if requested is not None and (any(type(item) is not str for item in requested)
+                                  or not requested <= available.keys()):
+        raise ValueError("occurrence_ids must select IDs from this plan")
+    progress = {(scope, trigger_id): slot for scope, trigger_id, slot in state.interval_through}
+    eligible = tuple(item for item in plan.occurrences
+                     if item.id not in state.claimed
+                     and (item.scope, item.trigger_id) not in state.cancelled
+                     and (item.interval_slot is None
+                          or item.interval_slot > progress.get((item.scope, item.trigger_id), -1)))
+    chosen = tuple(item for item in eligible if requested is None or item.id in requested)
+    if requested is not None:
+        selected_slots = {}
+        planned_slots = {}
+        for item in eligible:
+            if item.interval_slot is not None:
+                key = (item.scope, item.trigger_id)
+                planned_slots.setdefault(key, []).append(item.interval_slot)
+                if item.id in requested:
+                    selected_slots.setdefault(key, set()).add(item.interval_slot)
+        for key, selected in selected_slots.items():
+            slots = planned_slots[key]
+            if selected != set(slots[:len(selected)]):
+                raise ValueError("interval claims must select a due prefix")
+    claimed_ids = state.claimed | {item.id for item in chosen}
+    for scope, trigger_id, slot in plan.skipped_through:
+        if (scope, trigger_id) not in state.cancelled:
+            progress[(scope, trigger_id)] = max(progress.get((scope, trigger_id), -1), slot)
+    for item in chosen:
+        if item.interval_slot is not None:
+            key = (item.scope, item.trigger_id)
+            progress[key] = max(progress.get(key, -1), item.interval_slot)
+    next_state = State(claimed_ids, state.cancelled,
+                       tuple(sorted((scope, trigger_id, slot)
+                                    for (scope, trigger_id), slot in progress.items())))
+    return chosen, next_state
+
+
+def manual(trigger_id: str, *, scope: str = "default") -> Manual:
+    """Construct a manual trigger definition."""
+    return Manual(trigger_id, scope)
+
+
+def interval(trigger_id: str, every: int | Fraction, *, start: int | Fraction = 0,
+             missed: str = "coalesce", scope: str = "default") -> Interval:
+    """Construct an interval trigger definition."""
+    return Interval(trigger_id, every, start, missed, scope)
+
+
+def selected_event(trigger_id: str, selector: dict, *, scope: str = "default") -> SelectedEvent:
+    """Construct a selected-event trigger definition."""
+    return SelectedEvent(trigger_id, selector, scope)
+
+
+__all__ = ["Interval", "Manual", "Occurrence", "Plan", "SelectedEvent", "State",
+           "claim", "due", "interval", "manual", "selected_event"]
