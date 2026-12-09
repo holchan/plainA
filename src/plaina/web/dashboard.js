@@ -1,0 +1,222 @@
+/** Read-only execution telemetry. The host owns execution state and delivery. */
+const groups = {
+  queued: new Set(['accepted', 'queued', 'pending']),
+  active: new Set(['running', 'active']),
+  finished: new Set(['succeeded', 'completed', 'finished', 'failed', 'cancelled', 'canceled', 'interrupted']),
+};
+
+function group(status) {
+  const value = status.trim().toLowerCase();
+  return Object.keys(groups).find(key => groups[key].has(value)) || 'other';
+}
+
+function snapshot(state) {
+  if (!state || !Array.isArray(state.executions)) {
+    throw new TypeError('Dashboard state must contain an executions array.');
+  }
+  const ids = new Set();
+  return state.executions.map(execution => {
+    if (!execution || typeof execution.id !== 'string' || !execution.id || ids.has(execution.id)) {
+      throw new TypeError('Executions must have unique, nonempty string IDs.');
+    }
+    ids.add(execution.id);
+    const status = typeof execution.status === 'string' && execution.status.trim()
+      ? execution.status : 'Unknown';
+    return {
+      id: execution.id,
+      label: typeof execution.label === 'string' ? execution.label : execution.id,
+      status, group: group(status),
+      startedAt: timestamp(execution.startedAt),
+      finishedAt: timestamp(execution.finishedAt),
+      hasFinish: execution.finishedAt !== undefined && execution.finishedAt !== null,
+      usage: execution.usage && typeof execution.usage === 'object' && !Array.isArray(execution.usage)
+        ? Object.entries(execution.usage).map(([key, value]) => [key,
+          typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null])
+        : [],
+    };
+  });
+}
+
+function timestamp(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= 8.64e15) return value;
+  // Require an explicit clock domain; do not interpret local dates or numeric strings.
+  if (typeof value !== 'string') return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i.exec(value);
+  if (!match) return null;
+  const [year, month, day] = match.slice(1).map(Number);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  // Date.parse normalizes some impossible dates, such as February 30.
+  if (month < 1 || month > 12 || day < 1 || day > days[month - 1]) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function duration(execution, now) {
+  const end = execution.hasFinish ? execution.finishedAt : execution.group === 'active' ? now : null;
+  if (execution.startedAt === null || end === null || !Number.isFinite(end) || end < execution.startedAt) return 'Unknown';
+  const elapsed = end - execution.startedAt;
+  if (elapsed < 1000) return `${Math.floor(elapsed)} ms`;
+  const seconds = Math.floor(elapsed / 1000);
+  if (seconds < 60) return `${seconds} s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} m ${seconds % 60} s`;
+  return `${Math.floor(seconds / 3600)} h ${Math.floor(seconds % 3600 / 60)} m ${seconds % 60} s`;
+}
+
+/** Mount into container without replacing host content. See docs/dashboard.md. */
+export function mountDashboard({ container, state, now = Date.now }) {
+  if (!container || container.nodeType !== 1 || !container.ownerDocument) {
+    throw new TypeError('Dashboard container must be a DOM element.');
+  }
+  if (typeof now !== 'function') throw new TypeError('Dashboard now must be a clock function.');
+  let executions = snapshot(state);
+  let disposed = false;
+  const document = container.ownerDocument;
+  const element = (tag, text, className) => {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  };
+  const root = element('section', undefined, 'plaina-dashboard');
+  root.setAttribute('aria-label', 'Execution telemetry');
+  root.append(element('h2', 'Executions'));
+  const summary = element('dl', undefined, 'plaina-dashboard-counts');
+  const counts = new Map();
+  for (const [key, title] of Object.entries({ total: 'Total', queued: 'Queued', active: 'Active', finished: 'Finished', other: 'Other' })) {
+    const item = element('div');
+    const count = element('dd');
+    item.append(element('dt', title), count);
+    summary.append(item);
+    counts.set(key, count);
+  }
+  const controls = element('div', undefined, 'plaina-dashboard-controls');
+  const searchLabel = element('label', 'Search executions');
+  const search = element('input');
+  search.type = 'search';
+  searchLabel.append(search);
+  const filterLabel = element('label', 'Execution status');
+  const filter = element('select');
+  for (const [value, text] of Object.entries({ all: 'All statuses', queued: 'Queued', active: 'Active', finished: 'Finished', other: 'Other / unknown' })) {
+    const option = element('option', text);
+    option.value = value;
+    filter.append(option);
+  }
+  filterLabel.append(filter);
+  const clear = element('button', 'Clear filters');
+  clear.type = 'button';
+  controls.append(searchLabel, filterLabel, clear);
+  const result = element('p');
+  result.setAttribute('role', 'status');
+  const scroll = element('div', undefined, 'plaina-dashboard-table');
+  scroll.tabIndex = 0;
+  scroll.setAttribute('role', 'region');
+  scroll.setAttribute('aria-label', 'Execution details');
+  const table = element('table');
+  const caption = element('caption', 'Execution telemetry from the supplied snapshot');
+  const head = element('thead');
+  const headings = element('tr');
+  for (const title of ['Execution', 'Status', 'Elapsed', 'Usage']) {
+    const cell = element('th', title);
+    cell.scope = 'col';
+    headings.append(cell);
+  }
+  head.append(headings);
+  const body = element('tbody');
+  table.append(caption, head, body);
+  scroll.append(table);
+  const empty = element('p');
+  root.append(summary, controls, result, scroll, empty);
+  const rows = new Map();
+  const events = new document.defaultView.AbortController();
+
+  function render() {
+    const observedAt = now();
+    const totals = { total: executions.length, queued: 0, active: 0, finished: 0, other: 0 };
+    const query = search.value.trim().toLowerCase();
+    const retained = new Set();
+    const top = scroll.scrollTop;
+    const left = scroll.scrollLeft;
+    let shown = 0;
+    let cursor = body.firstChild;
+    for (const execution of executions) {
+      totals[execution.group]++;
+      retained.add(execution.id);
+      let row = rows.get(execution.id);
+      if (!row) {
+        const node = element('tr');
+        node.dataset.executionId = execution.id;
+        const label = element('span');
+        const id = element('small');
+        const identity = element('th');
+        identity.scope = 'row';
+        identity.append(label, id);
+        const status = element('td');
+        const elapsed = element('td');
+        const usage = element('td');
+        node.append(identity, status, elapsed, usage);
+        row = { node, label, id, status, elapsed, usage };
+        rows.set(execution.id, row);
+      }
+      row.label.textContent = execution.label;
+      row.id.textContent = execution.label === execution.id ? '' : execution.id;
+      row.status.textContent = execution.status;
+      row.elapsed.textContent = duration(execution, observedAt);
+      row.usage.textContent = execution.usage.length
+        ? execution.usage.map(([key, value]) => `${key}: ${value === null ? 'Unknown' : value}`).join('; ')
+        : 'Unknown';
+      row.node.hidden = (filter.value !== 'all' && filter.value !== execution.group)
+        || ![execution.id, execution.label, execution.status].some(value => value.toLowerCase().includes(query));
+      if (!row.node.hidden) shown++;
+      // Leave already ordered rows in place so refresh does not detach DOM/focus.
+      if (row.node !== cursor) body.insertBefore(row.node, cursor);
+      cursor = row.node.nextSibling;
+    }
+    for (const [id, row] of rows) {
+      if (!retained.has(id)) {
+        row.node.remove();
+        rows.delete(id);
+      }
+    }
+    for (const [key, node] of counts) node.textContent = String(totals[key]);
+    const message = `Showing ${shown} of ${executions.length} executions`;
+    if (result.textContent !== message) result.textContent = message;
+    empty.hidden = shown > 0;
+    empty.textContent = executions.length ? 'No executions match the filters.' : 'No executions yet.';
+    scroll.scrollTop = top;
+    scroll.scrollLeft = left;
+  }
+
+  search.addEventListener('input', render, { signal: events.signal });
+  filter.addEventListener('change', render, { signal: events.signal });
+  clear.addEventListener('click', () => {
+    search.value = '';
+    filter.value = 'all';
+    render();
+    search.focus();
+  }, { signal: events.signal });
+  render();
+  container.append(root);
+  // Only elapsed cells tick; snapshots and controls remain caller/instance owned.
+  const timer = document.defaultView.setInterval(() => {
+    const observedAt = now();
+    for (const execution of executions) rows.get(execution.id).elapsed.textContent = duration(execution, observedAt);
+  }, 1000);
+
+  return {
+    setState(nextState) {
+      if (disposed) return;
+      executions = snapshot(nextState);
+      render();
+    },
+    destroy() {
+      if (disposed) return;
+      disposed = true;
+      document.defaultView.clearInterval(timer);
+      events.abort();
+      root.remove();
+      rows.clear();
+      executions = [];
+    },
+  };
+}
