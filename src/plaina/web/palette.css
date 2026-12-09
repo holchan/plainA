@@ -1,0 +1,61 @@
+.plaina-node-palette {
+  display: grid;
+  gap: 0.5rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: inherit;
+  font: inherit;
+}
+
+.plaina-node-palette .plaina-palette-search-label {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.plaina-node-palette .plaina-palette-search {
+  box-sizing: border-box;
+  width: 100%;
+  font: inherit;
+}
+
+.plaina-node-palette .plaina-palette-search:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.plaina-node-palette .plaina-palette-results {
+  display: grid;
+  gap: 0.25rem;
+  max-height: 20rem;
+  overflow: auto;
+  margin: 0;
+  padding: 0;
+}
+
+.plaina-node-palette .plaina-palette-results[hidden],
+.plaina-node-palette .plaina-palette-status[hidden] {
+  display: none;
+}
+
+.plaina-node-palette .plaina-palette-option {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.5rem;
+  border: 1px solid currentColor;
+  cursor: pointer;
+}
+
+.plaina-node-palette .plaina-palette-option[aria-selected="true"] {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+
+.plaina-node-palette .plaina-palette-ports {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+}
+
+.plaina-node-palette .plaina-palette-status {
+  margin: 0;
+}
