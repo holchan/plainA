@@ -1,0 +1,177 @@
+"""Explicit local presentation persistence, independent of workspace execution."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import errno
+import math
+import os
+from pathlib import Path
+import stat
+import tempfile
+import uuid
+
+from .serialization import Limits, SerializationError, decode_json, encode_json
+
+MAX_BYTES = 65_536
+_LIMITS = Limits(max_bytes=MAX_BYTES, max_depth=8, max_values=4096)
+_FORMAT = "plaina.view-state"
+_VERSION = 1
+
+
+class ViewStateError(ValueError):
+    """A rejected operation; code/reason contain no saved or proposed values."""
+
+    def __init__(self, code: str, reason: str) -> None:
+        self.code = code
+        self.reason = reason
+        super().__init__(f"{code}: {reason}")
+
+
+@dataclass(frozen=True)
+class ViewSnapshot:
+    """A revision token and detached, caller-editable presentation state."""
+
+    revision: str | None
+    state: dict
+
+
+def _default_state() -> dict:
+    return {
+        "tabs": [], "active_tab": None, "selected_node": None,
+        "viewport": {"x": 0, "y": 0, "zoom": 1}, "panels": {},
+    }
+
+
+def _identifier(value: object) -> bool:
+    return (type(value) is str and 1 <= len(value.encode("utf-8")) <= 256
+            and all(ord(character) >= 32 and ord(character) != 127 for character in value))
+
+
+def _revision(value: object) -> bool:
+    return (type(value) is str and len(value) == 32
+            and all(character in "0123456789abcdef" for character in value))
+
+
+def _validate_state(state: object, code: str) -> None:
+    def require(condition: bool, field: str) -> None:
+        if not condition:
+            raise ViewStateError(code, field)
+
+    require(type(state) is dict and set(state) == {
+        "tabs", "active_tab", "selected_node", "viewport", "panels"}, "state_fields")
+    tabs = state["tabs"]
+    require(type(tabs) is list and len(tabs) <= 256, "tabs")
+    require(all(_identifier(tab) for tab in tabs), "tab_identifier")
+    require(len(set(tabs)) == len(tabs), "duplicate_tab")
+    active = state["active_tab"]
+    require(active is None or (_identifier(active) and active in tabs), "active_tab")
+    require(state["selected_node"] is None or _identifier(state["selected_node"]), "selected_node")
+    viewport = state["viewport"]
+    require(type(viewport) is dict and set(viewport) == {"x", "y", "zoom"}, "viewport")
+    for axis in ("x", "y", "zoom"):
+        value = viewport[axis]
+        require(type(value) in (int, float) and (type(value) is int or math.isfinite(value)),
+                "viewport_number")
+        low, high = (0.01, 100) if axis == "zoom" else (-1_000_000_000, 1_000_000_000)
+        require(low <= value <= high, "viewport_range")
+    panels = state["panels"]
+    require(type(panels) is dict and len(panels) <= 64, "panels")
+    require(all(_identifier(key) and type(visible) is bool for key, visible in panels.items()),
+            "panel_visibility")
+
+
+@contextmanager
+def _writer_lock(path: Path):
+    # Never unlink this file: all writers must lock the same inode across replaces.
+    with path.open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise ViewStateError("busy", "writer_lock") from None
+            raise
+        # Closing releases the OS lock, including when the process exits abruptly.
+        yield
+
+
+class ViewStateStore:
+    """One JSON file. Construction does no I/O; only load/save touch storage."""
+
+    def __init__(self, path: str | os.PathLike[str]) -> None:
+        self.path = Path(os.path.abspath(path))
+
+    def load(self) -> ViewSnapshot:
+        """Read one complete snapshot, or fresh defaults if the file is absent."""
+        try:
+            with self.path.open("rb") as handle:
+                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    raise ViewStateError("corrupt", "not_regular_file")
+                data = handle.read(MAX_BYTES + 1)
+        except FileNotFoundError:
+            return ViewSnapshot(None, _default_state())
+        try:
+            document = decode_json(data, limits=_LIMITS)
+        except SerializationError as exc:
+            raise ViewStateError("corrupt", exc.code) from None
+        if type(document) is not dict:
+            raise ViewStateError("corrupt", "document")
+        if type(document.get("format")) is not str or type(document.get("version")) is not int:
+            raise ViewStateError("corrupt", "format_version")
+        if document["format"] != _FORMAT or document["version"] != _VERSION:
+            raise ViewStateError("incompatible", "format_version")
+        if set(document) != {"format", "version", "revision", "state"}:
+            raise ViewStateError("corrupt", "document_fields")
+        if not _revision(document["revision"]):
+            raise ViewStateError("corrupt", "revision")
+        _validate_state(document["state"], "corrupt")
+        return ViewSnapshot(document["revision"], document["state"])
+
+    def save(self, state: dict, *, expected_revision: str | None) -> ViewSnapshot:
+        """Publish a validated state only if the current revision still matches.
+
+        None means create only. Busy writers fail immediately. OSError retains
+        native I/O diagnostics; load again after an unobserved publication.
+        """
+        if expected_revision is not None and not _revision(expected_revision):
+            raise ViewStateError("invalid_revision", "expected_revision")
+        try:
+            # Bound and detach before checking the schema or performing disk I/O.
+            proposed = decode_json(encode_json(state, limits=_LIMITS), limits=_LIMITS)
+        except SerializationError as exc:
+            raise ViewStateError("invalid_state", exc.code) from None
+        _validate_state(proposed, "invalid_state")
+        revision = uuid.uuid4().hex
+        try:
+            encoded = encode_json({"format": _FORMAT, "version": _VERSION,
+                                   "revision": revision, "state": proposed}, limits=_LIMITS)
+        except SerializationError as exc:
+            raise ViewStateError("invalid_state", exc.code) from None
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with _writer_lock(self.path.with_name(self.path.name + ".lock")):
+            current = self.load()
+            if current.revision != expected_revision:
+                raise ViewStateError("conflict", "revision")
+            temporary = None
+            try:
+                descriptor, name = tempfile.mkstemp(prefix=".view-state-", suffix=".tmp",
+                                                    dir=self.path.parent)
+                temporary = Path(name)
+                with os.fdopen(descriptor, "wb") as handle:
+                    handle.write(encoded)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, self.path)
+                temporary = None
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+        return ViewSnapshot(revision, proposed)
