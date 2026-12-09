@@ -1,0 +1,89 @@
+.plaina-dashboard {
+  display: grid;
+  gap: 1rem;
+  color: #172c3b;
+  background: #fff;
+  padding: 1rem;
+  font: 1rem/1.5 system-ui, sans-serif;
+}
+
+.plaina-dashboard h2,
+.plaina-dashboard p,
+.plaina-dashboard dl {
+  margin: 0;
+}
+
+.plaina-dashboard-counts,
+.plaina-dashboard-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: end;
+}
+
+.plaina-dashboard-counts > div {
+  padding: .5rem 1rem;
+  background: #edf3f7;
+  border-radius: .25rem;
+}
+
+.plaina-dashboard dd {
+  margin: 0;
+  font-size: 1.4rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.plaina-dashboard label {
+  display: grid;
+  gap: .25rem;
+  max-width: 100%;
+}
+
+.plaina-dashboard input,
+.plaina-dashboard select,
+.plaina-dashboard button {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-height: 2.75rem;
+  padding: .5rem;
+  border: 1px solid #617585;
+  border-radius: .25rem;
+  color: inherit;
+  background: #fff;
+  font: inherit;
+}
+
+.plaina-dashboard button { cursor: pointer; }
+
+.plaina-dashboard :focus-visible {
+  outline: 3px solid #12649c;
+  outline-offset: 2px;
+}
+
+.plaina-dashboard-table {
+  max-height: 30rem;
+  overflow: auto;
+}
+
+.plaina-dashboard table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+.plaina-dashboard caption {
+  padding-bottom: .5rem;
+  text-align: left;
+}
+
+.plaina-dashboard th,
+.plaina-dashboard td {
+  padding: .65rem;
+  border-bottom: 1px solid #bac9d3;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.plaina-dashboard small { display: block; font-weight: normal; }
+.plaina-dashboard [hidden] { display: none; }
