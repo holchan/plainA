@@ -1,0 +1,630 @@
+import assert from 'node:assert/strict';
+import { after, before, beforeEach, test } from 'node:test';
+import { createServer } from 'node:http';
+import { spawn, execFile } from 'node:child_process';
+import { access, cp, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const root = fileURLToPath(new URL('../../', import.meta.url));
+const python = process.env.PLAINA_AUTOSAVE_PYTHON || join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+const run = promisify(execFile);
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+let scratch, target, server, browser, profile, cdp, origin, browserExited;
+let workspace, saveCalls, loadCalls;
+const browserErrors = [];
+
+// Every request runs the installed Python boundary in a fresh process. Only the
+// replace syscall is failed; validation, locking, staging and fsync stay real.
+async function store(operation, value = {}) {
+  const script = `
+import json, pathlib, sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+import plaina.view_state as module
+from plaina.workspace import Workspace
+assert pathlib.Path(module.__file__).resolve().is_relative_to(pathlib.Path(sys.argv[1]).resolve())
+root = pathlib.Path(sys.argv[2])
+operation, value = sys.argv[3], json.loads(sys.argv[4])
+path = root / '.plaina' / 'view.json'
+if operation == 'init':
+    workspace = Workspace(root)
+    with workspace.write() as connection:
+        workspace.put(connection, 'page-notes', 'instance', {'name': 'Notes'})
+        workspace.put(connection, 'definition-text', 'definition', {'name': 'Text'})
+    workspace.close()
+    result = {}
+elif operation == 'audit':
+    with sqlite3.connect(root / '.plaina' / 'workspace.sqlite3') as connection:
+        result = {'dump': list(connection.iterdump()),
+                  'executions': connection.execute('SELECT count(*) FROM executions').fetchone()[0]}
+else:
+    store = module.ViewStateStore(path)
+    try:
+        if operation == 'save':
+            if value.get('fail'):
+                def denied(*args):
+                    raise OSError('injected replacement failure; PRIVATE_TEST_SENTINEL')
+                module.os.replace = denied
+            snapshot = store.save(value['state'], expected_revision=value['expected_revision'])
+        else:
+            snapshot = store.load()
+        result = {'state': snapshot.state, 'revision': snapshot.revision}
+    except module.ViewStateError as error:
+        result = {'error': error.code}
+    except OSError:
+        result = {'error': 'io'}
+print(json.dumps(result))
+`;
+  const result = await run(python, ['-I', '-B', '-c', script, target, workspace, operation, JSON.stringify(value)],
+    { cwd: scratch, windowsHide: true, timeout: 15_000 });
+  return JSON.parse(result.stdout);
+}
+
+const presentation = x => ({ tabs: ['page-notes', 'page-files'], active_tab: 'page-notes',
+  selected_node: 'node-text', viewport: { x, y: 48, zoom: 1.25 }, panels: { inspector: true } });
+
+async function persisted() {
+  return JSON.parse(await readFile(join(workspace, '.plaina/view.json'), 'utf8'));
+}
+
+class CDP {
+  constructor(socket) {
+    this.socket = socket;
+    this.sequence = 0;
+    this.pending = new Map();
+    socket.addEventListener('message', event => {
+      const value = JSON.parse(event.data);
+      if (value.method === 'Runtime.exceptionThrown') browserErrors.push(value.params.exceptionDetails.text);
+      if (!value.id) return;
+      const request = this.pending.get(value.id);
+      if (!request) return;
+      this.pending.delete(value.id);
+      clearTimeout(request.timer);
+      if (value.error) request.reject(new Error(JSON.stringify(value.error)));
+      else request.resolve(value.result);
+    });
+    socket.addEventListener('close', () => {
+      for (const request of this.pending.values()) {
+        clearTimeout(request.timer);
+        request.reject(new Error('Browser connection closed.'));
+      }
+      this.pending.clear();
+    });
+  }
+
+  call(method, params = {}) {
+    const id = ++this.sequence;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Browser command timed out: ${method}`));
+      }, 8_000);
+      this.pending.set(id, { resolve, reject, timer });
+      this.socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evaluate(expression) {
+    const response = await this.call('Runtime.evaluate', {
+      expression, awaitPromise: true, returnByValue: true,
+    });
+    if (response.exceptionDetails) {
+      throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text);
+    }
+    return response.result.value;
+  }
+}
+
+async function until(check, message) {
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline) {
+    const value = await check();
+    if (value) return value;
+    await delay(20);
+  }
+  throw new Error(message);
+}
+
+async function executable() {
+  if (process.env.PLAINA_BROWSER) {
+    await access(process.env.PLAINA_BROWSER);
+    return process.env.PLAINA_BROWSER;
+  }
+  const candidates = process.platform === 'win32' ? [
+    'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  ] : process.platform === 'darwin' ? [
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ] : ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'];
+  for (const candidate of candidates) {
+    try { await access(candidate); return candidate; } catch { /* Probe known executable locations. */ }
+  }
+  throw new Error('Headless browser prerequisite missing. Set PLAINA_BROWSER to a Chromium executable.');
+}
+
+// Build in a scratch copy and install into a private target, never the shared Python cache.
+before(async () => {
+  const temporaryRoot = process.platform === 'win32' ? 'C:/tmp' : tmpdir();
+  await mkdir(temporaryRoot, { recursive: true });
+  scratch = await mkdtemp(join(temporaryRoot, 'plaina-autosave-'));
+  const source = join(scratch, 'source');
+  await mkdir(source);
+  await cp(join(root, 'src'), join(source, 'src'), { recursive: true });
+  for (const name of ['pyproject.toml', 'README.md']) await cp(join(root, name), join(source, name));
+  await run(python, ['-I', '-c', "from setuptools.build_meta import build_wheel; build_wheel('dist')"], { cwd: source, windowsHide: true });
+  target = join(scratch, 'installed');
+  await run(python, ['-m', 'pip', 'install', '--no-index', '--no-deps', '--target', target,
+    join(source, 'dist/plaina-0.1.0-py3-none-any.whl')], { cwd: scratch, windowsHide: true });
+  const js = await readFile(join(target, 'plaina/web/autosave.js'));
+  const css = await readFile(join(target, 'plaina/web/autosave.css'));
+  assert.deepEqual(js, await readFile(join(root, 'src/plaina/web/autosave.js')));
+  assert.deepEqual(css, await readFile(join(root, 'src/plaina/web/autosave.css')));
+  await rm(source, { recursive: true });
+  server = createServer(async (request, response) => {
+    try {
+      if (request.url === '/autosave.js') {
+        response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(js);
+      } else if (request.url === '/autosave.css') {
+        response.writeHead(200, { 'Content-Type': 'text/css' }).end(css);
+      } else if (request.url === '/' || request.url.startsWith('/?')) {
+        response.writeHead(200, { 'Content-Type': 'text/html' }).end('<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/autosave.css"><main></main>');
+      } else if (request.url === '/load' || request.url === '/save') {
+        const chunks = [];
+        for await (const chunk of request) chunks.push(chunk);
+        const value = JSON.parse(Buffer.concat(chunks).toString() || '{}');
+        if (request.url === '/save') saveCalls.push(value);
+        else loadCalls += 1;
+        const result = await store(request.url.slice(1), value);
+        response.writeHead(result.error ? 409 : 200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result));
+      } else response.writeHead(404).end();
+    } catch {
+      response.writeHead(500, { 'Content-Type': 'application/json' }).end('{"error":"io"}');
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  origin = `http://127.0.0.1:${server.address().port}`;
+  profile = join(scratch, 'profile');
+  browser = spawn(await executable(), [
+    '--headless=new', '--no-first-run', '--no-default-browser-check',
+    '--disable-background-networking', '--remote-debugging-address=127.0.0.1',
+    '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
+  ], { windowsHide: true, stdio: 'ignore' });
+  browserExited = new Promise((resolve, reject) => {
+    browser.once('exit', resolve);
+    browser.once('error', reject);
+  });
+  // Observe spawn failures immediately rather than leaving an unhandled rejection.
+  browserExited.catch(() => {});
+  const port = await until(async () => {
+    try {
+      const value = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0];
+      return /^\d+$/.test(value) ? value : false;
+    } catch (error) {
+      // Windows can deny reads while Chromium is publishing this file.
+      if (!['ENOENT', 'EBUSY'].includes(error.code)) throw error;
+      return false;
+    }
+  }, 'Browser did not publish its debugging port.');
+  const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  const socket = new WebSocket(pages.find(page => page.type === 'page').webSocketDebuggerUrl);
+  await once(socket, 'open');
+  cdp = new CDP(socket);
+  await cdp.call('Page.enable');
+  await cdp.call('Runtime.enable');
+  await cdp.call('Emulation.setDeviceMetricsOverride', { width: 1000, height: 1000, deviceScaleFactor: 1, mobile: false });
+});
+
+after(async () => {
+  try {
+    if (cdp) {
+      // Closing the browser may close the socket before its acknowledgement.
+      await cdp.call('Browser.close').catch(error => {
+        if (!/connection closed/i.test(error.message)) throw error;
+      });
+      await until(() => browser.exitCode !== null, 'Headless browser did not exit.');
+      await browserExited;
+    } else if (browser && browser.exitCode === null) {
+      browser.kill();
+      await browserExited;
+    }
+  } finally {
+    if (server) await new Promise(resolve => server.close(resolve));
+    if (scratch) await rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+  assert.deepEqual(browserErrors, [], 'No uncaught browser exceptions');
+});
+
+let audit, caseNumber = 0;
+beforeEach(async () => {
+  workspace = await mkdtemp(join(scratch, 'workspace-'));
+  await store('init');
+  audit = await store('audit');
+  saveCalls = [];
+  loadCalls = 0;
+  const url = `${origin}/?case=${++caseNumber}`;
+  await cdp.call('Page.navigate', { url });
+  await until(() => cdp.evaluate(`location.href === ${JSON.stringify(url)} && document.readyState === 'complete'`), 'Fixture failed to load.');
+  await cdp.evaluate(`(async () => {
+    const { createAutosaveView } = await import('/autosave.js');
+    window.api = async (operation, value) => {
+      const result = await (await fetch('/' + operation, { method: 'POST', body: JSON.stringify(value) })).json();
+      if (result.error) throw Object.assign(new Error('Host storage failure'), { code: result.error });
+      return result;
+    };
+    window.host = { errors: [], saves: [], loads: 0, fail: false, holdSave: false, holdLoad: false };
+    const snapshot = await api('load');
+    window.createView = (options = {}) => createAutosaveView({
+      snapshot, debounceMs: 80,
+      onError: error => host.errors.push(error),
+      load: async () => {
+        host.loads += 1;
+        const snapshot = await api('load');
+        if (host.holdLoad) await new Promise(resolve => { host.releaseLoad = resolve; });
+        return snapshot;
+      },
+      save: async (state, options) => {
+        host.saves.push({ state: structuredClone(state), ...options, startedAt: performance.now() });
+        if (host.holdSave) {
+          host.holdSave = false;
+          await new Promise(resolve => { host.releaseSave = resolve; });
+        }
+        return api('save', { state, ...options, fail: host.fail });
+      },
+      ...options,
+    });
+    window.view = createView();
+    const save = document.createElement('button');
+    save.id = 'save'; save.textContent = 'Save presentation';
+    save.onclick = () => { window.saved = view.requestSave(); };
+    const enabled = document.createElement('input');
+    enabled.type = 'checkbox'; enabled.id = 'enable';
+    enabled.onchange = () => view.setAutosave(enabled.checked);
+    const label = document.createElement('label');
+    label.append(enabled, 'Enable presentation autosave');
+    document.querySelector('main').append(view.element, save, label);
+  })()`);
+});
+
+async function click(selector) {
+  const point = await cdp.evaluate(`(() => {
+    const box = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+    return {x: box.x + box.width / 2, y: box.y + box.height / 2};
+  })()`);
+  await cdp.call('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
+  await cdp.call('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
+}
+
+async function editText(text) {
+  await click('textarea');
+  await cdp.call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', code: 'KeyA',
+    windowsVirtualKeyCode: 65, modifiers: process.platform === 'darwin' ? 4 : 2 });
+  await cdp.call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a' });
+  await cdp.call('Input.insertText', { text });
+}
+
+async function unchangedWorkspace() {
+  assert.equal(audit.executions, 0);
+  assert.deepEqual(await store('audit'), audit, 'Presentation actions must not change any workspace record.');
+}
+
+test('installed assets render edits literally and persist only on an explicit host save', async () => {
+  assert.equal(await cdp.evaluate('getComputedStyle(view.element).display'), 'grid');
+  assert.equal(await cdp.evaluate("getComputedStyle(document.querySelector('main')).display"), 'block');
+  assert.equal(await cdp.evaluate("document.querySelector('[role=status]').textContent"), 'Presentation not saved');
+  assert.equal(loadCalls, 1, 'The host loaded once; construction performs no I/O.');
+  assert.equal((await fetch(origin + '/src/plaina/web/autosave.js')).status, 404);
+  const state = presentation(-125.5);
+  state.selected_node = '<img src=x onerror=alert(1)>';
+  await editText(JSON.stringify(state));
+  await delay(160); // More than the configured debounce interval, with saving disabled.
+  assert.equal(saveCalls.length, 0);
+  assert.equal(await cdp.evaluate('document.querySelectorAll("img").length'), 0);
+  assert.deepEqual(await cdp.evaluate('view.readDraft().state'), state);
+  assert.match(await cdp.evaluate("document.querySelector('[role=status]').textContent"), /Unsaved/);
+  await click('#save');
+  assert.equal(await cdp.evaluate('saved'), true);
+  const disk = await persisted();
+  assert.equal(disk.format, 'plaina.view-state');
+  assert.equal(disk.version, 1);
+  assert.deepEqual(disk.state, state);
+  assert.match(disk.revision, /^[a-f0-9]{32}$/);
+  assert.deepEqual(saveCalls[0], { state, expected_revision: null, fail: false });
+  assert.equal(await cdp.evaluate('view.readDraft().dirty'), false);
+  assert.deepEqual(await cdp.evaluate('host.errors'), []);
+  await unchangedWorkspace();
+});
+
+test('explicit save can create a snapshot of unchanged defaults', async () => {
+  assert.equal(await cdp.evaluate('view.requestSave()'), true);
+  assert.deepEqual((await persisted()).state, { tabs: [], active_tab: null, selected_node: null,
+    viewport: { x: 0, y: 0, zoom: 1 }, panels: {} });
+  assert.equal(saveCalls.length, 1);
+});
+
+test('host-enabled debounce coalesces edits and each later equal edit gets a new persisted revision', async () => {
+  await click('#enable');
+  assert.equal(saveCalls.length, 0, 'Enabling without a local edit does not save.');
+  await cdp.evaluate(`(() => {
+    const next = ${JSON.stringify(presentation(1))};
+    view.editDraft(next); next.viewport.x = 2; view.editDraft(next);
+    next.viewport.x = 3; view.editDraft(next);
+    next.viewport.x = 99;
+  })()`);
+  assert.equal(await cdp.evaluate('host.saves.length'), 0);
+  await until(() => cdp.evaluate('!view.readDraft().dirty'), 'Debounced save did not finish.');
+  assert.equal(saveCalls.length, 1);
+  const first = await persisted();
+  assert.deepEqual(first.state, presentation(3), 'The buffer detaches caller-owned objects.');
+  const oldLocal = await cdp.evaluate('view.readDraft().revision');
+  await cdp.evaluate('view.editDraft(view.readDraft().state)');
+  assert.equal(await cdp.evaluate('view.readDraft().revision'), oldLocal + 1);
+  await until(() => cdp.evaluate('!view.readDraft().dirty'), 'Equal-byte edit was lost.');
+  const second = await persisted();
+  assert.deepEqual(second.state, first.state);
+  assert.notEqual(second.revision, first.revision);
+  assert.equal(saveCalls.length, 2);
+  assert.equal(saveCalls[1].expected_revision, first.revision);
+  await unchangedWorkspace();
+});
+
+test('a save acknowledgement cannot mark an equal-byte newer local revision saved', async () => {
+  await cdp.evaluate(`host.holdSave = true; view.editDraft(${JSON.stringify(presentation(7))}); window.first = view.requestSave(); void 0`);
+  await until(() => cdp.evaluate('!!host.releaseSave'), 'Save did not reach its barrier.');
+  await cdp.evaluate('view.editDraft(view.readDraft().state); host.releaseSave()');
+  assert.equal(await cdp.evaluate('first'), true);
+  assert.equal(await cdp.evaluate('view.readDraft().dirty'), true);
+  const first = await persisted();
+  assert.equal(await cdp.evaluate('view.requestSave()'), true);
+  assert.equal(await cdp.evaluate('view.readDraft().dirty'), false);
+  const second = await persisted();
+  assert.deepEqual(first.state, second.state);
+  assert.notEqual(first.revision, second.revision);
+});
+
+test('edits during a slow save coalesce into one later revision-checked save', async () => {
+  await cdp.evaluate(`host.holdSave = true; view.editDraft(${JSON.stringify(presentation(10))}); window.first = view.requestSave(); void 0`);
+  await until(() => cdp.evaluate('!!host.releaseSave'), 'Save did not reach its barrier.');
+  await cdp.evaluate(`view.setAutosave(true); view.editDraft(${JSON.stringify(presentation(20))});
+    view.editDraft(${JSON.stringify(presentation(30))})`);
+  await delay(160); // Let the newer debounce expire while the first save is held.
+  assert.equal(await cdp.evaluate('host.saves.length'), 1, 'No concurrent publication.');
+  await cdp.evaluate('host.releaseSave()');
+  await until(() => cdp.evaluate('host.saves.length === 2 && !view.readDraft().dirty'), 'Newer draft was not saved.');
+  assert.equal(saveCalls.length, 2);
+  assert.deepEqual((await persisted()).state, presentation(30));
+  assert.notEqual(saveCalls[1].expected_revision, null);
+});
+
+test('Save for invalid current text reports failure while an older valid save succeeds', async () => {
+  await cdp.evaluate(`host.holdSave = true; view.editDraft(${JSON.stringify(presentation(10))}); window.first = view.requestSave(); void 0`);
+  await until(() => cdp.evaluate('!!host.releaseSave'), 'Save did not reach its barrier.');
+  await editText('{"tabs":');
+  await click('#save');
+  await cdp.evaluate('host.releaseSave()');
+  assert.equal(await cdp.evaluate('first'), true, 'The captured valid draft was published.');
+  assert.equal(await cdp.evaluate('saved'), false, 'The invalid current draft was not saved.');
+  assert.equal(saveCalls.length, 1);
+  assert.deepEqual((await persisted()).state, presentation(10));
+  const draft = await cdp.evaluate('view.readDraft()');
+  assert.equal(draft.text, '{"tabs":');
+  assert.equal(draft.state, null);
+  assert.equal(draft.dirty, true);
+  assert.deepEqual(draft.error, { code: 'invalid_state', operation: 'save' });
+  assert.deepEqual(await cdp.evaluate('host.errors.at(-1)'), draft.error);
+  assert.match(await cdp.evaluate("document.querySelector('[role=status]').textContent"), /Correct the draft/);
+  await unchangedWorkspace();
+});
+
+test('a queued explicit Save reports failure when a later invalid edit prevents its follow-up', async () => {
+  await cdp.evaluate(`host.holdSave = true; view.editDraft(${JSON.stringify(presentation(10))}); window.first = view.requestSave(); void 0`);
+  await until(() => cdp.evaluate('!!host.releaseSave'), 'Save did not reach its barrier.');
+  await editText(JSON.stringify(presentation(20)));
+  await click('#save');
+  await editText('{"tabs":');
+  await cdp.evaluate('host.releaseSave()');
+  assert.equal(await cdp.evaluate('first'), true);
+  assert.equal(await cdp.evaluate('saved'), false, 'Success of the older publication cannot satisfy a cancelled follow-up.');
+  assert.equal(saveCalls.length, 1);
+  assert.deepEqual((await persisted()).state, presentation(10));
+  assert.equal(await cdp.evaluate('view.readDraft().text'), '{"tabs":');
+  assert.equal(await cdp.evaluate('view.readDraft().dirty'), true);
+  assert.deepEqual(await cdp.evaluate('host.errors.at(-1)'), { code: 'invalid_state', operation: 'edit' });
+  await unchangedWorkspace();
+});
+
+test('a newer edit resets the debounce of an automatic follow-up queued during a slow save', async () => {
+  await cdp.evaluate(`view.destroy(); window.view = createView({ debounceMs: 1000 });
+    document.querySelector('main').prepend(view.element);
+    host.holdSave = true; view.editDraft(${JSON.stringify(presentation(10))}); window.first = view.requestSave(); void 0`);
+  await until(() => cdp.evaluate('!!host.releaseSave'), 'Save did not reach its barrier.');
+  await cdp.evaluate(`view.setAutosave(true); view.editDraft(${JSON.stringify(presentation(20))});
+    new Promise(resolve => setTimeout(resolve, 1100))`);
+  assert.equal(await cdp.evaluate('host.saves.length'), 1, 'The expired automatic request waits for the active save.');
+  await cdp.evaluate(`host.lastEditAt = performance.now(); view.editDraft(${JSON.stringify(presentation(30))}); host.releaseSave()`);
+  assert.equal(await cdp.evaluate('first'), true);
+  await until(() => cdp.evaluate('host.saves.length === 2 && !view.readDraft().dirty'), 'The newer debounce did not publish.');
+  const elapsed = await cdp.evaluate('host.saves[1].startedAt - host.lastEditAt');
+  assert.ok(elapsed >= 995, `The newer edit must get its full 1000 ms debounce; observed ${elapsed} ms.`);
+  assert.equal(saveCalls.length, 2);
+  assert.deepEqual(saveCalls.map(call => call.state), [presentation(10), presentation(30)]);
+  const disk = await persisted();
+  assert.deepEqual(disk.state, presentation(30));
+  assert.notEqual(saveCalls[1].expected_revision, null);
+  assert.notEqual(saveCalls[1].expected_revision, disk.revision);
+  assert.deepEqual(await cdp.evaluate('host.errors'), []);
+  await unchangedWorkspace();
+});
+
+test('an explicit follow-up saves immediately while a newer automatic debounce is pending', async () => {
+  await cdp.evaluate(`view.destroy(); window.view = createView({ debounceMs: 60000 });
+    document.querySelector('main').prepend(view.element);
+    host.holdSave = true; view.editDraft(${JSON.stringify(presentation(10))}); window.first = view.requestSave(); void 0`);
+  await until(() => cdp.evaluate('!!host.releaseSave'), 'Save did not reach its barrier.');
+  await cdp.evaluate(`view.setAutosave(true); view.editDraft(${JSON.stringify(presentation(20))})`);
+  await click('#save');
+  await cdp.evaluate(`view.editDraft(${JSON.stringify(presentation(30))}); host.releaseSave()`);
+  // CDP's bounded wait is far shorter than this autosave interval.
+  assert.equal(await cdp.evaluate('saved'), true);
+  assert.equal(await cdp.evaluate('first'), true);
+  assert.equal(saveCalls.length, 2);
+  assert.deepEqual((await persisted()).state, presentation(30));
+  assert.equal(await cdp.evaluate('view.readDraft().dirty'), false);
+  await unchangedWorkspace();
+});
+
+test('a real stale revision keeps the local draft and never overwrites the newer snapshot', async () => {
+  assert.equal(await cdp.evaluate('view.requestSave()'), true);
+  const base = await persisted();
+  const remote = await store('save', { state: presentation(900), expected_revision: base.revision });
+  const bytes = await readFile(join(workspace, '.plaina/view.json'));
+  await cdp.evaluate(`view.setAutosave(true); view.editDraft(${JSON.stringify(presentation(8))})`);
+  await until(() => cdp.evaluate('host.errors.length === 1'), 'Conflict was not surfaced.');
+  assert.deepEqual(await cdp.evaluate('host.errors'), [{ code: 'conflict', operation: 'save' }]);
+  assert.deepEqual(await cdp.evaluate('view.readDraft().state'), presentation(8));
+  assert.equal(await cdp.evaluate('view.readDraft().dirty'), true);
+  assert.match(await cdp.evaluate("document.querySelector('[role=status]').textContent"), /reconcile/);
+  assert.deepEqual(await readFile(join(workspace, '.plaina/view.json')), bytes);
+  await delay(160);
+  assert.equal(saveCalls.length, 2, 'A conflict pauses automatic retries.');
+  assert.equal((await persisted()).revision, remote.revision);
+  assert.equal(await cdp.evaluate('view.restore()'), false, 'Unsaved drafts require explicit discard.');
+  assert.deepEqual(await cdp.evaluate('view.readDraft().state'), presentation(8));
+  // The host explicitly chooses the remote snapshot, then applies its reconciled draft.
+  assert.equal(await cdp.evaluate('view.restore({ discardDraft: true })'), true);
+  assert.deepEqual(await cdp.evaluate('view.readDraft().state'), presentation(900));
+  await cdp.evaluate(`view.editDraft(${JSON.stringify(presentation(908))})`);
+  assert.equal(await cdp.evaluate('view.requestSave()'), true);
+  assert.deepEqual((await persisted()).state, presentation(908));
+  await unchangedWorkspace();
+});
+
+test('injected replacement failure retains both persisted bytes and the editable draft for an explicit retry', async () => {
+  assert.equal(await cdp.evaluate('view.requestSave()'), true);
+  const bytes = await readFile(join(workspace, '.plaina/view.json'));
+  await cdp.evaluate(`host.fail = true; view.setAutosave(true); view.editDraft(${JSON.stringify(presentation(42))})`);
+  await until(() => cdp.evaluate('host.errors.length === 1'), 'Write failure was not surfaced.');
+  assert.deepEqual(await cdp.evaluate('host.errors'), [{ code: 'io', operation: 'save' }]);
+  assert.deepEqual(await readFile(join(workspace, '.plaina/view.json')), bytes);
+  assert.deepEqual(await cdp.evaluate('view.readDraft().state'), presentation(42));
+  assert.equal(await cdp.evaluate('view.readDraft().dirty'), true);
+  assert.match(await cdp.evaluate("document.querySelector('[role=status]').textContent"), /retry/);
+  assert.doesNotMatch(await cdp.evaluate('document.body.textContent + JSON.stringify(host.errors)'), /PRIVATE_TEST_SENTINEL/);
+  await delay(160);
+  assert.equal(saveCalls.length, 2, 'Write errors do not create a retry loop.');
+  await cdp.evaluate('host.fail = false');
+  assert.equal(await cdp.evaluate('view.requestSave()'), true);
+  assert.deepEqual((await persisted()).state, presentation(42));
+  await unchangedWorkspace();
+});
+
+for (const recovery of ['requestSave', 'setAutosave']) {
+  test(`write failure stays paused across invalid and corrected edits until ${recovery}`, async () => {
+    assert.equal(await cdp.evaluate('view.requestSave()'), true);
+    const bytes = await readFile(join(workspace, '.plaina/view.json'));
+    const baseline = await persisted();
+    await cdp.evaluate(`host.fail = true; view.setAutosave(true); view.editDraft(${JSON.stringify(presentation(42))})`);
+    await until(() => cdp.evaluate('host.errors.length === 1'), 'Write failure was not surfaced.');
+    assert.deepEqual(await cdp.evaluate('host.errors'), [{ code: 'io', operation: 'save' }]);
+    await cdp.evaluate('host.fail = false'); // Storage recovers, but the host has not retried.
+    await editText('{"tabs":');
+    assert.deepEqual(await cdp.evaluate('host.errors.at(-1)'), { code: 'invalid_state', operation: 'edit' });
+    await click('#save');
+    assert.equal(await cdp.evaluate('saved'), false, 'Invalid text cannot authorize a storage retry.');
+    await editText(JSON.stringify(presentation(43)));
+    await delay(160); // More than the enabled debounce interval.
+    assert.equal(saveCalls.length, 2, 'Correcting JSON must not retry the failed publication.');
+    assert.equal(await cdp.evaluate('host.saves.length'), 2);
+    assert.deepEqual(await readFile(join(workspace, '.plaina/view.json')), bytes);
+    const draft = await cdp.evaluate('view.readDraft()');
+    assert.deepEqual(draft.state, presentation(43));
+    assert.equal(draft.dirty, true);
+    assert.equal(draft.expectedRevision, baseline.revision);
+    assert.deepEqual(draft.error, { code: 'io', operation: 'save' });
+    assert.match(await cdp.evaluate("document.querySelector('[role=status]').textContent"), /retry/);
+    if (recovery === 'requestSave') assert.equal(await cdp.evaluate('view.requestSave()'), true);
+    else await cdp.evaluate('view.setAutosave(true)');
+    await until(() => cdp.evaluate('!view.readDraft().dirty'), 'Explicit recovery did not save.');
+    assert.equal(saveCalls.length, 3);
+    assert.equal(saveCalls[2].expected_revision, baseline.revision);
+    assert.deepEqual((await persisted()).state, presentation(43));
+    assert.notEqual((await persisted()).revision, baseline.revision);
+    await unchangedWorkspace();
+  });
+}
+
+test('correcting a local JSON error still allows enabled autosave without a storage failure', async () => {
+  await click('#enable');
+  await editText('{"tabs":');
+  await delay(160);
+  assert.equal(saveCalls.length, 0);
+  await editText(JSON.stringify(presentation(44)));
+  await until(() => cdp.evaluate('!view.readDraft().dirty'), 'Corrected local JSON was not saved.');
+  assert.equal(saveCalls.length, 1);
+  assert.deepEqual((await persisted()).state, presentation(44));
+  assert.equal(await cdp.evaluate('view.readDraft().error'), null);
+  await unchangedWorkspace();
+});
+
+test('reload and restore use the saved snapshot and never replay an unsaved draft or execution', async () => {
+  await cdp.evaluate(`view.editDraft(${JSON.stringify(presentation(55))})`);
+  assert.equal(await cdp.evaluate('view.requestSave()'), true);
+  const saved = await persisted();
+  await cdp.evaluate(`view.editDraft(${JSON.stringify(presentation(99))})`);
+  await cdp.call('Page.reload');
+  await until(() => cdp.evaluate('document.readyState === "complete" && !window.view'), 'Page did not reload.');
+  await cdp.evaluate(`(async () => {
+    const {createAutosaveView} = await import('/autosave.js');
+    const load = async () => (await fetch('/load', {method:'POST'})).json();
+    window.view = createAutosaveView({ snapshot: await load(), load,
+      save() { throw Error('Restore must not save'); }, autosave:true });
+    document.querySelector('main').append(view.element);
+  })()`);
+  assert.deepEqual(await cdp.evaluate('view.readDraft().state'), presentation(55));
+  assert.equal(await cdp.evaluate('view.restore()'), true);
+  await delay(160);
+  assert.equal(saveCalls.length, 1);
+  assert.equal((await persisted()).revision, saved.revision);
+  await unchangedWorkspace();
+});
+
+test('an edit made while a restore is pending supersedes the old load result', async () => {
+  await cdp.evaluate('host.holdLoad = true; window.restored = view.restore(); void 0');
+  await until(() => cdp.evaluate('!!host.releaseLoad'), 'Load did not reach its barrier.');
+  await cdp.evaluate(`view.editDraft(${JSON.stringify(presentation(77))}); host.releaseLoad()`);
+  assert.equal(await cdp.evaluate('restored'), false);
+  assert.deepEqual(await cdp.evaluate('view.readDraft().state'), presentation(77));
+  assert.deepEqual(await cdp.evaluate('host.errors'), [{ code: 'superseded', operation: 'restore' }]);
+  assert.equal(saveCalls.length, 0);
+});
+
+test('invalid editor JSON and store validation failures remain recoverable without saving invalid data', async () => {
+  await editText('{"tabs":');
+  assert.equal(await cdp.evaluate('view.readDraft().text'), '{"tabs":');
+  assert.equal(await cdp.evaluate('view.requestSave()'), false);
+  assert.equal(saveCalls.length, 0);
+  await editText('{"unknown":"PRIVATE_TEST_SENTINEL"}');
+  assert.equal(await cdp.evaluate('view.requestSave()'), false);
+  assert.deepEqual(await cdp.evaluate('host.errors.at(-1)'), { code: 'invalid_state', operation: 'save' });
+  assert.deepEqual(await cdp.evaluate('view.readDraft().state'), { unknown: 'PRIVATE_TEST_SENTINEL' });
+  assert.doesNotMatch(await cdp.evaluate("document.querySelector('[role=status]').textContent"), /PRIVATE_TEST_SENTINEL/);
+  await assert.rejects(readFile(join(workspace, '.plaina/view.json')), { code: 'ENOENT' });
+  await editText(JSON.stringify(presentation(88)));
+  assert.equal(await cdp.evaluate('view.requestSave()'), true);
+  assert.deepEqual((await persisted()).state, presentation(88));
+});
+
+test('disabling autosave and destroying a view cancel scheduled publication', async () => {
+  await cdp.evaluate(`view.setAutosave(true); view.editDraft(${JSON.stringify(presentation(1))}); view.setAutosave(false)`);
+  await delay(160);
+  assert.equal(saveCalls.length, 0);
+  await cdp.evaluate('view.setAutosave(true); view.destroy()');
+  await delay(160);
+  assert.equal(saveCalls.length, 0);
+  assert.equal(await cdp.evaluate('view.requestSave()'), false);
+  assert.equal(await cdp.evaluate('view.readDraft().dirty'), true, 'Destroying does not save or clear the host-readable buffer.');
+  await unchangedWorkspace();
+});

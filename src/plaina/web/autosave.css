@@ -1,0 +1,5 @@
+.plaina-autosave { display: grid; gap: .5rem; font: inherit; }
+.plaina-autosave label { display: grid; gap: .3rem; }
+.plaina-autosave textarea { box-sizing: border-box; width: 100%; min-height: 14rem; font-family: monospace; }
+.plaina-autosave [role="status"] { margin: 0; }
+.plaina-autosave[data-state="error"] [role="status"] { color: #a12323; }
