@@ -1,0 +1,211 @@
+/** Standalone search view over generic node definitions. The host owns selection. */
+function element(document, tag, text, className) {
+  const value = document.createElement(tag);
+  if (text !== undefined) value.textContent = text;
+  if (className) value.className = className;
+  return value;
+}
+
+function definitionsSnapshot(state) {
+  if (!state || typeof state !== 'object' || Array.isArray(state)
+      || !Array.isArray(state.definitions) || typeof state.query !== 'string') {
+    throw new TypeError('Palette state needs a definitions array and string query.');
+  }
+  const ids = new Set();
+  const definitions = state.definitions.map(definition => {
+    if (!definition || typeof definition !== 'object' || Array.isArray(definition)
+        || typeof definition.id !== 'string' || !definition.id || ids.has(definition.id)
+        || typeof definition.title !== 'string' || !definition.title
+        || !Array.isArray(definition.ports)) {
+      throw new TypeError('Each node definition needs a unique id, title and ports array.');
+    }
+    ids.add(definition.id);
+    const portIds = new Set();
+    const ports = definition.ports.map(port => {
+      if (!port || typeof port !== 'object' || Array.isArray(port)
+          || typeof port.id !== 'string' || !port.id || portIds.has(port.id)
+          || typeof port.label !== 'string' || !port.label
+          || !['in', 'out'].includes(port.direction)) {
+        throw new TypeError('Each node port needs a unique id, label and in/out direction.');
+      }
+      portIds.add(port.id);
+      return { id: port.id, label: port.label, direction: port.direction };
+    });
+    return { source: definition, title: definition.title, ports };
+  });
+  return { definitions, query: state.query };
+}
+
+function resultId(document) {
+  const suffix = [...document.defaultView.crypto.getRandomValues(new Uint32Array(4))].join('-');
+  return `plaina-palette-results-${suffix}`;
+}
+
+/**
+ * Mount a searchable list of node definitions. Searching changes only this
+ * view; the host receives an unchanged definition only after explicit selection.
+ */
+export function mountPalette({ container, state, onSelect }) {
+  const document = container?.ownerDocument;
+  if (!container || container.nodeType !== 1 || !document) {
+    throw new TypeError('Palette container must be a DOM element.');
+  }
+  if (typeof onSelect !== 'function') throw new TypeError('Palette onSelect callback is required.');
+  let snapshot = definitionsSnapshot(state);
+  const root = element(document, 'section', undefined, 'plaina-node-palette');
+  root.setAttribute('aria-label', 'Node palette');
+  const searchLabel = element(document, 'label', 'Search nodes', 'plaina-palette-search-label');
+  const search = element(document, 'input', undefined, 'plaina-palette-search');
+  search.type = 'search';
+  search.autocomplete = 'off';
+  search.setAttribute('role', 'combobox');
+  search.setAttribute('aria-autocomplete', 'list');
+  search.setAttribute('aria-haspopup', 'listbox');
+  const results = element(document, 'div', undefined, 'plaina-palette-results');
+  results.id = resultId(document);
+  results.setAttribute('role', 'listbox');
+  results.setAttribute('aria-label', 'Node definitions');
+  search.setAttribute('aria-controls', results.id);
+  const status = element(document, 'p', '', 'plaina-palette-status');
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  searchLabel.append(search);
+  root.append(searchLabel, results, status);
+  container.append(root);
+
+  const events = new (document.defaultView.AbortController)();
+  const listen = (target, type, handler) => target.addEventListener(type, handler, { signal: events.signal });
+  let query = snapshot.query;
+  let activeIndex = -1;
+  let dismissed = false;
+  let destroyed = false;
+  let matches = [];
+  search.value = query;
+
+  function matchingDefinitions() {
+    const needle = query.trim().toLowerCase();
+    return needle ? snapshot.definitions.filter(definition =>
+      definition.title.toLowerCase().includes(needle)
+      || definition.ports.some(port => port.label.toLowerCase().includes(needle)))
+      : snapshot.definitions;
+  }
+
+  function updateActive(scroll = false) {
+    const options = [...results.children];
+    options.forEach((option, index) => option.setAttribute('aria-selected', String(index === activeIndex)));
+    const active = !dismissed && options[activeIndex];
+    if (active) {
+      search.setAttribute('aria-activedescendant', active.id);
+      if (scroll) active.scrollIntoView({ block: 'nearest' });
+    } else {
+      search.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  function render() {
+    matches = matchingDefinitions();
+    const shown = !dismissed && matches.length > 0;
+    search.setAttribute('aria-expanded', String(shown));
+    results.hidden = !shown;
+    results.replaceChildren();
+    matches.forEach((definition, index) => {
+      const option = element(document, 'div', undefined, 'plaina-palette-option');
+      option.id = `${results.id}-option-${index}`;
+      option.dataset.paletteIndex = String(index);
+      option.setAttribute('role', 'option');
+      const title = element(document, 'span', definition.title, 'plaina-palette-title');
+      const ports = element(document, 'span', undefined, 'plaina-palette-ports');
+      if (definition.ports.length) {
+        for (const port of definition.ports) {
+          ports.append(element(document, 'span',
+            `${port.direction === 'in' ? 'Input' : 'Output'}: ${port.label}`,
+            'plaina-palette-port'));
+        }
+      } else {
+        ports.textContent = 'No ports';
+      }
+      option.append(title, ports);
+      results.append(option);
+    });
+
+    const message = snapshot.definitions.length === 0
+      ? 'No node definitions are available.'
+      : matches.length === 0 ? 'No nodes match your search.' : '';
+    status.textContent = message;
+    status.hidden = dismissed || !message;
+    updateActive();
+  }
+
+  function dismiss() {
+    dismissed = true;
+    activeIndex = -1;
+    results.hidden = true;
+    status.hidden = true;
+    search.setAttribute('aria-expanded', 'false');
+    updateActive();
+  }
+
+  function select(index) {
+    const definition = matches[index];
+    if (!definition || dismissed) return;
+    dismiss();
+    search.focus();
+    onSelect(definition.source);
+  }
+
+  listen(search, 'input', () => {
+    query = search.value;
+    activeIndex = -1;
+    dismissed = false;
+    render();
+  });
+  listen(search, 'keydown', event => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Escape' && !dismissed) {
+      event.preventDefault();
+      event.stopPropagation();
+      dismiss();
+    } else if (matches.length && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      event.preventDefault();
+      dismissed = false;
+      if (event.key === 'Home') activeIndex = 0;
+      else if (event.key === 'End') activeIndex = matches.length - 1;
+      else if (event.key === 'ArrowDown') {
+        activeIndex = activeIndex < 0 ? 0 : (activeIndex + 1) % matches.length;
+      } else {
+        activeIndex = activeIndex < 0 ? matches.length - 1 : (activeIndex + matches.length - 1) % matches.length;
+      }
+      results.hidden = false;
+      search.setAttribute('aria-expanded', 'true');
+      updateActive(true);
+    } else if (event.key === 'Enter') {
+      // A palette inside a host form must not submit it, including when empty.
+      event.preventDefault();
+      if (!event.repeat && !dismissed) select(activeIndex < 0 ? 0 : activeIndex);
+    }
+  });
+  listen(results, 'click', event => {
+    const option = event.target.closest('[data-palette-index]');
+    if (option && results.contains(option)) select(Number(option.dataset.paletteIndex));
+  });
+
+  render();
+  return {
+    setState(state) {
+      if (destroyed) throw new Error('Palette has been destroyed.');
+      const next = definitionsSnapshot(state);
+      snapshot = next;
+      query = next.query;
+      if (search.value !== query) search.value = query;
+      activeIndex = -1;
+      dismissed = false;
+      render();
+    },
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      events.abort();
+      root.remove();
+    },
+  };
+}
