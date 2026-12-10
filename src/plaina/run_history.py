@@ -52,10 +52,11 @@ class RunHistory:
             raise TypeError("RunHistory requires an open Workspace")
         self.workspace = workspace
 
-    def page(self, *, limit=100, cursor=None, status=None, target=None):
+    def page(self, *, limit=100, cursor=None, status=None, target=None, parent=None):
         """Return records and a nullable continuation cursor bound to the filters.
 
         Status is an exact execution status; target is an exact instance Ref.
+        Parent is None (all), 'root' (no parent), or an execution Ref (direct children).
         Continue with the same filters. Start without a cursor to refresh.
         """
         if type(limit) is not int or not 1 <= limit <= MAX_PAGE_SIZE:
@@ -65,11 +66,25 @@ class RunHistory:
         if target is not None:
             validate_record("Ref", target, "invalid_selection")
             self.workspace.object_id(target)
+        if parent is not None and parent != "root":
+            if type(parent) is not dict:
+                _invalid("Parent must be 'root' or an execution Ref")
+            try:
+                validate_record("Ref", parent, "invalid_selection")
+            except ApiError:
+                _invalid("Parent must be 'root' or an execution Ref")
+            self.workspace.object_id(parent)
         if cursor is not None:
-            self._validate_cursor(cursor, status, target)
+            self._validate_cursor(cursor, status, target, parent)
 
         with self.workspace.read() as connection:
             connection.execute("PRAGMA query_only=ON")
+            if parent is not None and parent != "root":
+                exists = connection.execute(
+                    "SELECT 1 FROM objects WHERE id=? AND kind='execution'",
+                    (parent["object"],)).fetchone()
+                if exists is None:
+                    raise ApiError("missing_reference", "Parent execution is missing", [parent])
             current = connection.execute("SELECT coalesce(max(seq),0) FROM events").fetchone()[0]
             through = current if cursor is None else cursor["through"]
             before = through if cursor is None else cursor["before"]
@@ -90,16 +105,23 @@ class RunHistory:
                 WHERE c.created_sequence<=:before
                     AND (:status IS NULL OR json_extract(r.body, '$.status')=:status)
                     AND (:target IS NULL OR json_extract(r.body, '$.target.node.object')=:target)
+                    AND (:parent IS NULL
+                         OR (:parent='root' AND json_extract(r.body, '$.parent') IS NULL)
+                         OR json_extract(r.body, '$.parent.execution.object')=:parent_id)
                 ORDER BY c.created_sequence DESC LIMIT :limit
             """, {"before": before, "through": through, "status": status,
                   "target": None if target is None else target["object"],
+                  "parent": None if parent is None else "root" if parent == "root" else "execution",
+                  "parent_id": parent["object"] if type(parent) is dict else None,
                   "limit": limit + 1}).fetchall()
             records = [self._record(connection, row) for row in rows[:limit]]
             next_cursor = None
             if len(rows) > limit:
-                next_cursor = {"version": 1, "workspace": self.workspace.id,
+                next_cursor = {"version": 1 if parent is None else 2, "workspace": self.workspace.id,
                                "through": through, "before": rows[limit - 1]["created_sequence"] - 1,
                                "status": status, "target": None if target is None else dict(target)}
+                if parent is not None:
+                    next_cursor["parent"] = dict(parent) if type(parent) is dict else parent
             return {"records": records, "next_cursor": next_cursor,
                     "through": f"{self.workspace.id}:{through}"}
 
@@ -148,15 +170,21 @@ class RunHistory:
                                "finished_at": None, "duration_ms": None})
         return record
 
-    def _validate_cursor(self, cursor, status, target):
+    def _validate_cursor(self, cursor, status, target, parent):
         fields = {"version", "workspace", "through", "before", "status", "target"}
-        if type(cursor) is not dict or set(cursor) != fields:
+        if type(cursor) is not dict:
             _invalid("Invalid history cursor fields")
-        if (type(cursor["version"]) is not int or cursor["version"] != 1
-                or cursor["workspace"] != self.workspace.id):
+        version = cursor.get("version")
+        if (type(version) is not int or version not in (1, 2)
+                or cursor.get("workspace") != self.workspace.id):
             _invalid("Unsupported or foreign history cursor")
+        if version == 2:
+            fields.add("parent")
+        if set(cursor) != fields:
+            _invalid("Invalid history cursor fields")
         if any(type(cursor[key]) is not int or not 0 <= cursor[key] <= _MAX_SEQUENCE
                for key in ("through", "before")) or cursor["before"] > cursor["through"]:
             _invalid("Invalid history cursor sequence")
-        if cursor["status"] != status or cursor["target"] != target:
+        if (cursor["status"] != status or cursor["target"] != target
+                or cursor.get("parent") != parent):
             _invalid("History cursor filters changed")
