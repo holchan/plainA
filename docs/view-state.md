@@ -44,6 +44,108 @@ references without checking that targets still exist. The renderer owns missing
 target handling and must not execute work during restoration. There is no browser
 binding, automatic saving, event stream, archive hook or background process here.
 
+## Compose a saved presentation observation
+
+`view_state_definition(code)` declares an ordinary `read` leaf with
+`effects=["local_read"]`, empty instance state and no defaults. Retain this
+module's exact UTF-8 source through FileStore and pass its public Code record
+(source capture, SHA-256 and installed artifact identity). The factory detaches
+that record and selects `execute_load` through the existing Python leaf ABI.
+Publish, place and wire it using ordinary Runtime commands; those steps read no
+presentation files. The ports are:
+
+| Port | Contract |
+| --- | --- |
+| `run` | One null action input; deliberately retain this reader's observation. |
+| `request` | Required single tagged JSON object value. Its payload has exactly `path`. |
+| `value` | Single generic tagged JSON value, matching Select/Encode JSON ports. |
+
+For example, on Windows select this absolute path (on POSIX use an absolute
+native path such as `/work/example/.plaina/view.json`):
+
+```json
+{"kind":"json","value":{"path":"C:\\work\\example\\.plaina\\view.json"}}
+```
+
+The exact output envelope for the example saved presentation is:
+
+```json
+{"kind":"json","value":{"path":"C:\\work\\example\\.plaina\\view.json","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":{"tabs":["notes-東京","files-é"],"active_tab":"files-é","selected_node":"node-text","viewport":{"x":-125.5,"y":48,"zoom":1.25},"panels":{"inspector":true,"telemetry":false}}}}
+```
+
+Compose an editable ordinary request producer -> reader -> Select with
+`path={"kind":"json","value":["state","tabs",1]}` -> Encode JSON. Select returns
+`{"kind":"json","value":"files-é"}`; Encode JSON returns the text value
+`"files-é"`, including its JSON quotes. Select can similarly project `viewport`
+or panel visibility. IDs that look like references remain literal strings; the
+reader never dereferences them or loads their target code.
+
+The selector must be a built-in, nonempty strict-Unicode absolute string without
+NUL, at most 4,096 code points and 16,384 UTF-8 bytes. The reader normalizes it
+lexically using native absolute-path/normpath semantics without resolving
+symlinks or using the current directory. It validates and detaches the complete
+request before native access using public strict serialization limits of 65,536
+bytes, 16 container levels and 16,384 value/key occurrences. Each valid evaluation
+delegates to one real `ViewStateStore.load()`. Native file bounds remain 65,536
+bytes, eight levels and 4,096 values. The complete tagged result must fit the
+adapter limits as well as the unchanged Runtime Observation limits; a native
+snapshot that fits its own file budget can still exceed the adapter envelope.
+It fails visibly rather than being truncated.
+
+An absent file succeeds with `revision=null` and exactly the existing defaults:
+empty tabs, null active tab/selection, viewport `{x:0,y:0,zoom:1}` and empty panels.
+It creates no parent directory, file, writer lock or stage. Empty saved tabs,
+false panel visibility, null selection and signed numeric zero remain data.
+Corrupt, unsupported and unreadable files never become this absent result.
+
+Current evaluation reads the current file on every request, creates no execution
+and changes no workspace rows or native bytes. Editing the selector submits
+nothing. Explicitly submit this reader's `run` action to retain only its exact
+output and consumed request/code evidence. Downstream consumers and connected
+effects stay inactive until separately submitted. The native revision is ordinary
+observed data, not a Source, Capture digest, Runtime revision or permission to save.
+Runtime retains genuine consumed request provenance and the reader's captured code.
+
+A host may separately call the existing revision-checked `save` to change the
+native presentation. A fresh current evaluation and a fresh explicit command ID
+then observe that new revision/state. Earlier retained output stays exact. After
+changing or deleting the native file, close/reopen the workspace and use
+`runtime.read({"kind":"execution_output","execution":receipt["refs"]["execution"],
+"port":"value"})` to inspect the original saved output without rereading the
+presentation. Replaying the original accepted command returns its original
+receipt without another read, occurrence or effect. Changed arguments under the
+same command ID remain `command_conflict`.
+
+This format contains presentation IDs, viewport and panel visibility. It contains
+neither graph topology nor the separate browser-workspace document. Observing it
+does not restore/adopt views, save drafts, acquire a writer lock, load target code
+or submit consumers.
+
+### Node errors and explicit recovery
+
+The node exposes fixed payload-free public ApiErrors; paths, native diagnostics
+and file contents do not appear in its errors. The direct store's exception
+contracts below remain unchanged.
+
+| Node code | Boundary and correction |
+| --- | --- |
+| `invalid_selection` | Malformed request or path. Correct the request to exactly one valid absolute `path`. |
+| `invalid_utf8` | Invalid selector Unicode. Supply Unicode scalar text. |
+| `size_limit` | Adapter request/path/result resource excess. Reduce the request or deliberately select a smaller saved presentation; no partial snapshot is returned. |
+| `invalid_state` | Native corrupt document, including its file-budget failures and an opened nonregular object. Preserve/correct the scratch file or select an ordinary compatible file. |
+| `invalid_version` | Native incompatible format/version. Choose a compatible saved presentation. |
+| `conflict` | Native OSError, including access refusal and Windows directory-open refusal. Resolve access or correct the selected path. |
+
+Missing or wrongly tagged inputs are refused by Runtime before admission and
+create no execution. A well-typed object with a malformed selector, or a native
+read/result failure, is locally accepted and retains a failed execution with null
+outputs and its original consumed request. Local acceptance does not mean the
+read succeeded. Explicitly correct the request or scratch file and submit a fresh
+command ID. Preserve the original failure evidence; retrying its accepted ID
+returns its original receipt. Reopen and inspect either execution independently
+of the current file. The node reuses the direct store's nonregular/FIFO behavior
+below; it adds no OS latency guarantee.
+
 ## Version 1 format and bounds
 
 The UTF-8 JSON envelope has exactly `format: "plaina.view-state"`, `version: 1`,
@@ -124,10 +226,23 @@ spanning presentation and workspace records are unsupported.
 From a checkout with this package importable and pytest installed:
 
 ```text
-python -B -m pytest tests/test_view_state.py tests/test_serialization.py -q -p no:cacheprovider
+python -B -m pytest tests/test_view_state_node.py tests/test_view_state.py tests/test_serialization.py tests/test_node_library.py tests/test_definitions.py -q -p no:cacheprovider
 ```
 
-The tests use real temporary files, independent JSON fixtures, stale and racing
+Run this with the exact candidate wheel installed into a task-owned temporary
+target on `PYTHONPATH`; do not install into shared dependencies. The node suite
+also builds and installs the candidate into its own temporary wheel/target
+directories, checks a non-null wheel artifact identity, and independently compares
+installed source bytes to the candidate. It retains actual reader and unedited
+node-library bytes through FileStore/public commands, composes ordinary JSON
+consumers, checks complete SQLite rows and a connected native effect sentinel,
+then closes/reopens the workspace and verifies original evidence and replay.
+The access-refusal fault case delegates through the genuine load while refusing
+its native open. A separate real refusal uses a Windows handle opened without
+sharing (POSIX requires a non-root user for the regular-file permission case).
+Windows nonregular coverage uses a real directory.
+
+The direct-store tests use real temporary files, independent JSON fixtures, stale and racing
 process writers, injected fsync/replace failures, actual process exits before and
 after replacement, bounded/invalid input, import-effect auditing and unchanged
 workspace SQL records/cursor after view edits. The process tests use local

@@ -1,7 +1,5 @@
 """Explicit local presentation persistence, independent of workspace execution."""
 
-from __future__ import annotations
-
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
@@ -12,7 +10,8 @@ import stat
 import tempfile
 import uuid
 
-from .serialization import Limits, SerializationError, decode_json, encode_json
+from plaina.api import ApiError, detached, validate_record, validate_schema
+from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
 MAX_BYTES = 65_536
 _LIMITS = Limits(max_bytes=MAX_BYTES, max_depth=8, max_values=4096)
@@ -35,6 +34,78 @@ class ViewSnapshot:
 
     revision: str | None
     state: dict
+
+
+# Concrete dataclass annotations and absolute imports also support this module's
+# exact bytes in the retained leaf loader, which does not register a module.
+_ADAPTER_LIMITS = Limits(max_bytes=65_536, max_depth=16, max_values=16_384)
+_JSON = {"type": "object", "required": ["kind", "value"],
+         "additionalProperties": False,
+         "properties": {"kind": {"const": "json"}, "value": {}}}
+_REQUEST = {**_JSON, "properties": {
+    "kind": {"const": "json"}, "value": {"type": "object"}}}
+
+
+def view_state_definition(code):
+    """Declare an ordinary read leaf backed by a caller-retained module capture."""
+    code = detached(code)
+    code["entrypoint"] = "execute_load"
+    return detached({
+        "ports": [
+            {"id": "run", "direction": "in", "mode": "action", "cardinality": "one",
+             "type": {"type": "null"}},
+            {"id": "request", "direction": "in", "mode": "value", "cardinality": "one",
+             "type": _REQUEST},
+            {"id": "value", "direction": "out", "mode": "value", "cardinality": "one",
+             "type": _JSON}],
+        "defaults": {},
+        "state": {"schema": {"type": "object", "additionalProperties": False},
+                  "initial": {}},
+        "execution": {"behavior": "read", "effects": ["local_read"]},
+        "implementation": {"kind": "python", "code": code}})
+
+
+def _adapter_json(value):
+    try:
+        return decode_json(encode_json(value, limits=_ADAPTER_LIMITS), limits=_ADAPTER_LIMITS)
+    except SerializationError as error:
+        if error.code in {"byte_limit", "depth_limit", "value_limit", "number_limit"}:
+            code = "size_limit"
+        elif error.code in {"invalid_unicode", "invalid_utf8"}:
+            code = "invalid_utf8"
+        else:
+            code = "invalid_selection"
+        raise ApiError(code, "Presentation observation rejected") from None
+
+
+def execute_load(context, inputs):
+    """Observe the selected saved presentation without adopting or saving it."""
+    inputs = _adapter_json(inputs)
+    if type(inputs) is not dict or set(inputs) != {"request"}:
+        raise ApiError("invalid_selection", "Presentation observation rejected")
+    observation = inputs["request"]
+    validate_record("Observation", observation, "invalid_selection")
+    validate_schema(_REQUEST, observation["value"], "invalid_selection")
+    request = observation["value"]["value"]
+    if set(request) != {"path"}:
+        raise ApiError("invalid_selection", "Presentation observation rejected")
+    path = request["path"]
+    if type(path) is not str or not path or "\0" in path or not os.path.isabs(path):
+        raise ApiError("invalid_selection", "Presentation observation rejected")
+    if len(path) > 4096 or len(path.encode("utf-8", "strict")) > 16_384:
+        raise ApiError("size_limit", "Presentation observation rejected")
+    path = os.path.normpath(os.path.abspath(path))
+    try:
+        snapshot = ViewStateStore(path).load()
+    except ViewStateError as error:
+        code = "invalid_version" if error.code == "incompatible" else "invalid_state"
+        raise ApiError(code, "Saved presentation rejected") from None
+    except OSError:
+        raise ApiError("conflict", "Saved presentation unavailable") from None
+    result = _adapter_json({"kind": "json", "value": {
+        "path": path, "revision": snapshot.revision, "state": snapshot.state}})
+    validate_record("Observation", {"value": result, "sources": []}, "invalid_result")
+    return {"value": result}
 
 
 def _default_state() -> dict:
