@@ -275,6 +275,10 @@ pagination, distinct identities, detached results and visible reference errors.
 Ordinary graph tests retain the installed catalogue module, connect its output to
 JSON selection, preserve explicit results across publication/reopen/replay, and
 verify request refusal and recovery against the real FileStore and Runtime.
+Filter matrices revise the request on one wired query/consumer pair instead of
+accumulating placements. Common source publications are copied only after closing
+their workspace; every test opens independent files and a fresh runtime, checks
+the complete canonical rows, and leaves the original fixture unchanged.
 Installed-wheel packaging checks are described in [development](development.md).
 This module provides a Python adapter; browser palette and connector wiring are
 consumer responsibilities.

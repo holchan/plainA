@@ -5,6 +5,7 @@ from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import sqlite3
 from types import SimpleNamespace
 
@@ -252,16 +253,31 @@ def retained_module(runtime, root, module):
             "artifact_sha256": artifact, "entrypoint": "replaced"}
 
 
-@pytest.fixture
-def query_host(tmp_path):
-    with open_workspace(tmp_path) as runtime:
+@pytest.fixture(scope="module")
+def published_query_workspace(tmp_path_factory):
+    """Publish installed candidate sources once, then close before copying."""
+    template = tmp_path_factory.mktemp("published-catalog")
+    with open_workspace(template) as runtime:
         root = page(runtime)
         code = retained_module(runtime, root, catalog_module)
         definition = put(runtime, catalog_definition(code))
         consumer = put(runtime, node_library.node_definition(
             retained_module(runtime, root, node_library), "select"))
-        assert records(runtime.workspace.database)["executions"] == []
-        yield runtime, root, code, definition, consumer
+        expected = records(runtime.workspace.database)
+        assert expected["executions"] == []
+    return template, (root, code, definition, consumer), expected
+
+
+@pytest.fixture
+def query_host(tmp_path, published_query_workspace):
+    template, declarations, expected = published_query_workspace
+    # Every case owns its files, SQLite connections and host. Only the closed
+    # publication setup is reused; validation and execution remain native.
+    shutil.copytree(template, tmp_path, dirs_exist_ok=True)
+    with open_workspace(tmp_path) as runtime:
+        assert records(runtime.workspace.database) == expected
+        yield runtime, *deepcopy(declarations)
+    assert records(template / ".plaina/workspace.sqlite3") == expected
 
 
 def place_query(host, request, key="query"):
@@ -407,7 +423,8 @@ def test_exact_port_ids_match_complete_published_entries_and_one_port_shape(tmp_
         consumer_definition = put(runtime, node_library.node_definition(
             retained_module(runtime, root, node_library), "select"))
         host = runtime, root, code, query_definition, consumer_definition
-        for index, (filters, keys) in enumerate(cases):
+        node, consumer = place_query(host, {"kind": "json", "value": {}})
+        for filters, keys in cases:
             if keys is None or filters == {"port_id": "run"}:
                 continue  # Newly published query/consumer also declare run.
             # Queries for action run must exclude the two read/pure infrastructure leaves.
@@ -415,7 +432,9 @@ def test_exact_port_ids_match_complete_published_entries_and_one_port_shape(tmp_
                 filters = {**filters, "behavior": "explicit"}
             expected = sorted([entries[key] for key in keys],
                               key=lambda entry: entry["definition"]["ref"]["object"])
-            node, consumer = place_query(host, {"kind": "json", "value": filters}, str(index))
+            # Selection cases need fresh requests, not a growing ownership tree.
+            edit(runtime, root, [{"kind": "settings", "child": "query", "settings": {
+                "request": {"kind": "json", "value": filters}}}])
             before = records(runtime.workspace.database)
             answer = canonical_page(runtime.workspace.database, expected)
             assert runtime.evaluate({"node": node, "port": "value"})["value"]["value"] == answer
@@ -427,14 +446,18 @@ def test_exact_port_ids_match_complete_published_entries_and_one_port_shape(tmp_
         ordered = sorted([entries["value"], entries["composition"]],
                          key=lambda entry: entry["definition"]["ref"]["object"])
         for offset in range(3):
-            node, consumer = place_query(host, {"kind": "json", "value": {
-                "port_id": "résumé/東京.*?", "offset": offset, "limit": 1}}, "bounded-" + str(offset))
+            edit(runtime, root, [{"kind": "settings", "child": "query", "settings": {
+                "request": {"kind": "json", "value": {
+                    "port_id": "résumé/東京.*?", "offset": offset, "limit": 1}}}}])
             before = records(runtime.workspace.database)
             expected = canonical_page(runtime.workspace.database, ordered[offset:offset + 1],
                                       total=2, offset=offset)
             assert runtime.evaluate({"node": consumer, "port": "value"})["value"]["value"] == expected
             assert records(runtime.workspace.database) == before
             assert_no_discovered_effects(tmp_path)
+
+        assert runtime.inspect(root)["body"]["children"] == {
+            "query": node, "query-consumer": consumer}
 
 
 def test_cardinality_filters_real_leaves_and_compositions_on_the_same_port(query_host, tmp_path):
@@ -595,8 +618,10 @@ def test_composed_catalog_reads_exact_records_filters_unicode_and_bounded_pages(
         ({"text": "STRASSE", "offset": 2, "limit": 1000}, [], 2),
         ({"text": "no matches"}, [], 0),
     ]
-    for index, (request, entries, total) in enumerate(requests):
-        query, consumer = place_query(query_host, {"kind": "json", "value": request}, str(index))
+    query, consumer = place_query(query_host, {"kind": "json", "value": {}})
+    for request, entries, total in requests:
+        edit(runtime, root, [{"kind": "settings", "child": "query", "settings": {
+            "request": {"kind": "json", "value": request}}}])
         before = records(runtime.workspace.database)
         answer = canonical_page(runtime.workspace.database, entries, total=total,
                                 offset=request.get("offset", 0))
@@ -606,6 +631,9 @@ def test_composed_catalog_reads_exact_records_filters_unicode_and_bounded_pages(
         assert records(runtime.workspace.database) == before
         assert before["executions"] == []
         assert_no_discovered_effects(tmp_path)
+
+    assert runtime.inspect(root)["body"]["children"] == {
+        "query": query, "query-consumer": consumer}
 
     # Explicit {} uses the direct API defaults, including all persisted graph definitions.
     node, _ = place_query(query_host, {"kind": "json", "value": {}}, "defaults")
