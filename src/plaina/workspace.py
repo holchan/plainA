@@ -65,7 +65,6 @@ class Workspace:
 
     def _initialize(self):
         with closing(self._connect()) as connection:
-            connection.execute("PRAGMA journal_mode=WAL")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1, 2):
                 raise ApiError("invalid_version", "Unsupported workspace format")
@@ -73,6 +72,8 @@ class Workspace:
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             ).fetchone() is not None:
                 raise ApiError("invalid_version", "Unversioned workspace records require their original reader")
+            # Journal mode persists in the database; only change admitted formats.
+            connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript("""
                 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS objects(
