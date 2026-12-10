@@ -40,6 +40,11 @@ _BATCH = {"type": "object", "required": ["changes", "cursor", "reset"],
           "properties": {"changes": {"type": "array", "maxItems": MAX_BATCH,
                                       "items": _HINT},
                          "cursor": _STRING, "reset": {"type": "boolean"}}}
+_CHANGES_REQUEST = {"type": "object", "required": ["cursor", "limit"],
+                    "additionalProperties": False,
+                    "properties": {"cursor": {"anyOf": [{"type": "null"}, _STRING]},
+                                   "limit": {"type": "integer", "minimum": 1,
+                                             "maximum": MAX_BATCH}}}
 STATE_SCHEMA = {
     "type": "object", "required": ["version", "cursor", "observed", "commands"],
     "additionalProperties": False,
@@ -125,6 +130,24 @@ def select(batch, selector):
         raise ApiError("size_limit", "Event batch exceeds the pure selection byte bound")
     return detached({**batch, "changes": [event for event in batch["changes"]
                      if _key(event["ref"]) in refs and event["kind"] in kinds]})
+
+
+def changes(runtime, request):
+    """Read one bounded hint page; the caller alone owns cursor progression."""
+    _validate_selection(_CHANGES_REQUEST, request, "Changes requires exactly cursor and limit")
+    # JSON Schema also admits integral floats; this boundary requires Python int.
+    if type(request["limit"]) is not int:
+        raise ApiError("invalid_selection", "Change limit must be a built-in integer")
+    result = runtime.changes(request["cursor"], request["limit"])
+    if type(result) is dict and "error" in result:
+        validate_record("Failure", result, "invalid_result")
+        _require(result)
+    validate_schema(_BATCH, result, "invalid_result")
+    if len(result["changes"]) > request["limit"]:
+        raise ApiError("size_limit", "Change boundary exceeded the requested batch bound")
+    if len(encode(result)) > 262144:
+        raise ApiError("size_limit", "Event batch exceeds the selection byte bound")
+    return detached(result)
 
 
 class _Budget:
@@ -304,7 +327,8 @@ def _tick(runtime, owner, selector, authorizations, budget):
 def event_definition(code, operation):
     """Declare ordinary leaves using a retained source/digest/installed artifact."""
     inputs = {"select": ["batch", "selector"], "match": ["event", "selector"],
-              "project": ["event", "fields"], "inspect": ["ref"], "tick": ["request"]}
+              "project": ["event", "fields"], "inspect": ["ref"],
+              "changes": ["request"], "tick": ["request"]}
     if operation not in inputs:
         raise ApiError("invalid_declaration", "Unknown event operation")
     code = detached(code)
@@ -316,13 +340,14 @@ def event_definition(code, operation):
               "type": detached(json_type)}
              for name in inputs[operation]]
     ports.append({"id": "value", "direction": "out", "mode": "value", "cardinality": "one", "type": detached(json_type)})
-    behavior = "read" if operation == "inspect" else "pure"
+    behavior = "read" if operation in ("inspect", "changes") else "pure"
     state = {"schema": {"type": "object", "additionalProperties": False}, "initial": {}}
-    effects = ["local_read"] if operation == "inspect" else []
+    effects = ["local_read"] if operation in ("inspect", "changes") else []
+    if operation in ("tick", "changes"):
+        ports.insert(0, {"id": "run", "direction": "in", "mode": "action", "cardinality": "one", "type": {"type": "null"}})
     if operation == "tick":
         behavior, effects = "explicit", ["local_read", "local_commit", "inference"]
         state = {"schema": detached(STATE_SCHEMA), "initial": initial_state()}
-        ports.insert(0, {"id": "run", "direction": "in", "mode": "action", "cardinality": "one", "type": {"type": "null"}})
     return {"ports": ports, "defaults": {}, "execution": {"behavior": behavior, "effects": effects},
             "state": state, "implementation": {"kind": "python", "code": code}}
 
@@ -356,6 +381,11 @@ def execute_project(context, inputs):
 def execute_inspect(context, inputs):
     _installed(context)
     return {"value": {"kind": "json", "value": _require(context.runtime.inspect(inputs["ref"]["value"]["value"]))}}
+
+
+def execute_changes(context, inputs):
+    return {"value": {"kind": "json", "value": _installed(context).changes(
+        context.runtime, inputs["request"]["value"]["value"])}}
 
 
 def execute_tick(context, inputs):

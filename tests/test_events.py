@@ -12,7 +12,7 @@ import pytest
 
 from plaina.api import ApiError, detached, encode, validate_record
 from plaina import events
-from plaina.runtime import open_workspace
+from plaina.runtime import Context, open_workspace
 
 
 OWNER = {"workspace": "w", "object": "trigger"}
@@ -647,3 +647,302 @@ def test_fresh_process_crash_after_real_sink_write_leaves_pending_and_no_replay(
                              bounds={"milliseconds": 30000})
         assert result["commands"][0]["status"] == "pending"
         assert (tmp_path / "output.txt").read_text(encoding="utf-8") == "before crash\n"
+
+
+def database_records(runtime):
+    """Independent persisted-record witness, including receipts and revisions."""
+    with runtime.workspace.read() as connection:
+        tables = [row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+        return {table: sorted(tuple(row) for row in connection.execute(f'SELECT * FROM "{table}"'))
+                for table in tables}
+
+
+class CountChanges:
+    """Observe calls to the real boundary; optionally corrupt its returned value."""
+
+    def __init__(self, runtime, transform=lambda value: value):
+        self.original = runtime.changes
+        self.calls = []
+        self.results = []
+        self.transform = transform
+        runtime.changes = self
+
+    def __call__(self, cursor, limit):
+        self.calls.append((cursor, limit))
+        result = self.transform(self.original(cursor, limit))
+        self.results.append(detached(result))
+        return result
+
+
+def place_changes(runtime, example, nodes, request):
+    """Reuse the actual FileStore capture to publish/place Changes and Select."""
+    root = runtime.inspect(nodes["text"])["body"]["owner"]
+    select_ref = runtime.inspect(nodes["select"])["body"]["definition"]
+    select_body = runtime.inspect(select_ref["ref"])["body"]
+    code = select_body["implementation"]["code"]
+    retained = runtime.read({"kind": "capture", "capture": code["source"]})
+    assert retained["value"]["value"].encode("utf-8") == Path(events.__file__).read_bytes()
+    before = database_records(runtime)
+    body = events.event_definition(code, "changes")
+    assert database_records(runtime) == before
+    assert body["execution"] == {"behavior": "read", "effects": ["local_read"]}
+    assert body["state"] == {"schema": {"type": "object", "additionalProperties": False}, "initial": {}}
+    assert [(p["id"], p["direction"], p["mode"], p["cardinality"]) for p in body["ports"]] == [
+        ("run", "in", "action", "one"), ("request", "in", "value", "one"),
+        ("value", "out", "value", "one")]
+    assert body["defaults"] == {}
+    assert body["implementation"]["code"]["entrypoint"] == "execute_changes"
+    assert body["ports"][-1]["type"] == select_body["ports"][0]["type"]
+    ref = example.accepted(runtime, "changes-definition", "definition.put", {"body": body})["definition"]
+    tick_state = runtime.read({"kind": "state_current", "instance": nodes["tick"]})
+    refs = example.accepted(runtime, "changes-place", "graph.edit", {"composition": root,
+        "expected_revision": runtime.inspect(root)["body"]["graph_revision"], "edits": [
+            {"kind": "add", "child": {"key": "changes", "definition": {
+                "ref": ref, "revision": runtime.inspect(ref)["revision"]}, "settings": {
+                    "request": {"kind": "json", "value": request}}}},
+            {"kind": "add", "child": {"key": "change_select", "definition": select_ref,
+                "settings": {"selector": {"kind": "json", "value": {
+                    "refs": [nodes["text"]], "kinds": ["state"]}}}}},
+            {"kind": "connect", "binding": {"source": {"child": "changes", "port": "value"},
+                "target": {"child": "change_select", "port": "batch"}, "order": 0, "read": "current"}}]})
+    assert runtime.read({"kind": "state_current", "instance": nodes["tick"]}) == tick_state
+    assert database_records(runtime)["executions"] == before["executions"] == []
+    return {**nodes, "changes": refs["changes"], "change_select": refs["change_select"]}
+
+
+def read_changes(runtime, nodes, request):
+    definition = runtime.inspect(nodes["changes"])["body"]["definition"]
+    return events.execute_changes(Context(runtime, nodes["changes"], None, definition), {
+        "request": {"value": {"kind": "json", "value": request}, "sources": []}})["value"]["value"]
+
+
+def test_changes_to_select_observes_exact_revisions_without_commits_or_delivery(tmp_path, example):
+    sink = tmp_path / "output.txt"
+    sink.write_bytes(b"sink sentinel\n")
+    with open_workspace(tmp_path) as runtime:
+        nodes = example.setup(runtime, sink)
+        cursor = runtime.inspect(nodes["text"])["cursor"]
+        request = {"cursor": cursor, "limit": 64}
+        nodes = place_changes(runtime, example, nodes, request)
+        expected = []
+        for identity, value in [("first-edit", "alpha"), ("second-edit", "beta")]:
+            edit_text(runtime, example, nodes, identity, value)
+            expected.append({"ref": nodes["text"], "revision": runtime.inspect(nodes["text"])["body"]["state_revision"],
+                             "kind": "state", "command_id": identity})
+        before = database_records(runtime)
+        state = runtime.read({"kind": "state_current", "instance": nodes["tick"]})
+        counter = CountChanges(runtime)
+        for _ in range(3):
+            result = runtime.evaluate({"node": nodes["change_select"], "port": "value"})
+            validate_record("Observation", result)
+            assert result["value"] == {"kind": "json", "value": {
+                "changes": expected, "cursor": runtime.inspect(nodes["text"])["cursor"], "reset": False}}
+        assert counter.calls == [(cursor, 64)] * 3
+        assert database_records(runtime) == before
+        assert runtime.read({"kind": "state_current", "instance": nodes["tick"]}) == state
+        assert sink.read_bytes() == b"sink sentinel\n"
+
+
+def test_changes_pages_resets_and_cursor_reuse_keep_caller_ownership(tmp_path, example):
+    sink = tmp_path / "output.txt"
+    sink.write_bytes(b"sink sentinel\n")
+    with open_workspace(tmp_path) as runtime:
+        nodes = place_changes(runtime, example, example.setup(runtime, sink), {"cursor": None, "limit": 64})
+        root = runtime.inspect(nodes["text"])["body"]["owner"]
+        start = runtime.inspect(root)["cursor"]
+        for index in range(3):
+            edit_text(runtime, example, nodes, f"page-edit-{index}", str(index))
+        added = example.accepted(runtime, "page-graph", "graph.edit", {"composition": root,
+            "expected_revision": runtime.inspect(root)["body"]["graph_revision"], "edits": [{"kind": "add", "child": {
+                "key": "page_text", "definition": runtime.inspect(nodes["text"])["body"]["definition"],
+                "settings": {}, "initial_state": {"text": "graph draft"}}}]})["page_text"]
+        before = database_records(runtime)
+        rows = [row for row in before["events"] if row[0] > int(start.rsplit(":", 1)[1])]
+        expected = [{"ref": {"workspace": root["workspace"], "object": row[1]}, "revision": row[2],
+                     "kind": row[3], "command_id": row[4]} for row in rows]
+        assert [h["command_id"] for h in expected[:3]] == [f"page-edit-{i}" for i in range(3)]
+        assert {h["kind"] for h in expected[3:]} == {"definition", "graph", "instance", "state"}
+        assert {"ref": added, "revision": runtime.inspect(added)["body"]["state_revision"],
+                "kind": "state", "command_id": "page-graph"} in expected
+        assert {"ref": root, "revision": runtime.inspect(root)["body"]["graph_revision"],
+                "kind": "graph", "command_id": "page-graph"} in expected
+        counter = CountChanges(runtime)
+        cursor, collected = start, []
+        while True:
+            page = read_changes(runtime, nodes, {"cursor": cursor, "limit": 2})
+            assert page["reset"] is False
+            assert len(page["changes"]) <= 2
+            if not page["changes"]:
+                assert page["cursor"] == cursor
+                break
+            collected.extend(page["changes"])
+            cursor = page["cursor"]
+        assert collected == expected
+        first = read_changes(runtime, nodes, {"cursor": start, "limit": 2})
+        assert first["changes"] == expected[:2]
+        assert read_changes(runtime, nodes, {"cursor": start, "limit": 2}) == first
+        initial = read_changes(runtime, nodes, {"cursor": None, "limit": 1})
+        row = before["events"][0]
+        assert initial["changes"] == [{"ref": {"workspace": root["workspace"], "object": row[1]},
+            "revision": row[2], "kind": row[3], "command_id": row[4]}]
+        for invalid_cursor in ("foreign:1", "malformed", root["workspace"] + ":9999999999999999999",
+                               root["workspace"] + ":²", root["workspace"] + ":-1", "x" * 256):
+            assert read_changes(runtime, nodes, {"cursor": invalid_cursor, "limit": 2}) == {
+                "changes": [], "cursor": cursor, "reset": True}
+        assert len(counter.calls) == (len(expected) + 1) // 2 + 1 + 2 + 1 + 6
+        assert database_records(runtime) == before
+        assert sink.read_bytes() == b"sink sentinel\n"
+
+
+@pytest.mark.parametrize("selection_request", [None, [], "request", {}, {"limit": 1}, {"cursor": None},
+    {"cursor": None, "limit": 1, "extra": True},
+    *[{"cursor": cursor, "limit": 1} for cursor in (False, 0, [], {}, "", "x" * 257, "x" * 262144)],
+    *[{"cursor": None, "limit": limit} for limit in (False, True, None, 0, -1, 65, 1.0, 1.5, "1")]],
+    ids=[f"invalid-{i}" for i in range(23)])
+def test_changes_invalid_requests_never_call_boundary(tmp_path, example, selection_request):
+    sink = tmp_path / "output.txt"
+    sink.write_bytes(b"sink sentinel\n")
+    with open_workspace(tmp_path) as runtime:
+        nodes = place_changes(runtime, example, example.setup(runtime, sink), selection_request)
+        before = database_records(runtime)
+        counter = CountChanges(runtime)
+        failure = runtime.evaluate({"node": nodes["changes"], "port": "value"})
+        validate_record("Failure", failure)
+        assert failure["error"]["code"] in ("invalid_selection", "size_limit")
+        assert counter.calls == []
+        assert database_records(runtime) == before
+        assert sink.read_bytes() == b"sink sentinel\n"
+
+
+@pytest.mark.parametrize("response,code", [(None, "invalid_result"), ([], "invalid_result"),
+    ({}, "invalid_result"), ({**batch(), "extra": True}, "invalid_result"),
+    ({**batch(), "reset": "false"}, "invalid_result"),
+    ({**batch(), "cursor": ""}, "invalid_result"),
+    (batch({"ref": SOURCE}), "invalid_result"),
+    (batch(*[hint()] * 65), "invalid_result"),
+    (batch({**hint(), "command_id": 1}), "invalid_result"),
+    (batch(hint(), hint(), hint()), "size_limit"),
+    (batch({**hint(), "command_id": "x" * 262144}), "size_limit"),
+    ({"error": ApiError("conflict", "Boundary unavailable").error}, "conflict"),
+    ({"error": None}, "invalid_result")])
+def test_changes_boundary_failures_stay_visible(tmp_path, example, response, code):
+    sink = tmp_path / "output.txt"
+    with open_workspace(tmp_path) as runtime:
+        nodes = place_changes(runtime, example, example.setup(runtime, sink), {"cursor": None, "limit": 2})
+        before = database_records(runtime)
+        counter = CountChanges(runtime, lambda real: response)
+        failure = runtime.evaluate({"node": nodes["changes"], "port": "value"})
+        validate_record("Failure", failure)
+        assert failure["error"]["code"] == code
+        assert counter.calls == [(None, 2)]
+        assert database_records(runtime) == before
+        assert not sink.exists()
+
+
+def test_changes_preserves_duplicate_order_nullable_ids_and_reset_hints(tmp_path, example):
+    sink = tmp_path / "output.txt"
+    with open_workspace(tmp_path) as runtime:
+        nodes = example.setup(runtime, sink)
+        cursor = runtime.inspect(nodes["text"])["cursor"]
+        nodes = place_changes(runtime, example, nodes, {"cursor": cursor, "limit": 64})
+        recovery = {**hint(ref=nodes["text"]), "command_id": None}
+        older = hint("older", ref=nodes["text"])
+        raw = batch(recovery, older, recovery, reset=True)
+        counter = CountChanges(runtime, lambda real: detached(raw))
+        inspected = []
+        original_inspect = runtime.inspect
+
+        def inspect(ref):
+            inspected.append(ref)
+            return original_inspect(ref)
+
+        runtime.inspect = inspect
+        result = runtime.evaluate({"node": nodes["change_select"], "port": "value"})
+        assert result["value"] == {"kind": "json", "value": raw}
+        assert counter.calls == [(cursor, 64)]
+        assert nodes["text"] not in inspected
+        result["value"]["value"]["changes"].clear()
+        assert counter.results == [raw]
+        assert not sink.exists()
+
+
+def test_changes_rejects_installed_source_mismatch_before_read(tmp_path, example):
+    with open_workspace(tmp_path) as runtime:
+        nodes = example.setup(runtime, tmp_path / "output.txt")
+        root = runtime.inspect(nodes["text"])["body"]["owner"]
+        source = Path(events.__file__).read_text(encoding="utf-8") + "\n# Modified retained source\n"
+        file = example.accepted(runtime, "modified-file", "file.create", {"owner": root,
+            "relative_path": "modified-events.py", "content": source, "encoding": "utf-8", "immutable": True})["file"]
+        capture = example.accepted(runtime, "modified-capture", "source.capture", {"file": file})["capture"]
+        body = events.event_definition({"source": capture, "sha256": hashlib.sha256(source.encode()).hexdigest(),
+            "entrypoint": "execute_changes", "artifact_sha256": runtime.describe()["artifact_sha256"]}, "changes")
+        ref = example.accepted(runtime, "modified-definition", "definition.put", {"body": body})["definition"]
+        refs = example.accepted(runtime, "modified-place", "graph.edit", {"composition": root,
+            "expected_revision": runtime.inspect(root)["body"]["graph_revision"], "edits": [{"kind": "add", "child": {
+                "key": "changes", "definition": {"ref": ref, "revision": runtime.inspect(ref)["revision"]},
+                "settings": {"request": {"kind": "json", "value": {"cursor": None, "limit": 1}}}}}]})
+        counter = CountChanges(runtime)
+        before = database_records(runtime)
+        failure = runtime.evaluate({"node": refs["changes"], "port": "value"})
+        validate_record("Failure", failure)
+        assert failure["error"]["code"] == "integrity_error"
+        assert counter.calls == []
+        assert database_records(runtime) == before
+
+
+def test_explicit_changes_retains_original_batch_across_edit_reopen_and_replay(tmp_path, example):
+    sink = tmp_path / "output.txt"
+    sink.write_bytes(b"sink sentinel\n")
+    with open_workspace(tmp_path) as runtime:
+        nodes = place_changes(runtime, example, example.setup(runtime, sink), {"cursor": None, "limit": 64})
+        start = runtime.inspect(nodes["text"])["cursor"]
+        edit_text(runtime, example, nodes, "captured-edit", "original")
+        original_revision = runtime.inspect(nodes["text"])["body"]["state_revision"]
+        command = {"id": "capture-changes", "op": "execution.submit", "args": {
+            "target": {"node": nodes["changes"], "port": "run"},
+            "expected_definition": runtime.inspect(nodes["changes"])["body"]["definition"]["revision"],
+            "inputs": {"request": {"kind": "json", "value": {"cursor": start, "limit": 64}}}, "parent": None}}
+        state = runtime.read({"kind": "state_current", "instance": nodes["tick"]})
+        counter = CountChanges(runtime)
+        receipt = runtime.invoke(command)
+        assert receipt["error"] is None
+        execution = receipt["refs"]["execution"]
+        terminal = runtime.inspect(execution)["body"]
+        assert terminal["status"] == "succeeded", terminal
+        terminal_revision = runtime.inspect(execution)["revision"]
+        saved = runtime.read({"kind": "execution_output", "execution": execution, "port": "value"})
+        raw = saved["value"]["value"]
+        assert raw == counter.results[0]
+        assert raw["changes"][0] == {"ref": nodes["text"], "revision": original_revision,
+            "kind": "state", "command_id": "captured-edit"}
+        # The explicit reader records closure/accepted/running before it observes.
+        own = raw["changes"][1:]
+        assert [h["kind"] for h in own] == ["closure", "execution", "execution"]
+        assert all(h["command_id"] == "capture-changes" for h in own)
+        assert [h["ref"] for h in own[1:]] == [execution, execution]
+        assert own[1]["revision"] != own[2]["revision"]
+        edit_text(runtime, example, nodes, "later-edit", "later")
+        later_revision = runtime.inspect(nodes["text"])["body"]["state_revision"]
+        before = database_records(runtime)
+        assert runtime.invoke(command) == receipt
+        assert counter.calls == [(start, 64)]
+        assert runtime.read({"kind": "execution_output", "execution": execution, "port": "value"}) == saved
+        assert database_records(runtime) == before
+        assert runtime.read({"kind": "state_current", "instance": nodes["tick"]}) == state
+    with open_workspace(tmp_path) as runtime:
+        before = database_records(runtime)
+        counter = CountChanges(runtime)
+        assert runtime.invoke(command) == receipt
+        assert counter.calls == []
+        assert runtime.read({"kind": "execution_output", "execution": execution, "port": "value"}) == saved
+        fresh = read_changes(runtime, nodes, {"cursor": raw["cursor"], "limit": 64})
+        assert fresh["changes"] == [
+            {"ref": execution, "revision": terminal_revision,
+             "kind": "execution", "command_id": "capture-changes"},
+            {"ref": nodes["text"], "revision": later_revision, "kind": "state", "command_id": "later-edit"}]
+        assert counter.calls == [(raw["cursor"], 64)]
+        assert len(before["executions"]) == 1
+        assert database_records(runtime) == before
+        assert runtime.read({"kind": "state_current", "instance": nodes["tick"]}) == state
+        assert sink.read_bytes() == b"sink sentinel\n"
