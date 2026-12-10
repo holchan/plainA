@@ -275,6 +275,27 @@ const titleField = '.wb-toolbar label input[type="text"]';
 const noCalls = {load:[],save:[],run:[],reconcile:[]};
 async function addText() { await replace('.wb-palette input', 'Text'); await key('Enter'); }
 
+async function workspaceStyles() {
+  await cdp.evaluate(`Promise.all(${JSON.stringify(['workbench',...components])}.map(name=>new Promise((resolve,reject)=>{
+    const link=document.createElement('link'); link.rel='stylesheet'; link.href='/'+name+'.css';
+    link.onload=resolve; link.onerror=()=>reject(Error('Missing stylesheet '+name)); document.head.append(link);
+  })))`);
+}
+
+async function observeRunIdentities() {
+  await cdp.evaluate(`window.runIdentities=[]; window.nativeRunUUID=crypto.randomUUID;
+    crypto.randomUUID=function(...args) {
+      const value=Reflect.apply(nativeRunUUID,this,args); runIdentities.push(value); return value;
+    }; window.observedRunUUID=crypto.randomUUID;`);
+}
+
+async function keyboardRun(scope='#host') {
+  // Save is immediately before Run in the native tab order. No DOM key events.
+  await button('Save',scope); await key('Tab');
+  assert.equal(await cdp.evaluate(`document.activeElement===document.querySelector(${JSON.stringify(scope)}).querySelector('.wb-toolbar button:nth-child(3)')`),true);
+  await key('Enter');
+}
+
 // Authored independently of the example state, canvas projections and callback data.
 function metadataWorkspace() {
   return {
@@ -316,10 +337,7 @@ function metadataWorkspace() {
 
 if (!canvasFixture) test('real canvas: movement, wiring, deletion, storage and Run preserve complete authored metadata', async () => {
   // Geometry needs the same styles as the shipped page, not an unstyled DOM stand-in.
-  await cdp.evaluate(`Promise.all(${JSON.stringify(['workbench',...components])}.map(name=>new Promise((resolve,reject)=>{
-    const link=document.createElement('link'); link.rel='stylesheet'; link.href='/'+name+'.css';
-    link.onload=resolve; link.onerror=()=>reject(Error('Missing stylesheet '+name)); document.head.append(link);
-  })))`);
+  await workspaceStyles();
   const authored=metadataWorkspace(), expected=metadataWorkspace();
   await cdp.evaluate(`view.destroy(); window.authored=${JSON.stringify(authored)};
     window.local=api.createLocalAdapter(localStorage,'metadata-workspace');
@@ -825,24 +843,183 @@ if (canvasFixture) for (const operation of ['save', 'load']) test(`contract fixt
   await settle('run',{status:'rejected'});
 });
 
-test(`${mode}: unknown run outcomes fence duplicates until an explicit reconciliation`, async () => {
+test(`${mode}: Run identities distinguish identical mounts, remounts and loaded browser snapshots`, async () => {
+  await workspaceStyles(); await observeRunIdentities();
+  const authored=metadataWorkspace();
+  await cdp.evaluate(`view.destroy(); window.authored=${JSON.stringify(authored)};
+    window.local=api.createLocalAdapter(localStorage,'correlation-workspace');
+    window.receiver={byId:new Map(),admissions:[],replays:0,conflicts:0,
+      receive(request) {
+        const captured=structuredClone(request), previous=this.byId.get(captured.id);
+        if(previous) {
+          if(JSON.stringify(previous)===JSON.stringify(captured)) {this.replays++; return {status:'accepted'};}
+          this.conflicts++; return {status:'rejected',message:'Conflicting request identity'};
+        }
+        this.byId.set(captured.id,captured); this.admissions.push(structuredClone(captured));
+        return {status:'accepted'};
+      }};
+    window.sharedAdapter={
+      load() {calls.load.push(true); return local.load();},
+      save(state) {calls.save.push(structuredClone(state)); return local.save(state);},
+      run(request) {calls.run.push(structuredClone(request)); return receiver.receive(request);},
+      reconcile(request) {calls.reconcile.push(structuredClone(request)); return {status:'unknown'};}
+    };
+    window.view=api.mountWorkspace({container:document.querySelector('#host'),state:authored,adapter:sharedAdapter});
+    window.otherHost=document.createElement('div'); otherHost.id='other-host'; document.body.append(otherHost);
+    window.other=api.mountWorkspace({container:otherHost,state:authored,adapter:sharedAdapter});`);
+
+  for(const [scope,handle] of [['#host','view'],['#other-host','other']]) {
+    await button('New graph',scope);
+    for(const name of ['Source','Review']) {await replace(scope+' .wb-palette input',name); await key('Enter');}
+    await button('Connect',scope);
+    assert.deepEqual(await cdp.evaluate(`${handle}.getState().pages.at(-1)`),{
+      id:'graph-1',selectedId:'node-3',graph:{nodes:[
+        {id:'node-2',definitionId:'authored-source',label:'Source',x:80,y:80,inputs:{},ports:[{id:'out',label:'Value',direction:'out'}]},
+        {id:'node-3',definitionId:'authored-sink',label:'Review',x:180,y:80,inputs:{},ports:[{id:'in',label:'Input',direction:'in'},{id:'alternate',label:'Alternate',direction:'in'}]},
+      ],edges:[{id:'edge-4',source:{node:'node-2',port:'out'},target:{node:'node-3',port:'in'}}]},
+    },'New graph, add and connect retain presentation ID allocation');
+    await cdp.evaluate(`${handle}.setState(authored)`);
+  }
+  assert.deepEqual(await cdp.evaluate('[calls,receiver.admissions,runIdentities,localStorage.length]'),[noCalls,[],[],0],
+    'Presentation edits allocate no Run identities and reach no receiver');
+
+  const submitPair = async count => {
+    await button('Run graph','#host');
+    await keyboardRun('#other-host');
+    const requests=await cdp.evaluate('calls.run');
+    assert.equal(requests.length,count);
+    for(const request of requests) assert.deepEqual(request,{
+      id:request.id,pageId:'review',ids:['source','sink','branch'],graph:authored.pages[0].graph,
+    },'Every request captures the independently authored page, node order and full graph');
+    assert.equal(new Set(requests.map(request=>request.id)).size,count,'Every deliberate Run has a distinct identity');
+    assert.deepEqual(await cdp.evaluate('runIdentities'),requests.map(request=>request.id),'Run IDs are unchanged native cryptographic output');
+    for(const request of requests) assert.match(request.id,/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.deepEqual(await cdp.evaluate('[receiver.byId.size,receiver.admissions,receiver.replays,receiver.conflicts,calls.reconcile]'),
+      [count,requests,0,0,[]],'The shared receiver admits each submission once without replay or conflict');
+    assert.deepEqual(await cdp.evaluate('[authored,view.getState(),other.getState()]'),[authored,authored,authored],
+      'Both mounts and the caller snapshot retain all authored values');
+    assert.deepEqual(JSON.parse(await cdp.evaluate("localStorage.getItem('correlation-workspace')")),authored,
+      'The saved browser snapshot contains authored state without Run identity or admission records');
+  };
+  await submitPair(2);
+  await button('New graph','#other-host');
+  assert.equal(await cdp.evaluate('other.getState().tabs.activeId'),'graph-5','Run does not consume the presentation counter');
+  await cdp.evaluate(`other.setState(authored); view.destroy();
+    window.view=api.mountWorkspace({container:document.querySelector('#host'),state:authored,adapter:sharedAdapter});`);
+  assert.deepEqual(await cdp.evaluate('[calls.run.length,receiver.admissions.length,runIdentities.length]'),[2,2,2],'Remounting submits nothing');
+  await submitPair(4);
+
+  for(const scope of ['#host','#other-host']) {
+    await replace(scope+' .wb-inspector [name=label]','Unsaved branch edit'); await button('Apply changes',scope+' .wb-inspector');
+    await button('Load',scope);
+  }
+  assert.deepEqual(await cdp.evaluate('[calls.load.length,calls.run.length,runIdentities.length]'),[2,4,4],'Explicit Load submits nothing');
+  await submitPair(6);
+  // Probe the receiver oracle independently of browser Run and adapter call counts.
+  assert.deepEqual(await cdp.evaluate(`(()=>{
+    const replay=receiver.receive(structuredClone(calls.run[0]));
+    const conflict=structuredClone(calls.run[0]); conflict.graph.nodes[0].inputs.text='Different payload';
+    const refused=receiver.receive(conflict);
+    return [replay.status,refused.status,receiver.replays,receiver.conflicts,receiver.byId.size,calls.run.length,runIdentities.length];
+  })()`),['accepted','rejected',1,1,6,6,6],'The receiver distinguishes equal-ID replay from conflicting reuse');
+  assert.deepEqual(await cdp.evaluate('[fetchCalls,view.getState().executions,other.getState().executions]'),[[],[],[]]);
+  await cdp.evaluate('other.destroy()');
+});
+
+test(`${mode}: secure Run identity refusal is local, sanitized and recoverable on the same mount`, async () => {
+  await workspaceStyles(); await observeRunIdentities();
+  const before=await cdp.evaluate('view.getState()');
+  for(const fault of ['unavailable','throws']) {
+    await cdp.evaluate(fault==='unavailable' ? 'crypto.randomUUID=undefined' :
+      `crypto.randomUUID=()=>{throw new DOMException('Private identity failure '+JSON.stringify(original),'OperationError')}`);
+    await button('Run graph');
+    assert.match(await status(),/Run not submitted.*secure.*HTTPS or localhost.*Run again/i);
+    assert.doesNotMatch(await status(),/unknown|Private|OperationError|notes-text|Describe the next release/);
+    assert.deepEqual(await cdp.evaluate('[calls,runIdentities,localStorage.length,view.getState()]'),[noCalls,[],0,before],
+      'A native identity boundary failure reaches no adapter and writes no workspace or execution row');
+    assert.deepEqual(await cdp.evaluate(`['Load','Save','Run graph','Check run outcome'].map(text=>{
+      const node=[...document.querySelectorAll('.wb-toolbar button')].find(node=>node.textContent===text);
+      return [node.disabled,node.hidden];})`),[[false,false],[false,false],[false,false],[false,true]],
+      'Local refusal creates no pending or unknown-outcome fence');
+  }
+  await replace('.wb-inspector [name=label]','Still editable after refusal'); await button('Apply changes','.wb-inspector');
+  const edited=structuredClone(before); edited.pages[0].graph.nodes[0].label='Still editable after refusal';
+  assert.deepEqual(await cdp.evaluate('view.getState()'),edited);
+  await cdp.evaluate('crypto.randomUUID=observedRunUUID');
+  assert.deepEqual(await cdp.evaluate('[calls.run,runIdentities]'),[[],[]],'Removing the fault does not automatically resend');
   await button('Run graph');
-  await cdp.evaluate(`calls.run[0].graph.nodes[0].inputs.text='Adapter mutation'; receipts.run.reject(Error('transport lost'));`);
+  const identities=await cdp.evaluate('runIdentities'); assert.equal(identities.length,1);
+  assert.deepEqual(await cdp.evaluate('calls.run'),[{id:identities[0],pageId:'notes',ids:['notes-text','notes-display'],graph:edited.pages[0].graph}]);
+  await settle('run',{status:'accepted'});
+  assert.match(await status(),/Run accepted/);
+  assert.deepEqual(await cdp.evaluate('[calls.reconcile,view.getState().executions,localStorage.length,original]'),[[],[],0,before]);
+});
+
+test(`${mode}: unknown run outcomes preserve the captured identity across repeated explicit reconciliation`, async () => {
+  await workspaceStyles(); await observeRunIdentities();
+  const authored=metadataWorkspace();
+  await cdp.evaluate(`window.authored=${JSON.stringify(authored)}; view.setState(authored)`);
+  await button('Load'); await cdp.evaluate("receipts.load.reject(Error('Private load diagnostic'))");
+  assert.match(await status(),/Load failed/);
+  assert.deepEqual(await cdp.evaluate('view.getState()'),authored);
+  await button('Run graph');
+  const captured=await cdp.evaluate('calls.run[0]');
+  assert.deepEqual(captured,{id:captured.id,pageId:'review',ids:['source','sink','branch'],graph:authored.pages[0].graph});
+  assert.deepEqual(await cdp.evaluate('runIdentities'),[captured.id]);
+  await button('Run graph'); await button(canvasFixture?'Run selection':'Run','.wb-canvas'); await button('Load'); await button('Save');
+  assert.deepEqual(await cdp.evaluate('[calls.run.length,calls.load.length,calls.save.length]'),[1,1,0],'Pending acknowledgement fences further submissions and persistence');
+  await replace('.wb-inspector [name=label]','Edited during pending acknowledgement'); await button('Apply changes','.wb-inspector');
+  await cdp.evaluate(`calls.run[0].id='Mutated run ID'; calls.run[0].pageId='Mutated page'; calls.run[0].ids.length=0;
+    calls.run[0].graph.nodes[0].inputs.text='Adapter mutation'; calls.run[0].graph.edges.length=0;
+    receipts.run.reject(Error('transport lost'));`);
   assert.match(await status(),/outcome unknown/);
-  assert.equal(await cdp.evaluate('view.getState().pages[0].graph.nodes[0].inputs.text'),'Describe the next release.');
-  await button('Run graph');
-  assert.equal(await cdp.evaluate('calls.run.length'),1);
-  await button('Check run outcome');
-  assert.equal(await cdp.evaluate('calls.reconcile[0].id===calls.run[0].id'),true);
-  assert.equal(await cdp.evaluate('calls.reconcile[0].graph.nodes[0].inputs.text'),'Describe the next release.');
-  await settle('reconcile',{status:'accepted'});
+  const replacement=metadataWorkspace();
+  replacement.pages[0].id='later-page'; replacement.tabs={tabs:[{id:'later-page',title:'Later graph'}],activeId:'later-page'};
+  replacement.pages[0].graph.nodes[0].inputs.text='Authoritative later input';
+  await cdp.evaluate(`view.setState(${JSON.stringify(replacement)})`);
+  await replace('.wb-inspector [name=label]','Edited while unknown'); await button('Apply changes','.wb-inspector');
+  replacement.pages[0].graph.nodes[2].label='Edited while unknown';
+  assert.deepEqual(await cdp.evaluate('view.getState()'),replacement,'Authoritative replacement and local editing remain available');
+  await button('Run graph'); await button(canvasFixture?'Run selection':'Run','.wb-canvas'); await button('Load');
+  assert.deepEqual(await cdp.evaluate('[calls.run.length,calls.load.length,runIdentities.length]'),[1,1,1],'The unknown fence survives replacement and editing');
+  await button('Save'); await cdp.evaluate("receipts.save.reject(Error('Private save diagnostic'))");
+  assert.match(await status(),/Save failed/); assert.doesNotMatch(await status(),/Private/);
+  assert.deepEqual(await cdp.evaluate('calls.save'),[replacement]);
+
+  for(const [index,outcome] of ['unknown','throws','accepted'].entries()) {
+    await button('Check run outcome');
+    assert.deepEqual(await cdp.evaluate(`calls.reconcile[${index}]`),captured,'Every check receives the exact original captured request');
+    assert.equal(await cdp.evaluate(`calls.reconcile.slice(0,${index}).every(previous=>{
+      const next=calls.reconcile[${index}];
+      return previous!==next && previous.ids!==next.ids && previous.graph!==next.graph
+        && previous.graph.nodes!==next.graph.nodes && previous.graph.edges!==next.graph.edges;
+    })`),true,'Each reconciliation receives a fresh detached copy');
+    await button('Run graph'); await button(canvasFixture?'Run selection':'Run','.wb-canvas'); await button('Load'); await button('Save');
+    assert.deepEqual(await cdp.evaluate('[calls.run.length,calls.load.length,calls.save.length,runIdentities]'),[1,1,1,[captured.id]],
+      'Reconciliation and fenced actions allocate no identity and invoke no further Run');
+    await cdp.evaluate(`Object.assign(calls.reconcile[${index}],{id:'Mutated check ID',pageId:'Mutated page',ids:['Mutated node']});
+      calls.reconcile[${index}].graph.nodes[0].inputs.text='Mutated check graph'; calls.reconcile[${index}].graph.edges.length=0;`);
+    if(outcome==='throws') await cdp.evaluate("receipts.reconcile.reject(Error('Private reconciliation diagnostic'))");
+    else await settle('reconcile',{status:outcome});
+    if(outcome!=='accepted') {
+      assert.match(await status(),/unknown/);
+      assert.equal(await cdp.evaluate("document.querySelector('.wb-toolbar button:nth-child(3)').disabled"),true);
+    }
+  }
+  assert.deepEqual(await cdp.evaluate('[authored,view.getState()]'),[authored,replacement],'Receipts never rewrite authored data or caller snapshots');
   assert.equal(await cdp.evaluate('view.getState().executions.length'),0);
   await button('Run graph'); await settle('run',{ok:true});
+  const later=await cdp.evaluate('calls.run[1]');
+  assert.notEqual(later.id,captured.id);
+  assert.deepEqual(later,{id:later.id,pageId:'later-page',ids:['source','sink','branch'],graph:replacement.pages[0].graph},'A later deliberate Run captures current values with its own identity');
+  assert.deepEqual(await cdp.evaluate('runIdentities'),[captured.id,later.id]);
   assert.match(await status(),/outcome unknown/);
-  await button('Check run outcome'); await settle('reconcile',{status:'rejected'});
+  await button('Check run outcome');
+  assert.deepEqual(await cdp.evaluate('calls.reconcile[3]'),later);
+  await settle('reconcile',{status:'rejected'});
   await button('Run graph'); await settle('run',{status:'rejected',message:'Unsupported definition'});
   assert.match(await status(),/Run rejected.*Unsupported definition/);
-  assert.equal(await cdp.evaluate('calls.run.length'),3);
+  assert.deepEqual(await cdp.evaluate('[calls.run.length,new Set(runIdentities).size,calls.reconcile.length]'),[3,3,4]);
 });
 
 test(`${mode}: static index explicitly saves and loads browser storage and never invents run success`, async () => {

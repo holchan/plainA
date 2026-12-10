@@ -174,7 +174,12 @@ before changing selection, replacing the workspace or destroying the mount.
 - `run(request)` receives `{id, pageId, ids, graph}`. The graph and IDs are captured
   at the explicit Run action; later edits cannot modify that request. The toolbar
   runs every node in the active graph; canvas `onRun(ids)` passes its explicit
-  subset. Empty or unknown IDs never reach the adapter.
+  subset. Empty or unknown node IDs never reach the adapter. Each admitted Run
+  action generates a fresh opaque request ID using the mounted document window's
+  cryptographic `crypto.randomUUID()`. Request identity is independent of graph,
+  node and edge presentation IDs and prior editing actions. Identical workspaces
+  in separate mounts, remounts or explicit saved-snapshot loads receive distinct
+  IDs for separately requested Runs; reconciliation retains the original ID.
 - A run or reconciliation returns `{status:'accepted'|'rejected'|'unknown',
   message?:string, executions?:[...]}`. Acceptance establishes admission at the
   adapter's boundary, not execution completion. Messages render literally.
@@ -186,14 +191,27 @@ Only one Load, Save, Run or reconciliation awaits acknowledgement per mount.
 Editing stays available. A thrown/rejected run or malformed receipt means its
 outcome is unknown. The shell blocks another Run and workspace Load until an
 explicit **Check run outcome** obtains a definite accepted or rejected receipt.
-`reconcile(request)` receives the original captured request and ID. Without that
+`reconcile(request)` receives a fresh detached copy of the original captured
+request and ID on every check, without allocating another identity or invoking
+`run`. Adapter argument mutations, local edits, failed persistence and authoritative
+`setState` replacements cannot rewrite that capture. Without that
 callback the fence remains visible and the check control is disabled. No timeout
 or automatic retry guesses an outcome. Save remains available after an unknown
 run and never retries that run.
 
-Request IDs correlate attempts within a mount; they do not establish remote
-idempotency. The application owns durable admission, cross-mount admission,
-unresolved-outcome recovery after reload/disposal, deduplication, authorization,
+If secure identity generation is unavailable or throws, **Run not submitted**
+explains that a browser with cryptographic UUID support on HTTPS or localhost is
+required. The refusal calls no adapter, writes no admission or execution record
+and creates no unknown-outcome fence. Editing, Save and Load remain available.
+After restoring that browser capability, explicitly choose Run again; nothing is
+resent automatically. There is no counter, timestamp or reused-identity fallback,
+and native exception details or captured graph values are not shown in the error.
+
+Request IDs add correlation across mounts so a shared adapter can distinguish
+deliberate submissions from replay of one captured request. They do not establish
+remote idempotency or durable exactly-once delivery. The application still owns
+durable admission across mounts, unresolved-outcome recovery after reload/disposal,
+deduplication, authorization,
 validation, runtime binding, queue policy and cancellation. Definitions and graphs
 here are authored browser data; their names do not register backend operations.
 No archive, filesystem or native execution conformance is claimed by this shell.
@@ -221,6 +239,13 @@ and cleanup. Rename checks compare complete snapshots, literal tab/close labels,
 draft preservation, close/reopen history, pending persistence, mount isolation,
 form submissions and retained controls after disposal. It checks captured
 adapter arguments, retained state and visible DOM rather than claimed success.
+Run correlation checks use one ID-keyed test receiver shared by matching mounts,
+real pointer and Tab/Enter activation, remounts and browser-storage Load. They
+count unchanged native UUID output, compare complete captured requests and
+receiver admissions, and exercise repeated reconciliation with mutated arguments,
+editing and replacement while fenced. Injected secure-identity boundary failures
+check local refusal and a later explicit Run through the same mount. These local
+fixtures establish neither backend execution nor durable admission or recovery.
 An independently authored metadata-bearing graph also exercises native keyboard
 movement of a focused card, pointer dragging, connection selectors and incident
 node deletion. Complete expected snapshots check metadata, explicit storage

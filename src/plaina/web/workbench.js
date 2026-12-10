@@ -350,7 +350,16 @@ export function mountWorkspace({container, state = createExampleState(), adapter
     if (operation === 'run' && (viewFailed || !active() || !Array.isArray(ids) || !ids.length || ids.some(value => !active().graph.nodes.some(node => node.id === value)))) return;
     if (operation === 'reconcile' && (!unknown || typeof adapter.reconcile !== 'function')) return;
     const capturedRevision = revision;
-    const request = operation === 'run' ? {id: nextId('run'), pageId: active().id, ids: [...new Set(ids)], graph: clone(active().graph)} : null;
+    let request = null;
+    if (operation === 'run') {
+      let requestId;
+      try { requestId = doc.defaultView.crypto.randomUUID(); }
+      catch {
+        message('Run not submitted: secure identity generation is unavailable. Use a browser with cryptographic UUID support on HTTPS or localhost, then choose Run again.');
+        return;
+      }
+      request = {id: requestId, pageId: active().id, ids: [...new Set(ids)], graph: clone(active().graph)};
+    }
     pending = true; controls(); message(`${operation === 'run' ? 'Run submission' : operation} pending...`);
     try {
       if (operation === 'load') {
