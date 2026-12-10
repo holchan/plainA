@@ -1,6 +1,8 @@
 """Pure serialization and collection leaves for the ordinary Runtime ABI."""
 
-from plaina.api import ApiError, detached
+from functools import wraps
+
+from plaina.api import ApiError, detached, validate_record
 from plaina.serialization import (
     Limits,
     SerializationError,
@@ -32,6 +34,7 @@ def node_definition(code, operation):
 
     ``code`` is the Runtime Python code record, including source/digest/artifact.
     This function selects the entrypoint; definition.put verifies the capture.
+    Value evaluation stays pure; submitting ``run`` retains an occurrence.
     No registration, persistence or execution occurs here.
     """
     operations = {
@@ -54,6 +57,8 @@ def node_definition(code, operation):
         "ports": [{"id": key, "direction": "in", "type": schema,
                    "cardinality": cardinality, "mode": "value"}
                   for key, schema, cardinality in inputs] + [
+                      {"id": "run", "direction": "in", "type": {"type": "null"},
+                       "cardinality": "one", "mode": "action"},
                       {"id": "value", "direction": "out", "type": output,
                        "cardinality": "one", "mode": "value"}],
         "defaults": {},
@@ -79,21 +84,44 @@ def _json_output(value):
     return {"value": {"kind": "json", "value": value}}
 
 
+def _capture_errors(function):
+    @wraps(function)
+    def execute(context, inputs):
+        try:
+            return function(context, inputs)
+        except ApiError as error:
+            if context is None or context.execution is None:
+                raise
+            # Preview can report leaf-specific codes. Persisted executions use
+            # Runtime's closed Error vocabulary; keep the safe detail in message.
+            try:
+                validate_record("Error", error.error)
+            except ApiError:
+                raise ApiError("invalid_result",
+                               "Data transformation rejected: " + error.error["code"]) from None
+            raise
+    return execute
+
+
+@_capture_errors
 def execute_decode_json(context, inputs):
     return {"value": {"kind": "json", "value":
                       _codec(decode_json, inputs["input"]["value"]["value"])}}
 
 
+@_capture_errors
 def execute_encode_json(context, inputs):
     data = _codec(encode_json, inputs["input"]["value"]["value"])
     return {"value": {"kind": "text", "value": _codec(decode_text, data)}}
 
 
+@_capture_errors
 def execute_encode_text(context, inputs):
     data = _codec(encode_text, inputs["input"]["value"]["value"])
     return {"value": {"kind": "json", "value": list(data)}}
 
 
+@_capture_errors
 def execute_decode_text(context, inputs):
     octets = inputs["input"]["value"]["value"]
     # Port schemas enforce these constraints in Runtime; keep the conversion
@@ -106,6 +134,7 @@ def execute_decode_text(context, inputs):
     return {"value": {"kind": "text", "value": _codec(decode_text, bytes(octets))}}
 
 
+@_capture_errors
 def execute_select(context, inputs):
     value = inputs["input"]["value"]["value"]
     path = inputs["path"]["value"]["value"]
@@ -128,17 +157,20 @@ def execute_select(context, inputs):
     return _json_output(value)
 
 
+@_capture_errors
 def execute_object(context, inputs):
     key = inputs["key"]["value"]["value"]
     return _json_output({key: inputs["input"]["value"]["value"]})
 
 
+@_capture_errors
 def execute_collect(context, inputs):
     # A many input is one Observation containing ordered tagged Values, not an
     # untagged Python list or a list of Observations.
     return _json_output([item["value"] for item in inputs["items"]["value"]["value"]])
 
 
+@_capture_errors
 def execute_concat(context, inputs):
     result = []
     for item in inputs["items"]["value"]["value"]:
@@ -149,6 +181,7 @@ def execute_concat(context, inputs):
     return _json_output(result)
 
 
+@_capture_errors
 def execute_merge(context, inputs):
     result = {}
     for item in inputs["items"]["value"]["value"]:
