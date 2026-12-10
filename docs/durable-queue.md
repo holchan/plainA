@@ -67,6 +67,53 @@ restarts; the store checks regression against the affected attempt's last update
 and requires a retry claim's time to reach its persisted reconciliation time.
 It cannot detect every clock change. No clock runs inside the adapter.
 
+## Correct priority before the first claim
+
+`reprioritize(item_id, *, priority, expected_revision)` corrects the priority of
+an admitted item only while it is `queued` and its `attempts` list is empty:
+
+```python
+from fractions import Fraction
+
+snapshot = queue.snapshot()
+revision = queue.reprioritize("export-1", priority=Fraction(3, 2),
+                              expected_revision=snapshot.revision)
+```
+
+Use this before claiming `export-1`. The method returns the committed queue
+revision. A changed priority publishes once. An exactly numerically equal
+priority (including `1` and `Fraction(1, 1)`) returns the current revision without
+writing or consuming capacity, after validating identity, revision and editability.
+Only built-in `int` and `Fraction` values are accepted, under the same signed
+256-bit numerator and positive 256-bit denominator bounds as admission; booleans,
+floats, strings and numeric subclasses are refused with `invalid_number`.
+
+The edit preserves identity, payload, enqueue time, insertion sequence, attempts,
+other items and the next insertion sequence. It updates the current unclaimed
+ordering input used by a subsequent claim. After any attempt exists, that work's
+ordering inputs are immutable, even after explicit retry reconciliation returns
+it to `queued`. Leased, completed, failed, unknown and previously attempted queued
+items raise `item_not_editable`, including for equal-priority requests. A missing
+identity raises `missing_item`; malformed identities and revisions raise
+`invalid_identity` and `invalid_revision`. A mismatched queue revision raises
+`stale_revision`. Claim and edit share the writer transaction: competing changes
+with the same expected revision cannot both commit.
+
+Before publication, the replacement compact UTF-8 work record is measured against
+`max_record_bytes`; the aggregate cost replaces the old record's byte count with
+the new count and is checked against `max_payload_bytes`. Inclusive boundaries
+are permitted. `record_too_large`, `payload_budget` and storage refusals leave all
+records and the revision unchanged. The existing storage format is retained.
+
+After a lost edit acknowledgement, explicitly inspect a fresh `snapshot()` and
+the selected item's priority, state and attempts. If the intended priority is
+present, do not infer that the edit failed or enqueue another identity. If it is
+still different and the item remains unattempted and queued, decide whether to
+issue another edit using that snapshot's revision. A later claim may already have
+captured the committed priority; a stale revision is not evidence of a failed
+edit. Reprioritizing executes no work or callbacks. It provides no cancellation,
+payload editing, retry permission or scheduler integration.
+
 ## Lease, settlement and recovery
 
 Each attempt records a unique bearer `token`, `claimant`, `claimed_at`,
@@ -117,8 +164,8 @@ revision = queue.reconcile("export-1", expected_revision=revision,
 `resolution="completed"` or `"failed"` instead publishes the reconciled outcome.
 The adapter cannot verify the truth of external evidence. A reconciliation is
 recorded once per attempt, preserving the original observation and its evidence.
-Retry keeps the same item identity, payload, original ordering inputs and sequence,
-and a later claim appends a fresh attempt/token. Final reconciled outcomes cannot
+Retry keeps the same item identity, payload, sequence and ordering inputs captured
+at its first claim, and a later claim appends a fresh attempt/token. Final reconciled outcomes cannot
 be revised again. Closing does not release leases. A crash after an external effect
 but before settlement requires the same recovery inspection and reconciliation;
 reopening never replays work.
@@ -142,8 +189,9 @@ All limits are positive integers. Work record bytes are the compact, strict UTF-
 JSON encoding of `{"id":...,"payload":...,"priority":...,"queued_at":...}` in
 that field order. Integral rationals encode as integers; other rationals use
 `{"numerator":...,"denominator":...}`. Count both existing records and the entire
-new batch. Terminal items retain their identity and budget until the caller
-retires the whole store. There is no per-item deletion API; the finite retention
+new batch, or replace the selected record's cost when reprioritizing. Terminal
+items retain their identity and budget until the caller retires the whole store.
+There is no per-item deletion API; the finite retention
 budget provides explicit backpressure.
 
 Attempts and evidence have separate bounds and do not consume the work-record
@@ -178,8 +226,10 @@ wake, automatic retry, workspace autosave hook or callback execution.
 
 `QueueError.code` identifies failures without including record contents. Important
 codes include `invalid_record`, `invalid_identity`, `invalid_revision`,
+`invalid_number`,
 `duplicate_identity`, `record_too_large`, `item_budget`, `payload_budget`,
-`stale_revision`, `lease_conflict`, `lease_expired`, `lease_active`,
+`missing_item`, `item_not_editable`, `stale_revision`, `lease_conflict`,
+`lease_expired`, `lease_active`,
 `clock_regression`, `attempt_budget`, `unsupported_format`, `busy` and
 `storage_error`. Storage and serialization failures retain their exception cause.
 
@@ -197,3 +247,7 @@ transaction refusal and a child that calls `os._exit` after writing an independe
 effect file. They verify reopen identity/order/lease/evidence, atomic rejection,
 bounded admission, lease fencing and explicit reconciliation. They establish
 local queue behavior, not remote provider behavior or power-loss guarantees.
+Priority-edit tests also compare canonical rows through independent SQLite
+connections, exercise exact rational/Unicode byte boundaries and race a claim
+against an edit using two handles and a barrier. They retain attempted inputs and
+evidence through settlement, recovery, reopening and explicit retry reconciliation.

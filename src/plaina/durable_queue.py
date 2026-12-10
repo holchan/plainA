@@ -331,6 +331,28 @@ class DurableQueue:
             db.execute("UPDATE meta SET next_sequence=? WHERE singleton=1", (sequence + len(prepared),))
             return self._advance(db, revision)
 
+    def reprioritize(self, item_id: str, *, priority: int | Fraction,
+                     expected_revision: int) -> int:
+        """Correct ordering inputs only for queued work with no prior attempt."""
+        item_id = _identifier(item_id)
+        priority = _exact(priority, nonnegative=False)
+        with self._transaction(write=True) as db:
+            revision = self._revision(db, expected_revision)
+            row = db.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
+            item = self._item(row)
+            if item["state"] != "queued" or item["attempts"]:
+                raise QueueError("item_not_editable")
+            if priority == item["priority"]:
+                return revision
+            body = _encode({"id": item_id, "payload": item["payload"],
+                            "priority": _wire(priority), "queued_at": _wire(item["queued_at"])},
+                           self.limits.max_record_bytes)
+            size = db.execute("SELECT coalesce(sum(length(record)),0) FROM items").fetchone()[0]
+            if size - len(row["record"]) + len(body) > self.limits.max_payload_bytes:
+                raise QueueError("payload_budget")
+            db.execute("UPDATE items SET record=? WHERE id=?", (body, item_id))
+            return self._advance(db, revision)
+
     def _expiry(self, now: Fraction, lease_seconds: int | Fraction) -> Fraction:
         duration = _exact(lease_seconds)
         if not 0 < duration <= self.limits.max_lease_seconds:
