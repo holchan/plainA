@@ -1,0 +1,29 @@
+.plaina-canvas { position: relative; display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; overflow: hidden; background: #f7f8fa; color: #20252b; font: 14px system-ui, sans-serif; }
+.plaina-canvas-toolbar { display: flex; align-items: center; gap: 6px; min-height: 42px; padding: 6px 10px; border-bottom: 1px solid #d9dde3; background: #fff; z-index: 3; }
+.plaina-canvas-toolbar button { min-width: 32px; min-height: 30px; border: 1px solid #c8ced7; border-radius: 4px; background: #fff; color: inherit; cursor: pointer; }
+.plaina-canvas-toolbar button:hover, .plaina-canvas-toolbar button:focus-visible { background: #edf3ff; border-color: #4676c9; }
+.plaina-canvas-run { font-weight: 600; padding: 0 14px; background: #2563eb !important; border-color: #1d4ed8 !important; color: #fff !important; }
+.plaina-canvas-hint { margin-left: 8px; color: #697382; font-size: 12px; }
+.plaina-canvas-viewport { position: relative; flex: 1; min-height: 0; overflow: hidden; cursor: grab; outline: none; touch-action: none; background-color: #f7f8fa; background-image: radial-gradient(#d4d9e1 1px, transparent 1px); background-size: 20px 20px; }
+.plaina-canvas-viewport:active { cursor: grabbing; }
+.plaina-canvas-viewport:focus-visible { box-shadow: inset 0 0 0 2px #4676c9; }
+.plaina-canvas-scene { position: absolute; left: 0; top: 0; width: 1px; height: 1px; transform-origin: 0 0; }
+.plaina-canvas-edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+.plaina-canvas-edge { fill: none; stroke: #8190a5; stroke-width: 3; pointer-events: stroke; cursor: pointer; }
+.plaina-canvas-edge:hover, .plaina-canvas-edge:focus-visible, .plaina-canvas-edge.is-selected { stroke: #2563eb; stroke-width: 5; outline: none; }
+.plaina-canvas-preview { fill: none; stroke: #2563eb; stroke-width: 2; stroke-dasharray: 6 4; pointer-events: none; }
+.plaina-canvas-toolbar { flex-wrap: wrap; }
+.plaina-canvas-toolbar button:disabled { opacity: .5; cursor: default; }
+.plaina-canvas-status { min-height: 18px; padding: 3px 10px; font-size: 12px; background: #fff; }
+.plaina-canvas-node { position: absolute; width: 180px; min-height: 82px; box-sizing: border-box; border: 1px solid #b8c1cf; border-radius: 7px; background: #fff; box-shadow: 0 2px 7px #1720331f; cursor: grab; user-select: none; }
+.plaina-canvas-node:focus-visible, .plaina-canvas-node.is-selected { border-color: #2563eb; box-shadow: 0 0 0 2px #2563eb55, 0 2px 7px #1720331f; }
+.plaina-canvas-node:active { cursor: grabbing; }
+.plaina-canvas-node-title { margin: 0; padding: 9px 12px 7px; border-bottom: 1px solid #e7eaf0; font-size: 14px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plaina-canvas-ports { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; }
+.plaina-canvas-port { position: relative; display: block; width: 100%; padding: 2px 6px; border: 0; background: transparent; color: #4f5c6e; font: inherit; font-size: 12px; text-align: left; cursor: crosshair; }
+.plaina-canvas-port.in { padding-left: 14px; }
+.plaina-canvas-port.out { padding-right: 14px; text-align: right; }
+.plaina-canvas-port::before { content: ''; position: absolute; top: 50%; width: 9px; height: 9px; border: 2px solid #64748b; border-radius: 50%; background: #fff; transform: translateY(-50%); }
+.plaina-canvas-port.in::before { left: -6px; }
+.plaina-canvas-port.out::before { right: -6px; }
+.plaina-canvas-port:hover::before, .plaina-canvas-port:focus-visible::before, .plaina-canvas-port[aria-pressed="true"]::before { border-color: #2563eb; background: #dbeafe; }

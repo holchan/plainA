@@ -1,0 +1,490 @@
+import assert from 'node:assert/strict';
+import { after, afterEach, before, test } from 'node:test';
+import { createServer } from 'node:http';
+import { access, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
+
+const assets = process.env.PLAINA_COMPONENT_ASSETS || fileURLToPath(new URL('../../src/plaina/web/', import.meta.url));
+const scratch = resolve(process.env.PLAINA_TEST_TMPDIR || (process.platform === 'win32' ? 'C:/tmp' : tmpdir()));
+let server, browser, profile, cdp, origin, browserExited;
+const browserErrors = [];
+const unexpectedRequests = [];
+
+class CDP {
+  constructor(socket) { this.socket = socket; this.id = 0; this.pending = new Map(); socket.addEventListener('message', event => { const message = JSON.parse(event.data); if (message.method === 'Runtime.exceptionThrown') browserErrors.push(message.params.exceptionDetails.text); const pending = this.pending.get(message.id); if (!pending) return; this.pending.delete(message.id); message.error ? pending.reject(new Error(JSON.stringify(message.error))) : pending.resolve(message.result); }); }
+  call(method, params = {}) { const id = ++this.id; return new Promise((resolve, reject) => { const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`Timed out: ${method}`)); }, 8000); this.pending.set(id, { resolve: value => { clearTimeout(timer); resolve(value); }, reject: error => { clearTimeout(timer); reject(error); } }); this.socket.send(JSON.stringify({ id, method, params })); }); }
+  async evaluate(expression) { const result = await this.call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }); if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text); return result.result.value; }
+}
+const waitFor = async (fn) => { const end = Date.now() + 8000; while (Date.now() < end) { if (await fn()) return; await new Promise(resolve => setTimeout(resolve, 20)); } throw new Error('Browser condition timed out.'); };
+
+async function executable() {
+  const candidates = process.platform === 'win32' ? ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'] : ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'];
+  if (process.env.PLAINA_BROWSER) { await access(process.env.PLAINA_BROWSER); return process.env.PLAINA_BROWSER; }
+  for (const candidate of candidates) { try { await access(candidate); return candidate; } catch {} }
+  throw new Error('Headless browser prerequisite missing. Set PLAINA_BROWSER to a Chromium executable.');
+}
+
+before(async () => {
+  const source = await readFile(join(assets, 'canvas.js')); const css = await readFile(join(assets, 'canvas.css'));
+  server = createServer((request, response) => {
+    const files = {'/canvas.js': [source, 'text/javascript'], '/canvas.css': [css, 'text/css']};
+    if (files[request.url]) { response.writeHead(200, {'Content-Type': files[request.url][1]}); response.end(files[request.url][0]); }
+    else if (request.url === '/') {
+      response.writeHead(200, {'Content-Type': 'text/html'});
+      response.end('<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><link rel="stylesheet" href="/canvas.css"><style>body{margin:0}main{position:absolute;left:40px;top:30px;width:900px;height:700px}</style><main id="one"></main>');
+    } else { unexpectedRequests.push(request.url); response.writeHead(404).end(); }
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening'); origin = `http://127.0.0.1:${server.address().port}`;
+  await mkdir(scratch, {recursive: true});
+  profile = await mkdtemp(join(scratch, 'plaina-canvas-browser-'));
+  browser = spawn(await executable(), ['--headless=new', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { windowsHide: true, stdio: 'ignore' });
+  browserExited = once(browser, 'exit');
+  await waitFor(async () => { try { const port = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]; if (!/^\d+$/.test(port)) return false; const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json(); const socket = new WebSocket(pages.find(page => page.type === 'page').webSocketDebuggerUrl); await once(socket, 'open'); cdp = new CDP(socket); await cdp.call('Runtime.enable'); await cdp.call('Emulation.setDeviceMetricsOverride', {width: 1000, height: 800, deviceScaleFactor: 1, mobile: false}); return true; } catch { return false; } });
+});
+
+afterEach(() => { assert.deepEqual(browserErrors.splice(0), [], 'No uncaught browser errors'); assert.deepEqual(unexpectedRequests.splice(0), [], 'No implicit requests'); });
+after(async () => {
+  if (cdp) await cdp.call('Browser.close').catch(() => {});
+  if (browser && browser.exitCode === null) browser.kill();
+  if (browserExited) await browserExited;
+  if (cdp) cdp.socket.close();
+  if (server) await new Promise(resolve => server.close(resolve));
+  if (profile) await rm(profile, {recursive: true, force: true, maxRetries: 3});
+});
+
+const graph = {nodes: [{id: 'source', label: 'Source', x: 80, y: 120, ports: [{id: 'out', label: 'Value', direction: 'out'}]}, {id: 'sink', label: 'Sink', x: 420, y: 120, ports: [{id: 'in', label: 'Input', direction: 'in'}]}], edges: []};
+async function load({state = graph, hidden = false} = {}) {
+  await cdp.call('Page.navigate', {url: `${origin}/`}); await waitFor(() => cdp.evaluate(`document.readyState === 'complete'`));
+  await cdp.evaluate(`(async () => { const {mountCanvas} = await import('/canvas.js'); window.mountCanvas=mountCanvas; window.changes=[]; window.runs=[]; window.input=${JSON.stringify(state)}; const container=document.querySelector('#one'); if (${hidden}) container.style.display='none'; window.view=mountCanvas({container, state:input, onChange:value=>changes.push(value), onRun:ids=>runs.push(ids)}); })()`);
+  await waitFor(() => cdp.evaluate(`document.querySelector('.plaina-canvas-node') !== null`));
+}
+async function pointer(type, x, y, extra = {}) { return cdp.call('Input.dispatchMouseEvent', {type, x, y, button: extra.button || 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: type === 'mouseMoved' ? 0 : 1, ...extra}); }
+
+async function point(selector) {
+  return cdp.evaluate(`(()=>{const r=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+}
+async function click(selector) {
+  const p = await point(selector);
+  await pointer('mousePressed', p.x, p.y);
+  await pointer('mouseReleased', p.x, p.y);
+}
+async function drag(selector, dx, dy) {
+  const p = await point(selector);
+  await pointer('mousePressed', p.x, p.y);
+  await pointer('mouseMoved', p.x + dx, p.y + dy);
+  await pointer('mouseReleased', p.x + dx, p.y + dy);
+}
+async function key(key, code = key) {
+  const windowsVirtualKeyCode = {Enter:13,Tab:9,Delete:46,Backspace:8,Escape:27}[key];
+  await cdp.call('Input.dispatchKeyEvent', {type:'keyDown', key, code, windowsVirtualKeyCode, ...(key === 'Enter' ? {text:'\r'} : {})});
+  await cdp.call('Input.dispatchKeyEvent', {type:'keyUp', key, code, windowsVirtualKeyCode});
+}
+
+async function assertWireEndpoints(output = 'out') {
+  const geometry = await cdp.evaluate(`(()=>{const path=document.querySelector('.plaina-canvas-edge');const matrix=path.getScreenCTM();const start=path.getPointAtLength(0).matrixTransform(matrix),end=path.getPointAtLength(path.getTotalLength()).matrixTransform(matrix);const a=document.querySelector('[data-node="source"] [data-port="${output}"]').getBoundingClientRect(),b=document.querySelector('[data-node="sink"] .in').getBoundingClientRect();return {start:{x:start.x,y:start.y},end:{x:end.x,y:end.y},a:{x:a.right,y:a.top+a.height/2},b:{x:b.left,y:b.top+b.height/2}}})()`);
+  assert.ok(Math.abs(geometry.start.y - geometry.a.y) < 1, JSON.stringify(geometry));
+  assert.ok(Math.abs(geometry.end.y - geometry.b.y) < 1, JSON.stringify(geometry));
+  assert.ok(Math.abs(geometry.start.x - geometry.a.x) < 2, JSON.stringify(geometry));
+  assert.ok(Math.abs(geometry.end.x - geometry.b.x) < 2, JSON.stringify(geometry));
+}
+
+const savedGraph = {...graph, edges: [{id:'wire', source:{node:'source',port:'out'}, target:{node:'sink',port:'in'}}]};
+
+test('opening an initially hidden canvas lays out saved wires without editing or running', async () => {
+  await load({state:savedGraph, hidden:true});
+  await cdp.evaluate(`document.querySelector('#one').style.display=''; new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`);
+  await assertWireEndpoints();
+  assert.deepEqual(await cdp.evaluate('changes'), []);
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+  // A visible layout change also updates wire positions without a graph edit.
+  await cdp.evaluate(`document.querySelector('[data-node="source"] .out').style.fontSize='26px'; new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`);
+  await assertWireEndpoints();
+  assert.deepEqual(await cdp.evaluate('changes'), []);
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+});
+
+test('Tab navigation to a distant node preserves both wire endpoints after native scrolling', async () => {
+  const distant = structuredClone(savedGraph);
+  distant.nodes[1].x = 1400;
+  distant.nodes[1].y = 1000;
+  await load({state:distant});
+  await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').focus()`);
+  for (let i = 0; i < 4; i++) await key('Tab'); // Wire, source card, output, sink card.
+  assert.equal(await cdp.evaluate('document.activeElement.dataset.node'), 'sink');
+  const scroll = await cdp.evaluate(`(()=>{const v=document.querySelector('.plaina-canvas-viewport');return {x:v.scrollLeft,y:v.scrollTop}})()`);
+  assert.ok(scroll.x > 0 && scroll.y > 0, JSON.stringify(scroll));
+  await assertWireEndpoints();
+  assert.deepEqual(await cdp.evaluate('changes'), []);
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+  const title = '[data-node="sink"] .plaina-canvas-node-title';
+  const anchor = await point(title);
+  await cdp.call('Input.dispatchMouseEvent', {type:'mouseWheel', x:anchor.x, y:anchor.y, deltaX:0, deltaY:-100});
+  await waitFor(() => cdp.evaluate(`document.querySelector('.plaina-canvas-zoom-reset').textContent==='110%'`));
+  const zoomed = await point(title);
+  assert.ok(Math.abs(zoomed.x - anchor.x) < 0.1);
+  assert.ok(Math.abs(zoomed.y - anchor.y) < 0.1);
+  await assertWireEndpoints();
+  assert.deepEqual(await cdp.evaluate('changes'), []);
+  await drag(title, -22, -11);
+  const moved = await cdp.evaluate('changes.at(-1).nodes.find(n=>n.id==="sink")');
+  assert.ok(Math.abs(moved.x - 1380) < 0.01, JSON.stringify(moved));
+  assert.ok(Math.abs(moved.y - 990) < 0.01, JSON.stringify(moved));
+  await assertWireEndpoints();
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  assert.deepEqual(await cdp.evaluate('input'), distant);
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+});
+
+for (const zoomed of [false, true]) {
+  test(`dragging a Tab-revealed distant node follows every pointer delta${zoomed ? ' while zoomed' : ''}`, async () => {
+    const distant = structuredClone(savedGraph);
+    distant.nodes[1].x = 1400;
+    distant.nodes[1].y = 1000;
+    await load({state:distant});
+    if (zoomed) await click('.plaina-canvas-zoom-in');
+    const zoom = zoomed ? 1.1 : 1;
+    await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').focus()`);
+    for (let i = 0; i < 4; i++) await key('Tab');
+    assert.equal(await cdp.evaluate('document.activeElement.dataset.node'), 'sink');
+    assert.equal(await cdp.evaluate(`(()=>{const v=document.querySelector('.plaina-canvas-viewport');return v.scrollLeft>0 && v.scrollTop>0})()`), true);
+    const title = '[data-node="sink"] .plaina-canvas-node-title';
+    const before = await point(title);
+    await pointer('mousePressed', before.x, before.y);
+    const pressed = await point(title);
+    assert.ok(Math.abs(pressed.x-before.x)<0.1, 'Starting drag preserves the visible horizontal position');
+    assert.ok(Math.abs(pressed.y-before.y)<0.1, 'Starting drag preserves the visible vertical position');
+    for (const delta of [20,40,60]) {
+      await pointer('mouseMoved', before.x-delta, before.y-delta);
+      const during = await point(title);
+      assert.ok(Math.abs(during.x-before.x+delta)<0.1, JSON.stringify({before,during,delta}));
+      assert.ok(Math.abs(during.y-before.y+delta)<0.1, JSON.stringify({before,during,delta}));
+      await assertWireEndpoints();
+      assert.deepEqual(await cdp.evaluate('changes'), [], 'Dragging previews without publishing');
+    }
+    await pointer('mouseReleased', before.x-60, before.y-60);
+    const after = await point(title);
+    assert.ok(Math.abs(after.x-before.x+60)<0.1);
+    assert.ok(Math.abs(after.y-before.y+60)<0.1);
+    const moved = await cdp.evaluate('changes.at(-1).nodes[1]');
+    assert.ok(Math.abs(moved.x-(1400-60/zoom))<0.01, JSON.stringify(moved));
+    assert.ok(Math.abs(moved.y-(1000-60/zoom))<0.01, JSON.stringify(moved));
+    assert.equal(await cdp.evaluate('changes.length'), 1);
+    await pointer('mousePressed', after.x, after.y);
+    await pointer('mouseMoved', after.x-30, after.y-25);
+    await key('Escape');
+    await pointer('mouseReleased', after.x-30, after.y-25);
+    const cancelled = await point(title);
+    assert.ok(Math.abs(cancelled.x-after.x)<0.1);
+    assert.ok(Math.abs(cancelled.y-after.y)<0.1);
+    assert.equal(await cdp.evaluate('changes.length'), 1, 'Cancellation emits no edit');
+    await drag(title, -11, -22);
+    const again = await cdp.evaluate('changes.at(-1).nodes[1]');
+    assert.ok(Math.abs(again.x-(1400-71/zoom))<0.01, JSON.stringify(again));
+    assert.ok(Math.abs(again.y-(1000-82/zoom))<0.01, JSON.stringify(again));
+    assert.equal(await cdp.evaluate('changes.length'), 2);
+    await assertWireEndpoints();
+    assert.deepEqual(await cdp.evaluate('input'), distant);
+    assert.deepEqual(await cdp.evaluate('runs'), []);
+  });
+
+  test(`wheel zoom-out preserves its anchor after Tab reveals a distant node${zoomed ? ' while zoomed' : ''}`, async () => {
+    const distant = structuredClone(savedGraph);
+    distant.nodes[1].x = 1400;
+    distant.nodes[1].y = 1000;
+    await load({state:distant});
+    if (zoomed) await click('.plaina-canvas-zoom-in');
+    await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').focus()`);
+    for (let i = 0; i < 4; i++) await key('Tab');
+    assert.equal(await cdp.evaluate('document.activeElement.dataset.node'), 'sink');
+    assert.equal(await cdp.evaluate(`(()=>{const v=document.querySelector('.plaina-canvas-viewport');return v.scrollLeft>0 && v.scrollTop>0})()`), true);
+    const title = '[data-node="sink"] .plaina-canvas-node-title';
+    const center = await point(title);
+    // Wheel events use integer client coordinates. Pin that actual screen point,
+    // rather than the fractional title center, using the browser's SVG geometry.
+    const anchor = {x:Math.round(center.x), y:Math.round(center.y)};
+    const pinned = await cdp.evaluate(`(()=>{const p=new DOMPoint(${anchor.x},${anchor.y}).matrixTransform(document.querySelector('.plaina-canvas-edges').getScreenCTM().inverse());return {x:p.x,y:p.y}})()`);
+    for (let step = 0; step < 3; step++) {
+      const previous = await cdp.evaluate(`document.querySelector('.plaina-canvas-zoom-reset').textContent`);
+      await cdp.call('Input.dispatchMouseEvent', {type:'mouseWheel', x:anchor.x, y:anchor.y, deltaX:0, deltaY:100});
+      await waitFor(() => cdp.evaluate(`document.querySelector('.plaina-canvas-zoom-reset').textContent!==${JSON.stringify(previous)}`));
+      const after = await cdp.evaluate(`(()=>{const p=new DOMPoint(${pinned.x},${pinned.y}).matrixTransform(document.querySelector('.plaina-canvas-edges').getScreenCTM());return {x:p.x,y:p.y}})()`);
+      assert.ok(Math.abs(after.x-anchor.x)<0.1, JSON.stringify({anchor,after,step}));
+      assert.ok(Math.abs(after.y-anchor.y)<0.1, JSON.stringify({anchor,after,step}));
+      await assertWireEndpoints();
+    }
+    assert.deepEqual(await cdp.evaluate('changes'), []);
+    assert.deepEqual(await cdp.evaluate('input'), distant);
+    assert.deepEqual(await cdp.evaluate('runs'), []);
+  });
+
+  test(`empty-space panning stays continuous after Tab reveals a distant node${zoomed ? ' while zoomed' : ''}`, async () => {
+    const distant = structuredClone(savedGraph);
+    distant.nodes[1].x = 1400;
+    distant.nodes[1].y = 1000;
+    await load({state:distant});
+    if (zoomed) await click('.plaina-canvas-zoom-in');
+    await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').focus()`);
+    for (let i = 0; i < 4; i++) await key('Tab');
+    assert.equal(await cdp.evaluate('document.activeElement.dataset.node'), 'sink');
+    assert.equal(await cdp.evaluate(`(()=>{const v=document.querySelector('.plaina-canvas-viewport');return v.scrollLeft>0 && v.scrollTop>0})()`), true);
+    const title = '[data-node="sink"] .plaina-canvas-node-title';
+    const before = await point(title);
+    const background = await cdp.evaluate(`(()=>{const r=document.querySelector('.plaina-canvas-viewport').getBoundingClientRect();return {x:r.left+400,y:r.top+200}})()`);
+    assert.equal(await cdp.evaluate(`document.elementFromPoint(${background.x},${background.y}).classList.contains('plaina-canvas-viewport')`), true);
+    await pointer('mousePressed', background.x, background.y);
+    const pressed = await point(title);
+    assert.ok(Math.abs(pressed.x-before.x)<0.1, 'Starting pan preserves the visible horizontal position');
+    assert.ok(Math.abs(pressed.y-before.y)<0.1, 'Starting pan preserves the visible vertical position');
+    for (const [dx, dy] of [[-20,-20],[-50,-35],[10,5]]) {
+      await pointer('mouseMoved', background.x+dx, background.y+dy);
+      const during = await point(title);
+      assert.ok(Math.abs(during.x-before.x-dx)<0.1, JSON.stringify({before,during,dx}));
+      assert.ok(Math.abs(during.y-before.y-dy)<0.1, JSON.stringify({before,during,dy}));
+      await assertWireEndpoints();
+    }
+    await pointer('mouseReleased', background.x+10, background.y+5);
+    const after = await point(title);
+    assert.ok(Math.abs(after.x-before.x-10)<0.1);
+    assert.ok(Math.abs(after.y-before.y-5)<0.1);
+    await assertWireEndpoints();
+    // Cancellation must restore the visible origin, even after scroll was folded
+    // into the first pan. Starting another gesture must not snap back either.
+    await pointer('mousePressed', background.x, background.y);
+    await pointer('mouseMoved', background.x-30, background.y-25);
+    await key('Escape');
+    await pointer('mouseReleased', background.x-30, background.y-25);
+    const cancelled = await point(title);
+    assert.ok(Math.abs(cancelled.x-after.x)<0.1);
+    assert.ok(Math.abs(cancelled.y-after.y)<0.1);
+    await assertWireEndpoints();
+    assert.deepEqual(await cdp.evaluate('changes'), []);
+    assert.deepEqual(await cdp.evaluate('runs'), []);
+    assert.deepEqual(await cdp.evaluate('input'), distant);
+  });
+}
+
+test('the guide state example mounts as a connected graph', async () => {
+  const guide = await readFile(new URL('../../docs/canvas.md', import.meta.url), 'utf8');
+  const example = guide.match(/```js\s*([\s\S]*?)```/)[1];
+  await load();
+  await cdp.evaluate(`view.destroy(); window.view=mountCanvas({container:document.querySelector('#one'),state:(${example}),onChange:s=>changes.push(s),onRun:ids=>runs.push(ids)})`);
+  assert.equal(await cdp.evaluate(`document.querySelectorAll('.plaina-canvas-edge').length`), 1);
+  await assertWireEndpoints();
+  assert.deepEqual(await cdp.evaluate('changes'), []);
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+});
+
+test('real node selection keeps focus so Delete removes the node and its incident edge', async () => {
+  await load();
+  await cdp.evaluate(`view.setState({...${JSON.stringify(graph)},edges:[{id:'wire',source:{node:'source',port:'out'},target:{node:'sink',port:'in'}}]})`);
+  await click('[data-node="source"] .plaina-canvas-node-title');
+  await key('Delete');
+  assert.deepEqual(await cdp.evaluate('changes.at(-1)?.nodes.map(n=>n.id)'), ['sink']);
+  assert.deepEqual(await cdp.evaluate('changes.at(-1).edges'), []);
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+});
+
+test('edge endpoints meet the visible port centers for multiple rows', async () => {
+  await load();
+  await cdp.evaluate(`view.setState({nodes:[{...${JSON.stringify(graph.nodes[0])},ports:[{id:'first',label:'First',direction:'out'},{id:'last',label:'Last',direction:'out'}]},${JSON.stringify(graph.nodes[1])}],edges:[{id:'wire',source:{node:'source',port:'last'},target:{node:'sink',port:'in'}}]})`);
+  await assertWireEndpoints('last');
+});
+
+test('Escape rolls back an unfinished captured drag without publishing an edit', async () => {
+  await load();
+  const p = await point('[data-node="source"] .plaina-canvas-node-title');
+  await pointer('mousePressed', p.x, p.y);
+  await pointer('mouseMoved', p.x + 70, p.y + 30);
+  await key('Escape');
+  await pointer('mouseReleased', p.x + 70, p.y + 30);
+  assert.deepEqual(await cdp.evaluate(`(()=>{const n=document.querySelector('.plaina-canvas-node');return [n.style.left,n.style.top]})()`), ['80px','120px']);
+  assert.deepEqual(await cdp.evaluate('changes'), []);
+});
+
+test('zoomed drags persist exact graph coordinates across repeated drags and pan', async () => {
+  await load();
+  await click('.plaina-canvas-zoom-in');
+  const title = '[data-node="source"] .plaina-canvas-node-title';
+  await drag(title, 110, 55);
+  await drag(title, 22, -11);
+  const moved = await cdp.evaluate('changes.at(-1).nodes[0]');
+  assert.ok(Math.abs(moved.x - 200) < 0.01, JSON.stringify(moved));
+  assert.ok(Math.abs(moved.y - 160) < 0.01, JSON.stringify(moved));
+  assert.equal(await cdp.evaluate('changes.length'), 2, 'One edit per completed drag');
+  const before = await point(title);
+  const background = await cdp.evaluate(`(()=>{const r=document.querySelector('.plaina-canvas-viewport').getBoundingClientRect();return {x:r.left+400,y:r.bottom-60}})()`);
+  await pointer('mousePressed', background.x, background.y);
+  await pointer('mouseMoved', background.x+50, background.y+20);
+  await pointer('mouseReleased', background.x+50, background.y+20);
+  const after = await point(title);
+  assert.ok(Math.abs(after.x - before.x - 50) < 0.01);
+  assert.ok(Math.abs(after.y - before.y - 20) < 0.01);
+  assert.equal(await cdp.evaluate('changes.length'), 2, 'Pan edits only the local view');
+  await drag(title, 11, 22);
+  const again = await cdp.evaluate('changes.at(-1).nodes[0]');
+  assert.ok(Math.abs(again.x - 210) < 0.01);
+  assert.ok(Math.abs(again.y - 180) < 0.01, 'The next drag starts at the committed position');
+  assert.deepEqual(await cdp.evaluate('input'), graph, 'Caller state is untouched');
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+});
+
+test('wheel zoom anchors the pointer and node capture continues outside the viewport', async () => {
+  await load();
+  const title = '[data-node="source"] .plaina-canvas-node-title';
+  const anchor = await point(title);
+  await cdp.call('Input.dispatchMouseEvent', {type:'mouseWheel', x:anchor.x, y:anchor.y, deltaX:0, deltaY:-100});
+  await waitFor(() => cdp.evaluate(`document.querySelector('.plaina-canvas-zoom-reset').textContent==='110%'`));
+  const zoomed = await point(title);
+  assert.ok(Math.abs(zoomed.x-anchor.x) < 0.1);
+  assert.ok(Math.abs(zoomed.y-anchor.y) < 0.1);
+  await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').addEventListener('pointerdown',e=>window.pointerId=e.pointerId,{once:true})`);
+  await pointer('mousePressed', zoomed.x, zoomed.y);
+  await pointer('mouseMoved', 970, 740);
+  assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').hasPointerCapture(pointerId)`), true);
+  await pointer('mouseReleased', 970, 740);
+  const moved = await cdp.evaluate('changes.at(-1).nodes[0]');
+  assert.ok(Math.abs(moved.x - (80+(970-zoomed.x)/1.1)) < 0.01);
+  assert.ok(Math.abs(moved.y - (120+(740-zoomed.y)/1.1)) < 0.01);
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+});
+
+async function wire(from, to) {
+  const a = await point(from), b = await point(to);
+  await pointer('mousePressed', a.x, a.y);
+  await pointer('mouseMoved', b.x, b.y);
+  await pointer('mouseReleased', b.x, b.y);
+}
+
+test('real wire drags validate direction, reject duplicates, and allow edge selection and deletion', async () => {
+  await load();
+  await cdp.evaluate(`view.setState({...${JSON.stringify(graph)},nodes:[...${JSON.stringify(graph.nodes)},{id:'other',label:'Other output',x:420,y:320,ports:[{id:'out',label:'Other',direction:'out'}]}]})`);
+  const out = '[data-node="source"] .out', input = '[data-node="sink"] .in';
+  await wire(out, '[data-node="other"] .out');
+  assert.equal(await cdp.evaluate('changes.length'), 0, 'Two distinct outputs cannot connect');
+  assert.match(await cdp.evaluate(`document.querySelector('[role="status"]').textContent`), /output to an input/);
+  await wire(input, out);
+  assert.deepEqual(await cdp.evaluate('changes.at(-1).edges.map(e=>({source:e.source,target:e.target}))'),
+    [{source:{node:'source',port:'out'},target:{node:'sink',port:'in'}}], 'Reverse drags normalize direction');
+  await wire(out, input);
+  assert.equal(await cdp.evaluate('changes.length'), 1, 'A duplicate gesture emits no edit');
+  assert.equal(await cdp.evaluate('changes.at(-1).edges.length'), 1);
+  const p = await point(out);
+  await pointer('mousePressed', p.x, p.y);
+  await pointer('mouseMoved', p.x+40, p.y+150);
+  assert.equal(await cdp.evaluate(`getComputedStyle(document.querySelector('.plaina-canvas-preview')).display!=='none'`), true);
+  await pointer('mouseReleased', p.x+40, p.y+150);
+  assert.equal(await cdp.evaluate('changes.length'), 1, 'An empty drop emits no edit');
+  const middle = await cdp.evaluate(`(()=>{const path=document.querySelector('.plaina-canvas-edge');const p=path.getPointAtLength(path.getTotalLength()/2).matrixTransform(path.getScreenCTM());return {x:p.x,y:p.y}})()`);
+  await pointer('mousePressed', middle.x, middle.y);
+  await pointer('mouseReleased', middle.x, middle.y);
+  await key('Backspace');
+  assert.deepEqual(await cdp.evaluate('changes.at(-1).edges'), []);
+  assert.equal(await cdp.evaluate('changes.at(-1).nodes.length'), 3);
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+});
+
+test('Run is the only execution gesture and uses current selection or all nodes', async () => {
+  await load();
+  await click('[data-node="source"] .plaina-canvas-node-title');
+  await click('.plaina-canvas-zoom-in');
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+  await click('.plaina-canvas-run');
+  assert.deepEqual(await cdp.evaluate('runs'), [['source']]);
+  const background = await cdp.evaluate(`(()=>{const r=document.querySelector('.plaina-canvas-viewport').getBoundingClientRect();return {x:r.left+400,y:r.bottom-40}})()`);
+  await pointer('mousePressed', background.x, background.y);
+  await pointer('mouseReleased', background.x, background.y);
+  await click('.plaina-canvas-run');
+  assert.deepEqual(await cdp.evaluate('runs'), [['source'], ['source','sink']]);
+  await cdp.evaluate(`view.setState(${JSON.stringify(graph)})`);
+  assert.equal(await cdp.evaluate('runs.length'), 2, 'setState never executes');
+  await click('[data-node="sink"] .plaina-canvas-node-title');
+  await click('.plaina-canvas-delete');
+  assert.equal(await cdp.evaluate('runs.length'), 2, 'Deletion never executes');
+  await click('.plaina-canvas-run');
+  assert.deepEqual(await cdp.evaluate('runs.at(-1)'), ['source']);
+  await cdp.evaluate('view.setState({nodes:[],edges:[]})');
+  assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-run').disabled`), false);
+  await click('.plaina-canvas-run');
+  assert.deepEqual(await cdp.evaluate('runs.at(-1)'), []);
+});
+
+test('keyboard users connect ports, select a connection, and delete it', async () => {
+  await load();
+  // Focus via the public DOM, then activate with actual browser keyboard input.
+  await cdp.evaluate(`document.querySelector('[data-node="source"] .out').focus()`);
+  await key('Enter');
+  await key('Tab'); // Next node card.
+  await key('Tab'); // Its input port.
+  assert.equal(await cdp.evaluate('document.activeElement.dataset.port'), 'in');
+  await key('Enter');
+  assert.equal(await cdp.evaluate('changes.at(-1).edges.length'), 1);
+  await key('Tab'); // Connection is first in the scene's tab order.
+  assert.equal(await cdp.evaluate('document.activeElement.dataset.edge'), 'edge-1');
+  await key('Delete');
+  assert.deepEqual(await cdp.evaluate('changes.at(-1).edges'), []);
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+});
+
+test('state replacement validates atomically, detaches values, and cancels a stale drag', async () => {
+  await load();
+  const badStates = [
+    {nodes:[graph.nodes[0],graph.nodes[0]],edges:[]},
+    {nodes:[{...graph.nodes[0],x:Infinity}],edges:[]},
+    {nodes:[{...graph.nodes[0],ports:[graph.nodes[0].ports[0],graph.nodes[0].ports[0]]}],edges:[]},
+    {...graph,edges:[{id:'bad',source:{node:'missing',port:'out'},target:{node:'sink',port:'in'}}]},
+    {...graph,edges:[{id:'bad',source:{node:'sink',port:'in'},target:{node:'source',port:'out'}}]},
+  ];
+  for (const bad of badStates) {
+    // JSON has no Infinity; introduce this case explicitly at the browser boundary.
+    const expression = JSON.stringify(bad).replace('"x":null', '"x":Infinity');
+    assert.equal(await cdp.evaluate(`(()=>{try{view.setState(${expression});return false}catch(e){return e instanceof TypeError}})()`), true);
+    assert.equal(await cdp.evaluate(`document.querySelectorAll('.plaina-canvas-node').length`), 2);
+  }
+  for (const expression of [
+    `({nodes:new Array(1),edges:[]})`,
+    `({nodes:[],edges:new Array(1)})`,
+    `({nodes:[{id:'sparse',label:'Sparse',x:0,y:0,ports:new Array(1)}],edges:[]})`,
+  ]) {
+    assert.equal(await cdp.evaluate(`(()=>{try{view.setState(${expression});return false}catch(e){return e instanceof TypeError}})()`), true);
+    assert.equal(await cdp.evaluate(`document.querySelectorAll('.plaina-canvas-node').length`), 2);
+  }
+  await cdp.evaluate(`window.metadataState={nodes:[{id:'meta',label:'Metadata',x:10,y:20,kind:'custom',ports:[{id:'out',label:'Value',direction:'out',format:'text'}]}],edges:[]};view.setState(metadataState);metadataState.nodes[0].kind='changed';metadataState.nodes[0].ports[0].format='changed'`);
+  await drag('[data-node="meta"] .plaina-canvas-node-title',20,10);
+  assert.equal(await cdp.evaluate('changes.at(-1).nodes[0].kind'), 'custom');
+  assert.equal(await cdp.evaluate('changes.at(-1).nodes[0].ports[0].format'), 'text');
+  await cdp.evaluate('changes.length=0');
+  await cdp.evaluate(`view.setState(${JSON.stringify(graph)})`);
+  const p = await point('[data-node="source"] .plaina-canvas-node-title');
+  await pointer('mousePressed',p.x,p.y);
+  await pointer('mouseMoved',p.x+80,p.y+40);
+  await cdp.evaluate(`window.replacement=${JSON.stringify(graph)};replacement.nodes[0].label='<img src=x onerror=alert(1)>';view.setState(replacement);replacement.nodes[0].x=999;replacement.nodes[0].label='Mutated'`);
+  await pointer('mouseReleased',p.x+80,p.y+40);
+  assert.equal(await cdp.evaluate('changes.length'), 0);
+  assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-node-title').textContent`), '<img src=x onerror=alert(1)>');
+  assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-node img')`), null);
+  await drag('[data-node="source"] .plaina-canvas-node-title',20,10);
+  assert.equal(await cdp.evaluate('changes.at(-1).nodes[0].x'), 100);
+  await cdp.evaluate(`changes.at(-1).nodes[0].x=555`);
+  await drag('[data-node="source"] .plaina-canvas-node-title',20,10);
+  assert.equal(await cdp.evaluate('changes.at(-1).nodes[0].x'), 120, 'Callback snapshots cannot mutate local graph');
+});
+
+test('mounted instances and destroy own their DOM, gestures, and callbacks', async () => {
+  await load();
+  await cdp.evaluate(`const second=document.createElement('main');second.id='two';second.style.cssText='left:500px;top:20px;width:450px;height:400px';document.body.append(second);window.secondChanges=[];window.secondRuns=[];window.secondView=mountCanvas({container:second,state:${JSON.stringify(graph)},onChange:s=>secondChanges.push(s),onRun:ids=>secondRuns.push(ids)});window.oldRoot=document.querySelector('#one .plaina-canvas');window.oldRun=oldRoot.querySelector('.plaina-canvas-run');`);
+  await click('#two [data-node="source"] .plaina-canvas-node-title');
+  await click('#two .plaina-canvas-run');
+  assert.deepEqual(await cdp.evaluate('secondRuns'), [['source']]);
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+  await cdp.evaluate('view.destroy();view.destroy();oldRun.click();view.setState({nodes:[],edges:[]})');
+  assert.equal(await cdp.evaluate(`document.querySelector('#one').children.length`), 0);
+  assert.deepEqual(await cdp.evaluate('runs'), [], 'Detached controls have no callbacks');
+  await click('#two .plaina-canvas-delete');
+  assert.deepEqual(await cdp.evaluate('secondChanges.at(-1).nodes.map(n=>n.id)'), ['sink']);
+  assert.deepEqual(await cdp.evaluate('changes'), []);
+  await cdp.evaluate('secondView.destroy()');
+});
