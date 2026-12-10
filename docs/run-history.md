@@ -32,7 +32,7 @@ the history adapter only observes those published facts.
 | Call | Result |
 | --- | --- |
 | `RunHistory(workspace)` | Borrow an actual open `plaina.workspace.Workspace`. |
-| `page(limit=100, cursor=None, status=None, target=None)` | `{records, next_cursor, through}`; at most 1,000 records, newest creation first. |
+| `page(limit=100, cursor=None, status=None, target=None, parent=None)` | `{records, next_cursor, through}`; at most 1,000 records, newest creation first. |
 | `get(execution)` | One current summary for an execution Ref. |
 | `receipt(command_id)` | One persisted command receipt summary, or `None` if absent. |
 
@@ -45,6 +45,31 @@ aggregation of a composition into its children or a “last output” lookup.
 For example, `history.page(limit=10, status="failed", target=node_ref)` selects
 failed executions on that instance. Continue with both the returned cursor and
 the same filters. The page size may change between calls.
+
+`parent` selects captured execution relationships:
+
+- Omitted or `None`: all executions, including roots and children.
+- `"root"`: only executions whose captured parent is `null`.
+- An execution Ref: only that occurrence's direct children.
+
+For example, browse top-level runs and then open one occurrence:
+
+```python
+roots = history.page(limit=10, parent="root")
+if roots["records"]:
+    execution = roots["records"][0]["ref"]
+    children = history.page(limit=10, parent=execution)
+    if children["next_cursor"] is not None:
+        children = history.page(limit=10, parent=execution,
+                                cursor=children["next_cursor"])
+```
+
+Pass a child's execution Ref as `parent` to open its own direct children.
+Siblings, grandchildren and other root occurrences are excluded. Repeat body
+occurrences keep their distinct captured edge/iteration slots, even when they
+target the same node. `history.page(parent=execution, status="failed",
+target=node_ref)` combines all three filters with AND. A parent's status never
+determines a child's status; a failed repeat can have successful body executions.
 
 `get` takes the execution Ref returned by `execution.submit` in
 `receipt["refs"]["execution"]`. Its record shape is the same as a page entry.
@@ -102,6 +127,11 @@ immutable acceptance facts published with execution acceptance.
 `next_cursor` is `null` at the end. Otherwise it is a JSON-compatible versioned
 dictionary tied to the workspace, event boundary and filters. Pass it back
 unchanged; it can survive host reopen while that history remains available.
+New cursors use version 2 and include the parent selection. Existing version-1
+cursors remain readable with their original status/target filters and all-parent
+meaning; use `parent=None` or omit it. Adding or changing any parent, status or
+target filter on continuation raises `invalid_selection`. Start a fresh traversal
+to change filters or observe later runs and settled child revisions.
 It is a continuation position, not a permission token. `through` uses the
 workspace's `workspace-id:sequence` representation for correlation.
 
@@ -110,6 +140,12 @@ raise `plaina.api.ApiError` with `invalid_selection`. Foreign Refs and missing
 or non-execution Refs passed to `get` raise `missing_reference`. An exact target
 Ref with no executions returns an empty page. A closed workspace raises
 `interrupted`; storage failures propagate instead of becoming empty success.
+
+Malformed parent selectors (including strings other than `"root"` and malformed
+Refs) raise `invalid_selection` with a sanitized message. Foreign, missing or
+wrong-kind parent Refs raise `missing_reference`. A real execution with no
+children returns an empty successful page. Parent validation checks identity and
+kind without loading the execution's retained inputs, outputs or closure.
 
 Pages bound returned record count and project metadata in SQLite without
 loading retained inputs/outputs into Python. This is not a fixed byte or query
@@ -122,3 +158,6 @@ telemetry collector or background continuation.
 Run its behavioral checks with `python -m pytest tests/test_run_history.py -q`.
 They use real persisted runtime operations and FileStore captures, host reopen,
 concurrent acceptance/completion boundaries and an actual child-process crash.
+Root/direct-child checks include nested repeats, distinct iteration slots,
+version-1 cursor compatibility, parent-filtered continuation across completion
+and reopen, SQL payload projection, unchanged database dumps and effect sentinels.
