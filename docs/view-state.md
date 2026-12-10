@@ -75,13 +75,24 @@ an unreadable file. There is no arbitrary execution payload field.
 | `invalid_revision` | Expected token has the wrong type or syntax. Use the token returned by load/save. |
 | `busy` | Another writer holds the OS lock. Retain the draft and retry explicitly after that writer finishes; reloading may reveal a conflict. |
 | `conflict` | File revision changed, disappeared or was created since the caller's snapshot. Reload and reconcile; there is no unconditional overwrite operation. |
-| `corrupt` | Invalid document, schema, encoding or budget. Preserve the file for diagnosis and restore a known-good backup explicitly. |
+| `corrupt` | Invalid document, schema, encoding, budget or nonregular opened object. Preserve it for diagnosis and explicitly restore a known-good backup or correct the path. |
 | `incompatible` | Unsupported format/version. Preserve the file and use a compatible reader or explicitly choose a different path. |
 
 Native I/O failures remain `OSError` (for example, permissions, disk full or
 Windows sharing denial). Resolve the filesystem problem while retaining the
 draft. Saves also refuse existing corrupt/incompatible files even when the
 expected revision is `None`.
+
+Loads and revision-checked saves refuse an opened nonregular object with
+`ViewStateError(code="corrupt", reason="not_regular_file")` before reading payload
+bytes. On POSIX, the native open is nonblocking so an existing FIFO with no writer
+is refused without waiting for a peer. Refusal leaves the FIFO intact and creates
+no staged snapshot; a save can create its normal sibling lock file and releases
+the lock on failure. Retain the draft and explicitly select an ordinary file path.
+If removing a scratch FIFO is appropriate, its owner must do so explicitly; the
+store never removes or replaces it as recovery. This boundary does not protect
+against arbitrary devices, hostile writers, network filesystem stalls or symlink
+races outside the trusted local filesystem contract.
 
 All cooperating saves lock the persistent sibling `<filename>.lock` using a
 nonblocking OS lock, then read/check the current revision while holding that lock
@@ -113,7 +124,7 @@ spanning presentation and workspace records are unsupported.
 From a checkout with this package importable and pytest installed:
 
 ```text
-python -m pytest tests/test_view_state.py tests/test_serialization.py -q
+python -B -m pytest tests/test_view_state.py tests/test_serialization.py -q -p no:cacheprovider
 ```
 
 The tests use real temporary files, independent JSON fixtures, stale and racing
@@ -121,5 +132,14 @@ process writers, injected fsync/replace failures, actual process exits before an
 after replacement, bounded/invalid input, import-effect auditing and unchanged
 workspace SQL records/cursor after view edits. The process tests use local
 loopback sockets solely to synchronize the replace window; the store uses no
-network operations. These tests establish the local Python persistence boundary,
+network operations. POSIX FIFO tests use real `os.mkfifo` objects with no writer,
+fresh child interpreters for load/save, a parent watchdog only for hung-test
+cleanup, native type/identity and lock checks, and independent JSON readback after
+explicit path correction. On Windows the same load/save recovery cases use a real
+directory and require its native `PermissionError`, unchanged directory identity,
+no stage, and release of the sibling writer lock. No case skips: fixture names in
+the collected test IDs distinguish `fifo` from `directory`. Windows directory
+coverage does not qualify the FIFO claim. FIFO qualification requires running the
+command on a real POSIX filesystem with checkout `src` on `PYTHONPATH`.
+These tests establish the local Python persistence boundary,
 not a browser restoration or physical power-loss guarantee.

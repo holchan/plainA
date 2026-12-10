@@ -2,9 +2,11 @@
 
 from copy import deepcopy
 from contextlib import closing
+import errno
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 
@@ -68,6 +70,97 @@ def test_absent_load_and_construction_create_nothing(tmp_path):
     first.state["panels"]["inspector"] = True
     assert store.load().state["panels"] == {}
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.fixture
+def nonregular_path(tmp_path):
+    path = tmp_path / "private-view.json"
+    if os.name == "posix":
+        os.mkfifo(path)
+    else:
+        # Windows cannot create a POSIX FIFO; exercise its native open refusal.
+        path.mkdir()
+    try:
+        yield path
+    finally:
+        if path.exists():
+            if os.name == "posix":
+                path.unlink()
+            else:
+                path.rmdir()
+
+
+@pytest.mark.parametrize("operation", ["load", "save"],
+                         ids=[f"{'fifo' if os.name == 'posix' else 'directory'}-{operation}"
+                              for operation in ("load", "save")])
+def test_nonregular_path_refusal_and_explicit_path_recovery(nonregular_path, operation):
+    before = nonregular_path.lstat()
+    expected_type = stat.S_ISFIFO if os.name == "posix" else stat.S_ISDIR
+    assert expected_type(before.st_mode)
+    proposed = state()
+    # No process opens a FIFO writer. finish() only kills/reaps a hung regression.
+    process = child("""
+import json, sys
+from plaina.view_state import ViewStateError, ViewStateStore
+
+stages = []
+def audit(event, arguments):
+    if event == 'tempfile.mkstemp':
+        stages.append(event)
+sys.addaudithook(audit)
+store = ViewStateStore(sys.argv[1])
+try:
+    if sys.argv[2] == 'load':
+        store.load()
+    else:
+        store.save(json.loads(sys.argv[3]), expected_revision=None)
+except ViewStateError as error:
+    result = [error.code, error.reason, str(error), stages]
+except PermissionError as error:
+    # Windows refuses opening a directory before a descriptor can be inspected.
+    if sys.platform != 'win32':
+        raise
+    result = [type(error).__name__, error.errno, stages]
+else:
+    raise AssertionError('nonregular path was not refused')
+if sys.argv[2] == 'save':
+    # Acquire from a separate open description before this child exits, so process
+    # teardown cannot hide a lock leaked by the failed save.
+    with store.path.with_name(store.path.name + '.lock').open('a+b') as handle:
+        if sys.platform == 'win32':
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+print(json.dumps(result))
+""", nonregular_path, operation, json.dumps(proposed))
+    expected_error = (["corrupt", "not_regular_file", "corrupt: not_regular_file", []]
+                      if os.name == "posix" else ["PermissionError", errno.EACCES, []])
+    assert json.loads(finish(process)) == expected_error
+    after = nonregular_path.lstat()
+    assert expected_type(after.st_mode)
+    assert (after.st_dev, after.st_ino) == (before.st_dev, before.st_ino)
+    lock = nonregular_path.with_name(nonregular_path.name + ".lock")
+    assert set(nonregular_path.parent.iterdir()) == (
+        {nonregular_path, lock} if operation == "save" else {nonregular_path})
+    if operation == "save":
+        assert stat.S_ISREG(lock.lstat().st_mode)
+
+    # Only the test host removes its fixture and explicitly selects a normal path.
+    if os.name == "posix":
+        nonregular_path.unlink()
+    else:
+        nonregular_path.rmdir()
+    corrected = nonregular_path.with_name("corrected-view.json")
+    saved = ViewStateStore(corrected).save(proposed, expected_revision=None)
+    assert ViewStateStore(corrected).load() == saved
+    assert json.loads(corrected.read_text("utf-8")) == {
+        "format": "plaina.view-state", "version": 1,
+        "revision": saved.revision, "state": proposed,
+    }
+    assert not list(corrected.parent.glob(".view-state-*.tmp"))
 
 
 def test_save_reopen_and_independent_wire_readback(tmp_path):
