@@ -3,6 +3,7 @@
 from copy import deepcopy
 import hashlib
 import importlib
+import json
 from pathlib import Path
 
 import pytest
@@ -91,6 +92,66 @@ def preview(runtime, node):
     return runtime.evaluate({"node": node, "port": "value"})
 
 
+def assert_split_records(runtime, before, receipt, evidence):
+    """Account for the explicit leaf's records; forbid unrelated writes."""
+    after = database_rows(runtime)
+    assert set(after) == set(before)
+    added = {}
+    for table in before:
+        if table != "sqlite_sequence":
+            assert set(before[table]) <= set(after[table]), table
+            added[table] = set(after[table]) - set(before[table])
+
+    execution = receipt["refs"]["execution"]["object"]
+    closure = evidence["closure"]["object"]
+    expected_counts = {"commands": 1, "receipts": 1, "objects": 2,
+                       "revisions": 4, "events": 4, "executions": 1,
+                       "source_captures": 2}
+    bodies = set()
+    captures = set()
+    for observation in evidence["inputs"].values():
+        data = observation["value"]["value"].encode("utf-8")
+        digest = hashlib.sha256(data).hexdigest()
+        bodies.add((digest, data))
+        capture, = [source for source in observation["sources"] if source["kind"] == "capture"]
+        captures.add((capture["ref"]["object"], None, digest, None, None, "[]"))
+    assert added.pop("source_bodies") == bodies - set(before["source_bodies"])
+    assert added["source_captures"] == captures
+    for table, rows in added.items():
+        assert len(rows) == expected_counts.get(table, 0), table
+
+    command_row, = added["commands"]
+    receipt_row, = added["receipts"]
+    assert command_row[0] == receipt["command_id"]
+    assert receipt_row[:2] == command_row
+    assert json.loads(receipt_row[2]) == receipt
+    assert {(row[0], row[1]) for row in added["objects"]} == {
+        (execution, "execution"), (closure, "closure")}
+    execution_row, = [row for row in added["objects"] if row[0] == execution]
+    assert json.loads(execution_row[3]) == evidence
+    budget_row, = added["executions"]
+    assert budget_row[:4] == (execution, execution, 0, 0)
+    assert budget_row[4] > 0 and budget_row[5] > 0
+
+    events = sorted(added["events"])
+    old_sequence = dict(before["sqlite_sequence"])["events"]
+    assert [row[0] for row in events] == list(range(old_sequence + 1, old_sequence + 5))
+    assert after["sqlite_sequence"] == [("events", old_sequence + 4)]
+    assert [(row[1], row[3], row[4]) for row in events] == [
+        (closure, "closure", receipt["command_id"]),
+        *[(execution, "execution", receipt["command_id"])] * 3]
+    history = {(row[0], row[1], row[2]): row[3] for row in added["revisions"]}
+    assert set(history) == {(row[1], row[3], row[2]) for row in events}
+    # Accepted/running/final are legitimate evidence; all consumed inputs stay exact.
+    for event, status in zip(events[1:], ["accepted", "running", evidence["status"]], strict=True):
+        body = json.loads(history[(execution, "execution", event[2])])
+        assert body == {**evidence, "status": status,
+                       "outputs": evidence["outputs"] if status == evidence["status"] else None,
+                       "error": evidence["error"] if status == evidence["status"] else None}
+    for row in added["objects"]:
+        assert row[3] == history[(row[0], row[1], row[2])]
+
+
 @pytest.mark.parametrize("value,separator,expected,index,selected,encoded", LITERALS)
 def test_literal_composition_and_explicit_retention(tmp_path, value, separator, expected, index, selected, encoded):
     assert split_text(value, separator) == expected
@@ -125,13 +186,7 @@ def test_literal_composition_and_explicit_retention(tmp_path, value, separator, 
             "sources": [*evidence["inputs"]["input"]["sources"],
                 state_source(refs["separator"]), evidence["inputs"]["separator"]["sources"][2],
                 definition_source(declarations["split"])]}
-        # The explicit operation legitimately appends captures, closure, execution,
-        # history, command and receipt rows. It must preserve every prior row.
-        after = database_rows(runtime)
-        assert set(after) == set(before)
-        for table in before:
-            if table != "sqlite_sequence":
-                assert all(row in after[table] for row in before[table]), table
+        assert_split_records(runtime, before, receipt, evidence)
         assert executions(runtime) == 1 and sink.read_bytes() == b"untouched\x00"
 
 
@@ -313,8 +368,11 @@ def test_accepted_transformation_failure_survives_correction_and_reopen(tmp_path
     sink.write_bytes(b"untouched\x00")
     with open_workspace(workspace) as runtime:
         _, refs, _ = graph(runtime, sink, value, separator)
+        before_preview = database_rows(runtime)
         assert preview(runtime, refs["split"])["error"]["code"] == error
+        assert database_rows(runtime) == before_preview
         failed_request = request(runtime, refs["split"], "accepted-failure")
+        before = database_rows(runtime)
         failed = runtime.invoke(failed_request)
         assert failed["disposition"] == "accepted" and failed["error"] is None
         evidence = runtime.inspect(failed["refs"]["execution"])["body"]
@@ -324,11 +382,18 @@ def test_accepted_transformation_failure_survives_correction_and_reopen(tmp_path
             "Split exceeds its part limit", "Split exceeds its byte limit"}
         assert_capture(runtime, evidence["inputs"]["input"], {"kind": "text", "value": value})
         assert saved(runtime, failed)["error"]["code"] == "execution_unsuccessful"
+        assert_split_records(runtime, before, failed, evidence)
         assert executions(runtime) == 1 and sink.read_bytes() == b"untouched\x00"
         state(runtime, refs["text"], "fixed|value|")
         state(runtime, refs["separator"], "|")
+        before = database_rows(runtime)
+        assert preview(runtime, refs["split"])["value"] == {
+            "kind": "json", "value": ["fixed", "value", ""]}
+        assert database_rows(runtime) == before
         success = submit(runtime, refs["split"], "corrected-fresh-id")
         assert saved(runtime, success)["value"] == {"kind": "json", "value": ["fixed", "value", ""]}
+        assert_split_records(runtime, before, success,
+                             runtime.inspect(success["refs"]["execution"])["body"])
         assert executions(runtime) == 2 and sink.read_bytes() == b"untouched\x00"
     with open_workspace(workspace) as runtime:
         assert runtime.inspect(failed["refs"]["execution"])["body"] == evidence
@@ -357,3 +422,12 @@ def test_retained_file_text_is_an_ordinary_submitted_split_input(tmp_path):
     with open_workspace(workspace) as runtime:
         assert runtime.read({"kind": "capture", "capture": capture}) == retained
         assert saved(runtime, receipt)["value"] == {"kind": "json", "value": ["one", "\U0001f680", ""]}
+
+
+def test_guide_examples_use_the_installed_candidate(tmp_path, monkeypatch):
+    document = Path(__file__).resolve().parents[1] / "docs" / "text-splitting.md"
+    examples = document.read_text(encoding="utf-8").split("```python\n")[1:]
+    assert len(examples) == 2
+    monkeypatch.chdir(tmp_path)
+    for example in examples:
+        exec(compile(example.split("```", 1)[0], str(document), "exec"), {})
