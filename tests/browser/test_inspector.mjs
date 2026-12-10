@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, beforeEach, test } from 'node:test';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -98,7 +99,7 @@ async function executable() {
   throw new Error('Headless browser prerequisite missing. Set PLAINA_BROWSER to a Chromium executable.');
 }
 
-before(async () => {
+before(async t => {
   const source = await readFile(join(assets, 'inspector.js'));
   const css = await readFile(join(assets, 'inspector.css'));
   server = createServer((request, response) => {
@@ -119,7 +120,8 @@ before(async () => {
   await once(server, 'listening');
   origin = `http://127.0.0.1:${server.address().port}`;
   profile = await mkdtemp(join(process.platform === 'win32' ? 'C:/tmp' : tmpdir(), 'plaina-inspector-browser-'));
-  browser = spawn(await executable(), [
+  const browserPath = await executable();
+  browser = spawn(browserPath, [
     '--headless=new', '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', '--remote-debugging-address=127.0.0.1',
     '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
@@ -148,6 +150,9 @@ before(async () => {
   await cdp.call('Runtime.enable');
   await cdp.call('Network.enable');
   await cdp.call('Emulation.setDeviceMetricsOverride', { width: 1000, height: 1000, deviceScaleFactor: 1, mobile: false });
+  const version = await cdp.call('Browser.getVersion');
+  t.diagnostic(`Node ${process.version}; Chromium ${version.product}; executable ${browserPath}`);
+  t.diagnostic(`Assets ${assets}; inspector.js SHA-256 ${createHash('sha256').update(source).digest('hex')}; inspector.css SHA-256 ${createHash('sha256').update(css).digest('hex')}`);
 });
 
 after(async () => {
@@ -235,6 +240,317 @@ async function draftState() {
 }
 
 const duplicateError = 'Duplicate property names are not allowed in the same JSON object. Rename or remove repeated names, or use Reset draft.';
+
+// Authored independently of the formatter and of the host object below. In
+// particular, JSON.stringify is not an oracle for either zero sign.
+const zeroInputsText = String.raw`{
+  "2": -0,
+  "10": 0,
+  "value": -0,
+  "nested": [
+    0,
+    -0
+  ],
+  "literal": "-0",
+  "other": null,
+  "enabled": false,
+  "__proto__": {
+    "value": -0
+  },
+  "quote\"\\-0": "say \"-0\" \\ 零",
+  "finite": [
+    5e-324,
+    -5e-324,
+    1.7976931348623157e+308
+  ]
+}`;
+const negativeZero = {type: 'number', negative: true, positive: false, reciprocal: 'negative'};
+const positiveZero = {type: 'number', negative: false, positive: true, reciprocal: 'positive'};
+const zeroNodeObservation = {
+  id: 'zero-1', label: 'Accepted zero',
+  inputs: {keys: ['2', '10', 'value', 'nested', 'literal', 'other', 'enabled', '__proto__', 'quote"\\-0', 'finite'],
+    value: negativeZero, nested: [positiveZero, negativeZero], numericKeys: [negativeZero, positiveZero],
+    literal: '-0', other: null, enabled: false, ownProto: true, plainPrototype: true,
+    protoValue: negativeZero, quoted: 'say "-0" \\ 零', finite: [true, true, true]},
+  x: negativeZero, ports: [{id: 'zero', direction: 'in', offset: negativeZero}],
+  revision: 3, custom: {note: 'untouched', enabled: false, optional: null},
+};
+
+async function mountZeroInspector(callback = 'changes.push(node);') {
+  await cdp.evaluate(String.raw`view.destroy();
+    window.effects = {timers: 0, fetches: 0, saves: 0, runs: 0};
+    for (const name of ['setTimeout', 'setInterval', 'requestAnimationFrame']) {
+      const original = window[name];
+      window[name] = function(...args) { effects.timers++; return original.apply(this, args); };
+    }
+    const originalFetch = window.fetch;
+    window.fetch = function(...args) { effects.fetches++; return originalFetch.apply(this, args); };
+    const originalSave = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(...args) { effects.saves++; return originalSave.apply(this, args); };
+    window.zeroHost = {node: {id: 'zero-1', label: 'Accepted zero',
+      inputs: {'10': 0, '2': -0, value: -0, nested: [0, -0], literal: '-0', other: null, enabled: false,
+        ['__proto__']: {value: -0}, ['quote"\\-0']: 'say "-0" \\ 零',
+        finite: [Number.MIN_VALUE, -Number.MIN_VALUE, Number.MAX_VALUE]},
+      x: -0, ports: [{id: 'zero', direction: 'in', offset: -0}], revision: 3,
+      custom: {note: 'untouched', enabled: false, optional: null}}};
+    window.observeNumber = n => ({type: typeof n, negative: Object.is(n, -0), positive: Object.is(n, 0),
+      reciprocal: 1 / n === -Infinity ? 'negative' : 1 / n === Infinity ? 'positive' : 'finite'});
+    // CDP returns flags, types and reciprocal signs, never a serialized raw -0.
+    window.observeZeroNode = node => ({...node, inputs: {
+      keys: Object.keys(node.inputs), value: observeNumber(node.inputs.value),
+      nested: node.inputs.nested.map(observeNumber),
+      numericKeys: [observeNumber(node.inputs['2']), observeNumber(node.inputs['10'])],
+      literal: node.inputs.literal, other: node.inputs.other, enabled: node.inputs.enabled,
+      ownProto: Object.hasOwn(node.inputs, '__proto__'),
+      plainPrototype: Object.getPrototypeOf(node.inputs) === Object.prototype,
+      protoValue: observeNumber(node.inputs.__proto__.value), quoted: node.inputs['quote"\\-0'],
+      finite: [node.inputs.finite[0] === Number.MIN_VALUE, node.inputs.finite[1] === -Number.MIN_VALUE,
+        node.inputs.finite[2] === Number.MAX_VALUE]},
+      x: observeNumber(node.x), ports: node.ports.map(p => ({...p, offset: observeNumber(p.offset)})),
+      custom: {...node.custom}});
+    window.changes = [];
+    window.view = mountInspector({container: document.querySelector('main'), state: zeroHost,
+      onChange: node => { ${callback} }, onRun: () => effects.runs++, onSave: () => effects.saves++});
+    window.label = document.querySelector('main [name="label"]');
+    window.inputs = document.querySelector('main [name="inputs"]');`);
+}
+
+async function assertZeroNode(expression, overrides = {}) {
+  assert.deepEqual(await cdp.evaluate(`observeZeroNode(${expression})`), {...zeroNodeObservation, ...overrides});
+}
+
+async function assertNoZeroEffects() {
+  assert.deepEqual(await cdp.evaluate('effects'), {timers: 0, fetches: 0, saves: 0, runs: 0});
+}
+
+test('zero signs survive mount and a pointer label-only Apply with literal JSON escaping', async () => {
+  await mountZeroInspector();
+  assert.equal(await cdp.evaluate('inputs.value'), zeroInputsText);
+  assert.deepEqual(await cdp.evaluate(`({value: observeNumber(JSON.parse(inputs.value).value),
+    nested: JSON.parse(inputs.value).nested.map(observeNumber), calls: changes.length})`),
+  {value: negativeZero, nested: [positiveZero, negativeZero], calls: 0});
+  await edit(labelSelector, 'Label only 零');
+  await click('button[type="submit"]');
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  await assertZeroNode('changes[0]', {label: 'Label only 零'});
+  await assertZeroNode('zeroHost.node');
+  await assertNoZeroEffects();
+});
+
+test('Reset restores latest negative-zero inputs after invalid drafts before one keyboard Apply', async () => {
+  await mountZeroInspector();
+  for (const [index, raw] of ['{"value":0,"value":-0}', '{"value":'].entries()) {
+    await edit(labelSelector, 'Abandoned label');
+    await edit(inputsSelector, raw);
+    await click('button[type="submit"]');
+    await key('Tab');
+    await key('Enter');
+    assert.equal(await cdp.evaluate('changes.length'), index);
+    await cdp.evaluate(`window.latestZero = {node: {...zeroHost.node, label: 'Latest accepted',
+      inputs: {...zeroHost.node.inputs}, revision: 4, custom: {note: 'latest', enabled: false, optional: null}}};
+      view.setState(latestZero);`);
+    assert.equal(await cdp.evaluate('inputs.value'), raw, 'Same-sign metadata updates retain invalid text.');
+    if (index === 0) {
+      await click(resetSelector);
+    } else {
+      // Failed Apply focuses Inputs; Tab reaches Apply, then Reset.
+      await key('Tab');
+      await key('Tab');
+      assert.equal(await cdp.evaluate('document.activeElement.textContent'), 'Reset draft');
+      await key('Enter');
+    }
+    assert.deepEqual(await draftState(), {label: 'Latest accepted', inputs: zeroInputsText,
+      invalid: 'false', error: '', status: '', calls: index, runs: 0});
+    assert.equal(await cdp.evaluate('Object.is(JSON.parse(inputs.value).value, -0)'), true);
+    await click(inputsSelector);
+    await key('Tab');
+    assert.equal(await cdp.evaluate('document.activeElement.textContent'), 'Apply changes');
+    await key('Enter');
+    assert.equal(await cdp.evaluate('changes.length'), index + 1);
+    const latestMetadata = {label: 'Latest accepted', revision: 4,
+      custom: {note: 'latest', enabled: false, optional: null}};
+    await assertZeroNode(`changes[${index}]`, latestMetadata);
+    await assertZeroNode('latestZero.node', latestMetadata);
+  }
+  await assertZeroNode('zeroHost.node');
+  await assertNoZeroEffects();
+});
+
+test('same-ID sign-only updates replace drafts in both directions and clear proposal status', async () => {
+  await mountZeroInspector();
+  await cdp.evaluate(`view.setState({node: {...zeroHost.node, inputs: {value: 0}}})`);
+  for (const [index, token] of ['-0', '0'].entries()) {
+    await edit(labelSelector, 'Unsent label');
+    await edit(inputsSelector, '{ "draft" : false }');
+    await click('button[type="submit"]');
+    assert.equal(await cdp.evaluate(`document.querySelector('[role="status"]').textContent`), 'Changes proposed.');
+    await cdp.evaluate(`view.setState({node: {...zeroHost.node, inputs: {value: ${token}}}})`);
+    assert.equal(await cdp.evaluate('inputs.value'), `{\n  "value": ${token}\n}`);
+    assert.deepEqual(await cdp.evaluate(`({label: label.value, calls: changes.length,
+      sign: observeNumber(JSON.parse(inputs.value).value), status: document.querySelector('[role="status"]').textContent})`),
+    {label: 'Unsent label', calls: index + 1, sign: token === '-0' ? negativeZero : positiveZero, status: ''});
+    // A changed accepted sign must also replace a valid opposite-sign draft.
+    await edit(inputsSelector, `{ "value" : ${token} }`);
+  }
+  await cdp.evaluate(`view.setState({node: {...zeroHost.node, inputs: {value: -0}}})`);
+  assert.equal(await cdp.evaluate('inputs.value'), '{\n  "value": -0\n}');
+  await cdp.evaluate(`view.setState({node: {...zeroHost.node, inputs: {value: 0}}})`);
+  assert.equal(await cdp.evaluate('inputs.value'), '{\n  "value": 0\n}');
+  assert.equal(await cdp.evaluate('changes.length'), 2);
+  await assertNoZeroEffects();
+});
+
+test('same-sign updates and key reordering retain native draft focus, selection and exact spelling', async () => {
+  await mountZeroInspector();
+  await edit(labelSelector, 'Unsent label');
+  const raw = '{ "value" : -0.0, "nested" : [0, -0], "flag" : false, "nil" : null }\n';
+  await edit(inputsSelector, raw);
+  await cdp.evaluate(`inputs.setSelectionRange(13, 17);
+    window.originalInputsControl = inputs;
+    view.setState({node: {...zeroHost.node, inputs: Object.fromEntries(Object.entries(zeroHost.node.inputs).reverse())}});
+    view.setState({node: {...zeroHost.node, revision: 8}});`);
+  assert.deepEqual(await cdp.evaluate(`({raw: inputs.value, focus: document.activeElement === inputs,
+    same: inputs === originalInputsControl, start: inputs.selectionStart, end: inputs.selectionEnd,
+    label: label.value, calls: changes.length})`),
+  {raw, focus: true, same: true, start: 13, end: 17, label: 'Unsent label', calls: 0});
+  // A matching host echo is an accepted change, but must preserve the raw -0.0.
+  await cdp.evaluate(`view.setState({node: {...zeroHost.node, inputs: JSON.parse(inputs.value)}})`);
+  assert.deepEqual(await cdp.evaluate(`({raw: inputs.value, focus: document.activeElement === inputs,
+    start: inputs.selectionStart, end: inputs.selectionEnd, sign: observeNumber(JSON.parse(inputs.value).value)})`),
+  {raw, focus: true, start: 13, end: 17, sign: negativeZero});
+  for (const [inputsSource, expected] of [
+    ['{value: -0, nested: [-0, 0], flag: false, nil: null}', '{\n  "value": -0,\n  "nested": [\n    -0,\n    0\n  ],\n  "flag": false,\n  "nil": null\n}'],
+    ['{value: -0, nested: [-0, 0], flag: null, nil: false}', '{\n  "value": -0,\n  "nested": [\n    -0,\n    0\n  ],\n  "flag": null,\n  "nil": false\n}'],
+  ]) {
+    await cdp.evaluate(`view.setState({node: {...zeroHost.node, inputs: ${inputsSource}}})`);
+    assert.equal(await cdp.evaluate('inputs.value'), expected, 'Arrays stay ordered and null differs from false.');
+  }
+  await assertNoZeroEffects();
+});
+
+for (const token of ['-0', '-0.0']) {
+  test(`synchronous echo retains the raw ${token} spelling and selection`, async () => {
+    await mountZeroInspector('changes.push(node); view.setState({node});');
+    // Ensure the echo actually changes accepted inputs rather than taking an unchanged shortcut.
+    await cdp.evaluate(`view.setState({node: {...zeroHost.node, inputs: {...zeroHost.node.inputs, value: 0}}})`);
+    const raw = zeroInputsText.replace('"value": -0,', `"value": ${token},`) + '\n';
+    await edit(inputsSelector, raw);
+    await cdp.evaluate('inputs.setSelectionRange(36, 43)');
+    await key('Tab');
+    await key('Enter');
+    assert.deepEqual(await cdp.evaluate(`({raw: inputs.value, start: inputs.selectionStart,
+      end: inputs.selectionEnd, calls: changes.length})`), {raw, start: 36, end: 43, calls: 1});
+    await assertZeroNode('changes[0]');
+    await click(inputsSelector);
+    await cdp.evaluate('inputs.setSelectionRange(36, 43); view.setState({node: changes[0]})');
+    assert.equal(await cdp.evaluate('document.activeElement === inputs && inputs.selectionStart === 36 && inputs.selectionEnd === 43'), true);
+    await click(resetSelector);
+    assert.equal(await cdp.evaluate('inputs.value'), zeroInputsText);
+    assert.equal(await cdp.evaluate('changes.length'), 1);
+    await assertZeroNode('zeroHost.node');
+    await assertNoZeroEffects();
+  });
+}
+
+for (const throws of [false, true]) {
+  test(`authoritative negative-zero override survives ${throws ? 'a subsequent throw' : 'callback return'} and Reset`, async () => {
+    await mountZeroInspector(`changes.push(node);
+      view.setState({node: {...zeroHost.node, label: 'Host override', revision: 9}});
+      ${throws ? "throw Error('private override failure');" : ''}`);
+    await cdp.evaluate(`view.setState({node: {...zeroHost.node, inputs: {...zeroHost.node.inputs, value: 0}}})`);
+    await edit(labelSelector, 'Unaccepted label');
+    await edit(inputsSelector, zeroInputsText.replace('"value": -0,', '"value": 0,'));
+    await click('button[type="submit"]');
+    assert.deepEqual(await cdp.evaluate(`({calls: changes.length, value: observeNumber(changes[0].inputs.value),
+      label: label.value, status: document.querySelector('[role="status"]').textContent})`),
+    {calls: 1, value: positiveZero, label: 'Host override', status: throws ? '' : 'Changes proposed.'});
+    await assertZeroNode('changes[0]', {label: 'Unaccepted label',
+      inputs: {...zeroNodeObservation.inputs, value: positiveZero}});
+    assert.equal(await cdp.evaluate('inputs.value'), zeroInputsText, 'The accepted sign-only override governs rendering.');
+    await edit(inputsSelector, '{"value":');
+    await click(resetSelector);
+    assert.equal(await cdp.evaluate('inputs.value'), zeroInputsText);
+    assert.equal(await cdp.evaluate('label.value'), 'Host override');
+    assert.equal(await cdp.evaluate('changes.length'), 1);
+    await click('button[type="submit"]');
+    assert.equal(await cdp.evaluate('changes.length'), 2);
+    await assertZeroNode('changes[1]', {label: 'Host override', revision: 9});
+    await assertZeroNode('zeroHost.node');
+    await assertNoZeroEffects();
+  });
+}
+
+test('invalid authority and mutated callback arguments cannot alter accepted zero signs or metadata', async () => {
+  await mountZeroInspector(`window.beforeMutation = observeZeroNode(node);
+    changes.push(node);
+    node.inputs.value = 0; node.inputs.nested[1] = 0; node.inputs.__proto__.value = 0;
+    node.x = 0; node.ports[0].offset = 0; node.custom.note = 'mutated'; node.label = 'Mutated';
+    try { view.setState({node: {...node, inputs: {value: Infinity}}}); }
+    catch (error) { window.invalidRejected = error instanceof TypeError; }
+    throw Error('private refusal');`);
+  await edit(labelSelector, 'Retained zero');
+  await click('button[type="submit"]');
+  assert.deepEqual(await cdp.evaluate('beforeMutation'), {...zeroNodeObservation, label: 'Retained zero'});
+  assert.equal(await cdp.evaluate('invalidRejected'), true);
+  assert.deepEqual(await cdp.evaluate(`({calls: changes.length, label: label.value, raw: inputs.value,
+    status: document.querySelector('[role="status"]').textContent,
+    callbackSigns: [Object.is(changes[0].inputs.value, 0), Object.is(changes[0].inputs.nested[1], 0),
+      Object.is(changes[0].x, 0), Object.is(changes[0].ports[0].offset, 0)]})`),
+  {calls: 1, label: 'Retained zero', raw: zeroInputsText,
+    status: 'Could not apply changes. Your draft is retained; try again.', callbackSigns: [true, true, true, true]});
+  await assertZeroNode('zeroHost.node');
+  await cdp.evaluate(`window.invalidUpdates = [[], {value: undefined}, {value: NaN}].map(inputs => {
+    try { view.setState({node: {...zeroHost.node, inputs}}); return false; } catch { return true; }
+  });`);
+  assert.deepEqual(await cdp.evaluate('invalidUpdates'), [true, true, true]);
+  await click(resetSelector);
+  assert.deepEqual(await draftState(), {label: 'Accepted zero', inputs: zeroInputsText,
+    invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+  // Mutating caller-owned objects after mount must not mutate the accepted snapshot either.
+  await cdp.evaluate(`zeroHost.node.inputs.value = 0; zeroHost.node.inputs.nested[1] = 0;
+    zeroHost.node.x = 0; zeroHost.node.ports[0].offset = 0; zeroHost.node.custom.note = 'caller mutation';`);
+  await assertZeroNode('zeroHost.node', {inputs: {...zeroNodeObservation.inputs,
+    value: positiveZero, nested: [positiveZero, positiveZero]}, x: positiveZero,
+    ports: [{id: 'zero', direction: 'in', offset: positiveZero}],
+    custom: {note: 'caller mutation', enabled: false, optional: null}});
+  await click(resetSelector);
+  await click('button[type="submit"]');
+  assert.deepEqual(await cdp.evaluate('beforeMutation'), zeroNodeObservation);
+  assert.equal(await cdp.evaluate('changes.length'), 2);
+  assert.equal(await cdp.evaluate('inputs.value'), zeroInputsText);
+  await assertNoZeroEffects();
+});
+
+test('selection changes, two zero-valued mounts and retained destroyed controls stay independent', async () => {
+  await mountZeroInspector();
+  await cdp.evaluate(`window.otherContainer = document.createElement('aside'); document.body.append(otherContainer);
+    window.otherCalls = [];
+    window.other = mountInspector({container: otherContainer, state: zeroHost, onChange: n => otherCalls.push(n)});
+    view.setState({node: {...zeroHost.node, id: 'zero-2', label: 'Changed selection'}});`);
+  assert.equal(await cdp.evaluate('inputs.value'), zeroInputsText);
+  await edit('aside [name="label"]', 'Other label only');
+  await edit(labelSelector, 'Discarded label');
+  await edit(inputsSelector, '{"bad":');
+  await click(resetSelector);
+  assert.equal(await cdp.evaluate('label.value'), 'Changed selection');
+  assert.equal(await cdp.evaluate('changes.length + otherCalls.length'), 0);
+  await cdp.evaluate(`window.retainedForm = document.querySelector('main form');
+    view.destroy(); view.destroy(); view.setState(zeroHost);
+    document.querySelector('main').append(retainedForm);
+    retainedForm.addEventListener('submit', event => event.preventDefault());`);
+  await edit(labelSelector, 'Detached zero');
+  await edit(inputsSelector, '{ "value" : -0.0 }');
+  await key('Tab');
+  await key('Enter');
+  await click(resetSelector);
+  assert.equal(await cdp.evaluate('changes.length'), 0);
+  assert.equal(await cdp.evaluate('inputs.value'), '{ "value" : -0.0 }');
+  await click('aside button[type="submit"]');
+  assert.equal(await cdp.evaluate('otherCalls.length'), 1);
+  await assertZeroNode('otherCalls[0]', {label: 'Other label only'});
+  await assertZeroNode('zeroHost.node');
+  await assertNoZeroEffects();
+});
 
 test('escape-heavy unfinished strings retain native editing without blocking validation', async t => {
   const requests = [...networkRequests];
