@@ -78,6 +78,7 @@ export function mountPalette({ container, state, onSelect }) {
   let query = snapshot.query;
   let activeIndex = -1;
   let dismissed = false;
+  let composing = false;
   let destroyed = false;
   let matches = [];
   search.value = query;
@@ -159,8 +160,13 @@ export function mountPalette({ container, state, onSelect }) {
     dismissed = false;
     render();
   });
+  listen(search, 'compositionstart', () => { composing = true; });
+  listen(search, 'compositionend', () => { composing = false; });
+  listen(root, 'focusout', event => {
+    if (!root.contains(event.relatedTarget)) composing = false;
+  });
   listen(search, 'keydown', event => {
-    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (composing || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || event.getModifierState('AltGraph')) {
       // Keep native text editing, but never submit an enclosing form via Enter.
       if (event.key === 'Enter') event.preventDefault();

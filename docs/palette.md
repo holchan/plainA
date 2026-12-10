@@ -47,7 +47,18 @@ The form-safe exception is modified Enter: it is prevented to avoid submitting a
 enclosing form, but never selects a node. Unmodified Enter also prevents form
 submission when results are empty or dismissed. Held Enter does not repeat a
 selection. Keydowns already cancelled by a host listener (`defaultPrevented`),
-composition events and legacy IME key code 229 do not perform palette commands.
+per-event `isComposing` flags and legacy IME key code 229 do not perform palette
+commands.
+
+Each mount also tracks the search input's `compositionstart`/`compositionend`
+lifecycle. Until composition ends, keys do not navigate, dismiss or select, even
+when a keydown omits its composition flags. The palette leaves these keys
+uncancelled and lets them propagate to the composing editor, including Enter.
+Focus leaving the palette clears this state if no `compositionend` arrives;
+ordinary keys work again on return. `setState` can replace the catalogue and query
+during composition but does not end this guard. Subsequent navigation and
+selection use the latest accepted state. Other mounts and explicit pointer
+selection remain independent of the keyboard composition guard.
 
 Pass a new `{ definitions, query }` state object to `setState(state)` to replace
 the displayed definitions and reset navigation. Search edits belong to the
@@ -87,7 +98,14 @@ These checks cover the mounted UI with explicit in-memory host callbacks. They d
 not establish a complete workspace's catalogue loading, node placement,
 persistence or execution integration. Browser accessibility roles and keyboard
 paths are checked. AltGraph, composition and repeat flags are injected into
-browser events; they do not establish physical AltGraph or native IME behavior.
+browser events. Composition lifecycle checks inject `compositionstart` and
+`compositionend`, then send unflagged keys through CDP; they do not establish
+native OS IME behavior or native form behavior during a hardware IME session.
+The fixture models an editor consuming Escape after observing that the palette
+has not cancelled or stopped it; otherwise, outside a native IME session,
+Chromium's search input clears the query by default.
+The form-submission checks cover noncomposing Enter. These tests do not establish
+physical AltGraph behavior.
 Assistive-technology, native IME and mobile testing remain separate. There is no
 list virtualization or performance claim for very large
 catalogues.
