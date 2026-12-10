@@ -6,6 +6,15 @@ strings and keys with double quotes. Use `{}` to clear all inputs. Invalid JSON,
 arrays or scalars at the top level, and numbers that overflow to infinity show
 an error beside the editor. Correct the JSON before applying.
 
+Property names must be unique within each object, including objects nested in
+arrays. Names are compared after JSON escape decoding: `"x"` and `"\u0078"` name
+the same property. Repeating a name is refused even when both values are equal.
+Separate objects may reuse names. Punctuation and JSON-looking text inside strings
+remain ordinary string contents; `"__proto__"` is an ordinary literal property.
+An ambiguous edit retains the exact inputs text and label draft and sends no
+proposal. Rename or remove repeated names, then explicitly **Apply changes**, or
+choose **Reset draft** to restore the latest accepted values without a callback.
+
 Editing is a local draft. **Apply changes** emits one valid node proposal through
 `onChange`; it does not execute the node or establish that anything was saved.
 The caller accepts the proposal and supplies the resulting state with `setState`.
@@ -59,8 +68,9 @@ updates inert. Separate mounts have independent DOM, drafts and callbacks.
 
 The caller owns accepted state and selection. For the same node ID, a field's
 unchanged accepted value leaves its draft, DOM element, focus and cursor intact,
-including incomplete JSON. JSON object key order alone is not a value change.
-When an accepted field changes externally, only that field's draft is replaced.
+including incomplete JSON and duplicate names. JSON object key order alone is not
+a value change. When an accepted field changes externally, only that field's draft
+is replaced.
 An echoed inputs proposal preserves matching JSON formatting and cursor. Textareas
 use the browser's native LF newline representation.
 
@@ -102,7 +112,8 @@ there are no skipped acceptance cases. Windows scratch profiles live under
 Chrome/Edge locations. Set `PLAINA_INSPECTOR_ASSETS` to an explicit `plaina/web`
 directory to exercise installed assets; missing files fail without source fallback.
 
-Checks cover valid proposals, invalid JSON and overflowing numbers, caller
+Checks cover valid proposals, invalid JSON, duplicate decoded names and overflowing
+numbers, synchronous validation stalls on escape-heavy unfinished strings, caller
 immutability, unchanged and echoed update stability, changed selection and empty
 selection, reset after invalid edits, host updates and callback failure, literal
 malicious text, separate instances and detached-control teardown. Host selection

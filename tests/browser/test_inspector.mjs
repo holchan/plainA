@@ -234,6 +234,196 @@ async function draftState() {
     status: document.querySelector('[role="status"]').textContent, calls: changes.length, runs})`);
 }
 
+const duplicateError = 'Duplicate property names are not allowed in the same JSON object. Rename or remove repeated names, or use Reset draft.';
+
+test('escape-heavy unfinished strings retain native editing without blocking validation', async t => {
+  const requests = [...networkRequests];
+  // Capture and bubble observers bracket the real component input listener, excluding
+  // CDP transport, text insertion and layout time from the synchronous validation cost.
+  await cdp.evaluate(`window.validationTimes = []; window.inputStarted = 0;
+    document.addEventListener('input', event => {
+      if (event.target === inputs) inputStarted = performance.now();
+    }, true);
+    document.addEventListener('input', event => {
+      if (event.target === inputs) validationTimes.push(performance.now() - inputStarted);
+    });`);
+  await edit(labelSelector, 'Unfinished draft');
+  const invalidError = 'Invalid JSON. Use double-quoted keys and values, without trailing commas.';
+  for (const pairs of [16_000, 32_000, 32_000]) {
+    const raw = '{"text":"' + String.raw`\"`.repeat(pairs);
+    await edit(inputsSelector, raw);
+    assert.deepEqual(await draftState(), {label: 'Unfinished draft', inputs: raw,
+      invalid: 'true', error: invalidError, status: '', calls: 0, runs: 0});
+    await cdp.evaluate('view.setState(JSON.parse(original))');
+    assert.equal(await cdp.evaluate('inputs.value'), raw);
+  }
+  const durations = await cdp.evaluate('validationTimes');
+  t.diagnostic(`Chromium synchronous input validation (ms): ${durations.join(', ')}`);
+  assert.equal(durations.length, 3, 'Each CDP insertion must drive the native input listener.');
+  // A broad stall guard, not a latency SLA: the rejected regex candidate takes
+  // approximately two seconds per 64,009-character unfinished draft.
+  assert.ok(durations.every(ms => ms < 1_000), `Input validation blocked: ${durations.join(', ')} ms`);
+  await key('Tab');
+  await key('Enter');
+  assert.equal(await cdp.evaluate('document.activeElement === inputs && changes.length === 0'), true);
+  // Complete the same escape-heavy string using native input at the retained cursor.
+  await cdp.call('Input.insertText', {text: '"}'});
+  assert.equal(await cdp.evaluate(`inputs.getAttribute('aria-invalid')`), 'false');
+  await click('button[type="submit"]');
+  assert.deepEqual(await cdp.evaluate('changes'), [{id: 'text-1', label: 'Unfinished draft',
+    inputs: {text: '"'.repeat(32_000)}, x: 25, ports: [{id: 'text', direction: 'in'}]}]);
+  await click(resetSelector);
+  assert.deepEqual(await draftState(), {label: 'Summarize notes', inputs: acceptedInputsText,
+    invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+  assert.equal(await cdp.evaluate('JSON.stringify(host) === original && Object.isFrozen(host.node.inputs)'), true);
+  assert.deepEqual(networkRequests, requests, 'Unfinished-string recovery performs no network operation.');
+});
+
+test('duplicate decoded names retain exact drafts and refuse pointer and keyboard Apply without effects', async () => {
+  // Literal source documents are essential: constructing objects first would erase duplicates.
+  const documents = [
+    '{\n  "x": 1,\n  "x": 2\n}',
+    '{"outer":{"x":1,"x":2}}',
+    '{"rows":[{"ok":0},[{"x":1,"x":2}]]}',
+    String.raw`{"x":1,"\u0078":2}`,
+    '{"equal":false,"equal":false}',
+    String.raw`{"__proto__":{"safe":true},"\u005f_proto__":{"safe":true}}`,
+    String.raw`{"a\"\\},[":1,"a\u0022\\},[":2}`,
+    '{"<private-member>":"private-payload","<private-member>":null}',
+  ];
+  const requests = [...networkRequests];
+  for (const [index, raw] of documents.entries()) {
+    await edit(labelSelector, 'Unsent label');
+    await edit(inputsSelector, raw);
+    const expected = {label: 'Unsent label', inputs: raw, invalid: 'true',
+      error: duplicateError, status: '', calls: 0, runs: 0};
+    assert.deepEqual(await draftState(), expected);
+    await click('button[type="submit"]');
+    assert.deepEqual(await draftState(), expected);
+    assert.equal(await cdp.evaluate('document.activeElement === inputs'), true);
+    await key('Tab');
+    assert.equal(await cdp.evaluate('document.activeElement.textContent'), 'Apply changes');
+    await key('Enter');
+    assert.deepEqual(await draftState(), expected);
+    assert.equal(await cdp.evaluate('document.activeElement === inputs'), true);
+    await cdp.evaluate(`inputs.setSelectionRange(2, 5);
+      view.setState(JSON.parse(original));
+      view.setState({node: {...host.node, x: 91}});`);
+    assert.deepEqual(await draftState(), expected);
+    assert.deepEqual(await cdp.evaluate(`({focus: document.activeElement === inputs,
+      start: inputs.selectionStart, end: inputs.selectionEnd,
+      untouched: JSON.stringify(host) === original,
+      frozen: Object.isFrozen(host.node.inputs.nested.tags),
+      visible: !!document.getElementById(inputs.getAttribute('aria-describedby')).getBoundingClientRect().height})`),
+    {focus: true, start: 2, end: 5, untouched: true, frozen: true, visible: true});
+    if (index % 2 === 0) {
+      await click(resetSelector);
+    } else {
+      await key('Tab');
+      await key('Tab');
+      assert.equal(await cdp.evaluate('document.activeElement.textContent'), 'Reset draft');
+      await key('Enter');
+    }
+    assert.deepEqual(await draftState(), {label: 'Summarize notes', inputs: acceptedInputsText,
+      invalid: 'false', error: '', status: '', calls: 0, runs: 0});
+    assert.deepEqual(networkRequests, requests, 'Refusal and Reset cannot fetch, save or execute work.');
+  }
+});
+
+test('real input correction proposes sibling objects and escaped syntax exactly once with latest metadata', async () => {
+  const requests = [...networkRequests];
+  await edit(labelSelector, 'Corrected label');
+  await edit(inputsSelector, '{"x":1,"x":2}');
+  await click('button[type="submit"]');
+  await cdp.evaluate(`window.latest = {node: {...host.node, x: 92,
+    ports: [{id: 'latest', direction: 'in'}], revision: 7}};
+    window.latestOriginal = JSON.stringify(latest);
+    view.setState(latest);`);
+  const corrected = String.raw`{
+  "left": {"x": 1}, "right": {"\u0078": 2},
+  "rows": [{"x": 3}, {"x": 4}],
+  "syntax": "{\"x\":1,\"x\":2},[",
+  "quote": "\" , \"x\": 1, \"x\": 2",
+  "slash": "\\",
+  "__proto__": {"safe": true},
+  "constructor": "literal", "toString": 8,
+  "empty": {}, "array": [null, true, -1.5e2]
+}`;
+  await edit(inputsSelector, corrected);
+  assert.deepEqual(await draftState(), {label: 'Corrected label', inputs: corrected,
+    invalid: 'false', error: '', status: '', calls: 0, runs: 0});
+  assert.deepEqual(networkRequests, requests);
+  await key('Tab');
+  assert.equal(await cdp.evaluate('document.activeElement.textContent'), 'Apply changes');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate('changes'), [{id: 'text-1', label: 'Corrected label',
+    inputs: {left: {x: 1}, right: {x: 2}, rows: [{x: 3}, {x: 4}],
+      syntax: '{"x":1,"x":2},[', quote: '" , "x": 1, "x": 2', slash: '\\',
+      ['__proto__']: {safe: true}, constructor: 'literal', toString: 8,
+      empty: {}, array: [null, true, -150]},
+    x: 92, ports: [{id: 'latest', direction: 'in'}], revision: 7}]);
+  assert.deepEqual(await cdp.evaluate(`({untouched: JSON.stringify(host) === original,
+    latestUntouched: JSON.stringify(latest) === latestOriginal,
+    own: Object.hasOwn(changes[0].inputs, '__proto__'),
+    prototype: Object.getPrototypeOf(changes[0].inputs) === Object.prototype,
+    polluted: Object.hasOwn(Object.prototype, 'safe'), runs})`),
+  {untouched: true, latestUntouched: true, own: true, prototype: true, polluted: false, runs: 0});
+  await edit(inputsSelector, '{"abandoned":1,"abandoned":2}');
+  await cdp.evaluate('view.setState(latest)');
+  await click(resetSelector);
+  assert.deepEqual(await draftState(), {label: 'Summarize notes', inputs: acceptedInputsText,
+    invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+  assert.deepEqual(networkRequests, requests, 'Correction and Reset perform no network operation.');
+});
+
+test('ambiguous drafts remain unsent after a throwing callback and can be corrected again', async () => {
+  const requests = [...networkRequests];
+  await cdp.evaluate(`view.destroy(); window.attempts = 0; window.refuse = true;
+    view = mountInspector({container: document.querySelector('main'), state: host,
+      onChange: node => { attempts++; if (refuse) throw Error('private host detail'); changes.push(node); }});
+    window.label = document.querySelector('[name="label"]');
+    window.inputs = document.querySelector('[name="inputs"]');`);
+  await edit(labelSelector, 'Retry label');
+  await edit(inputsSelector, '{"attempt":1}');
+  await click('button[type="submit"]');
+  assert.deepEqual(await draftState(), {label: 'Retry label', inputs: '{"attempt":1}',
+    invalid: 'false', error: '',
+    status: 'Could not apply changes. Your draft is retained; try again.', calls: 0, runs: 0});
+  const raw = '{ "attempt": 1, "attempt": 2 }';
+  await edit(inputsSelector, raw);
+  await cdp.evaluate('window.refuse = false; view.setState({...host, node: {...host.node, x: 93}})');
+  await click('button[type="submit"]');
+  await key('Tab');
+  await key('Enter');
+  assert.deepEqual(await draftState(), {label: 'Retry label', inputs: raw,
+    invalid: 'true', error: duplicateError, status: '', calls: 0, runs: 0});
+  assert.equal(await cdp.evaluate('attempts'), 1, 'Ambiguity never reaches even a previously failing callback.');
+  await edit(inputsSelector, '{ "attempt": 1, "corrected": 2 }');
+  await click('button[type="submit"]');
+  assert.deepEqual(await cdp.evaluate('({attempts, changes})'), {attempts: 2, changes: [{
+    id: 'text-1', label: 'Retry label', inputs: {attempt: 1, corrected: 2},
+    x: 93, ports: [{id: 'text', direction: 'in'}],
+  }]});
+  assert.equal(await cdp.evaluate('JSON.stringify(host) === original && runs === 0'), true);
+  assert.deepEqual(networkRequests, requests);
+});
+
+test('authoritative changed fields replace ambiguous drafts even when last-member parsing would match', async () => {
+  await edit(labelSelector, 'Unsent label');
+  const raw = '{"x":1,"x":2}';
+  await edit(inputsSelector, raw);
+  await cdp.evaluate(`view.setState({node: {...host.node, label: 'Accepted label', x: 94}})`);
+  assert.deepEqual(await draftState(), {label: 'Accepted label', inputs: raw,
+    invalid: 'true', error: duplicateError, status: '', calls: 0, runs: 0});
+  await cdp.evaluate(`view.setState({node: {...host.node, label: 'Accepted label', inputs: {x: 2}, x: 94}})`);
+  assert.deepEqual(await draftState(), {label: 'Accepted label', inputs: '{\n  "x": 2\n}',
+    invalid: 'false', error: '', status: '', calls: 0, runs: 0});
+  await edit(inputsSelector, raw);
+  await click(resetSelector);
+  assert.deepEqual(await draftState(), {label: 'Accepted label', inputs: '{\n  "x": 2\n}',
+    invalid: 'false', error: '', status: '', calls: 0, runs: 0});
+});
+
 test('selection, visible labelled controls, scoped CSS and explicit keyboard apply', async () => {
   assert.deepEqual(await cdp.evaluate(`({label: label.value, inputs: JSON.parse(inputs.value),
     labels: [label.labels[0].textContent, inputs.labels[0].textContent],
@@ -450,9 +640,9 @@ test('reset stays local to its inspector and preserves another inspector draft a
       state: {node: {id: 'other', label: 'Other node', inputs: {other: true}}},
       onChange: node => otherCalls.push(node)});`);
   await edit(labelSelector, 'First draft');
-  await edit(inputsSelector, '{"first":');
+  await edit(inputsSelector, '{"first":1,"first":2}');
   await edit('aside [name="label"]', 'Second draft');
-  await edit('aside [name="inputs"]', '{"second":');
+  await edit('aside [name="inputs"]', '{"second":1,"second":2}');
   await cdp.evaluate(`window.otherInputs = otherContainer.querySelector('[name="inputs"]');
     otherInputs.setSelectionRange(3, 6);
     // DOM activation does not move focus from the other mount.
@@ -463,7 +653,18 @@ test('reset stays local to its inspector and preserves another inspector draft a
     inputs: otherInputs.value, invalid: otherInputs.getAttribute('aria-invalid'),
     focus: document.activeElement === otherInputs, start: otherInputs.selectionStart,
     end: otherInputs.selectionEnd, calls: otherCalls.length})`),
-  {label: 'Second draft', inputs: '{"second":', invalid: 'true', focus: true, start: 3, end: 6, calls: 0});
+  {label: 'Second draft', inputs: '{"second":1,"second":2}', invalid: 'true', focus: true, start: 3, end: 6, calls: 0});
+  await key('Tab');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({calls: changes.length, otherCalls: otherCalls.length,
+    error: otherContainer.querySelector('[role="alert"]').textContent,
+    focus: document.activeElement === otherInputs})`),
+  {calls: 0, otherCalls: 0, error: duplicateError, focus: true});
+  await edit('aside [name="inputs"]', '{"second":2}');
+  await click('aside button[type="submit"]');
+  assert.deepEqual(await cdp.evaluate('otherCalls'), [{id: 'other', label: 'Second draft', inputs: {second: 2}}]);
+  assert.deepEqual(await draftState(), {label: 'Summarize notes', inputs: acceptedInputsText,
+    invalid: 'false', error: '', status: '', calls: 0, runs: 0});
 });
 
 test('instances own DOM and listeners; destroy is isolated and stops detached controls', async () => {
@@ -477,8 +678,12 @@ test('instances own DOM and listeners; destroy is isolated and stops detached co
     window.sibling = document.createElement('p'); sibling.textContent = 'Caller content';
     document.querySelector('main').append(sibling);
     view.destroy(); view.destroy(); view.setState(host);
-    label.value = 'Detached label'; inputs.value = '{"detached":';
+    label.value = 'Detached label'; inputs.value = '{"detached":1,"detached":2}';
     oldForm.querySelector('[role="status"]').textContent = 'Detached status';
+    oldForm.querySelector('[role="alert"]').textContent = 'Detached error';
+    inputs.setAttribute('aria-invalid', 'detached');
+    inputs.dispatchEvent(new Event('input', {bubbles: true}));
+    label.dispatchEvent(new Event('input', {bubbles: true}));
     oldReset.click();
     oldForm.dispatchEvent(new Event('submit', {bubbles: true, cancelable: true}));
     other.setState({node: {id: 'other', label: 'Other node', inputs: {}}});`);
@@ -487,8 +692,21 @@ test('instances own DOM and listeners; destroy is isolated and stops detached co
   {main: 'Caller content', calls: 0, roots: 1});
   assert.equal(await cdp.evaluate('new Set(errorIds).size'), 2, 'Error descriptions belong to each instance.');
   assert.deepEqual(await cdp.evaluate(`({label: label.value, inputs: inputs.value,
-    status: oldForm.querySelector('[role="status"]').textContent})`),
-  {label: 'Detached label', inputs: '{"detached":', status: 'Detached status'});
+    status: oldForm.querySelector('[role="status"]').textContent,
+    error: oldForm.querySelector('[role="alert"]').textContent,
+    invalid: inputs.getAttribute('aria-invalid')})`),
+  {label: 'Detached label', inputs: '{"detached":1,"detached":2}', status: 'Detached status',
+    error: 'Detached error', invalid: 'detached'});
+  await cdp.evaluate(`inputs.value = '{"corrected":true}';
+    inputs.dispatchEvent(new Event('input', {bubbles: true}));
+    oldForm.dispatchEvent(new Event('submit', {bubbles: true, cancelable: true}));
+    oldReset.click();`);
+  assert.deepEqual(await cdp.evaluate(`({calls: changes.length, inputs: inputs.value,
+    status: oldForm.querySelector('[role="status"]').textContent,
+    error: oldForm.querySelector('[role="alert"]').textContent,
+    invalid: inputs.getAttribute('aria-invalid')})`),
+  {calls: 0, inputs: '{"corrected":true}', status: 'Detached status',
+    error: 'Detached error', invalid: 'detached'});
   await edit('aside [name="label"]', 'Independent edit');
   await click('aside button');
   assert.deepEqual(await cdp.evaluate('otherCalls'), [{id: 'other', label: 'Independent edit', inputs: {}}]);
