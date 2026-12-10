@@ -464,6 +464,9 @@ def archive_definition(code, operation="text"):
                       "type": text_type})
     ports.append({"id": "value", "direction": "out", "mode": "value", "cardinality": "one",
                   "type": value_type("json", {"type": "array"}) if operation == "list" else text_type})
+    if operation in {"list", "text"}:
+        ports.append({"id": "run", "direction": "in", "mode": "action", "cardinality": "one",
+                      "type": {"type": "null"}})
     return {"ports": ports, "defaults": {}, "execution": {"behavior": "read", "effects": ["local_read"]},
             "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
             "implementation": {"kind": "python", "code": dict(code)}}
