@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import FrozenInstanceError
 from fractions import Fraction
 from itertools import count
 import json
@@ -10,12 +11,13 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-from threading import Barrier
+from threading import Barrier, Event
 
 import plaina
+import plaina.durable_queue as durable_queue
 import pytest
 
-from plaina.durable_queue import DurableQueue, Limits, QueueError, Record
+from plaina.durable_queue import DurableQueue, ItemSnapshot, Limits, QueueError, Record
 from plaina.queue_policy import Policy
 
 
@@ -1224,3 +1226,328 @@ def test_version_one_refusals_preserve_complete_store_preimage(tmp_path, damage,
         {"limits": Limits(max_items=3)} if damage == "mismatched_limits" else {})))
     assert stored_image(path) == original
     assert path.read_bytes() == file_bytes
+
+
+def read_sql_item(path, item_id):
+    """Independent committed-row oracle using stdlib JSON and exact rationals."""
+    def rational(value):
+        if set(value) == {"numerator", "denominator"}:
+            return Fraction(value["numerator"], value["denominator"])
+        return value
+
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("BEGIN")
+        revision = db.execute("SELECT revision FROM meta").fetchone()[0]
+        identity, sequence, record, state, attempts = db.execute(
+            "SELECT id,sequence,record,state,attempts FROM items WHERE id=?", (item_id,)).fetchone()
+    item = json.loads(record, object_hook=rational)
+    assert item["id"] == identity
+    return revision, dict(item, sequence=sequence, state=state,
+                          attempts=json.loads(attempts, object_hook=rational))
+
+
+@pytest.fixture
+def inspection_store(tmp_path):
+    """Author a format-2 store independently, including substantial other work."""
+    path = tmp_path / "inspection.sqlite3"
+    limits = {"max_items": 32, "max_record_bytes": 65536, "max_payload_bytes": 1048576,
+              "max_evidence_bytes": 4096, "max_attempts": 4, "max_lease_seconds": 120}
+    selected_id = "chosen' OR 1=1 --"
+    evidence = {"transport": ["acknowledgement lost", {"body": "e" * 2000}]}
+    reconciliation = {"resolution": "retry", "at": {"numerator": 7, "denominator": 3},
+                      "evidence": {"effect": "absent", "worker": ["stopped"]}}
+    first = {"token": "retained-first", "claimant": "original-worker",
+             "claimed_at": {"numerator": 1, "denominator": 3},
+             "expires_at": {"numerator": 4, "denominator": 3},
+             "updated_at": {"numerator": 2, "denominator": 3},
+             "state": "unknown", "evidence": evidence, "reconciliation": reconciliation}
+    second = {"token": "retained-second", "claimant": "second-worker",
+              "claimed_at": 3, "expires_at": 5, "updated_at": 4, "state": "failed",
+              "evidence": {"failure": ["refused"]}, "reconciliation": {
+                  "resolution": "retry", "at": {"numerator": 13, "denominator": 3},
+                  "evidence": {"decision": ["try again"], "effect": "absent"}}}
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
+                   "revision INTEGER NOT NULL, next_sequence INTEGER NOT NULL, limits BLOB NOT NULL)")
+        db.execute("CREATE TABLE items(id TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE, "
+                   "record BLOB NOT NULL, state TEXT NOT NULL CHECK(state IN "
+                   "('queued','leased','completed','failed','unknown','cancelled')), attempts BLOB NOT NULL)")
+        db.execute("INSERT INTO meta VALUES(1,47,29,?)", (json.dumps(limits).encode(),))
+        for index in range(13):
+            identity = selected_id if index == 6 else f"unrelated-{index}"
+            record = {"id": identity, "payload": {"document": "w" * 16000, "parts": [index, None]},
+                      "priority": {"numerator": -6, "denominator": 8},
+                      "queued_at": {"numerator": 1, "denominator": 3}}
+            db.execute("INSERT INTO items VALUES(?,?,?,?,?)", (identity, index + 11,
+                json.dumps(record, indent=1).encode(), "queued",
+                json.dumps([first, second], indent=2).encode()))
+        db.execute("PRAGMA application_id=1346457905")
+        db.execute("PRAGMA user_version=2")
+        db.commit()
+    expected = {"id": selected_id, "payload": {"document": "w" * 16000, "parts": [6, None]},
+                "priority": Fraction(-3, 4), "queued_at": Fraction(1, 3), "sequence": 17,
+                "state": "queued", "attempts": [dict(first, claimed_at=Fraction(1, 3),
+                    expires_at=Fraction(4, 3), updated_at=Fraction(2, 3),
+                    reconciliation=dict(reconciliation, at=Fraction(7, 3))),
+                    dict(second, reconciliation=dict(second["reconciliation"], at=Fraction(13, 3)))]}
+    return path, selected_id, expected
+
+
+def test_inspect_authored_store_matches_literal_sql_and_snapshot_without_effects(inspection_store, tmp_path):
+    path, identity, expected = inspection_store
+    effect = tmp_path / "effect.txt"
+    effect.write_bytes(b"independent effect sentinel")
+    before = stored_rows(path)
+    assert read_sql_item(path, identity) == (47, expected)
+    with DurableQueue(path) as queue:
+        result = queue.inspect(identity)
+        assert result == ItemSnapshot(47, expected)
+        assert result.item == queue.snapshot().items[6]
+        assert type(result.item["priority"]) is Fraction
+        assert type(result.item["queued_at"]) is Fraction
+        assert type(result.item["attempts"][0]["claimed_at"]) is Fraction
+        assert type(result.item["attempts"][1]["reconciliation"]["at"]) is Fraction
+        with pytest.raises(FrozenInstanceError):
+            result.revision = 48
+        with pytest.raises(FrozenInstanceError):
+            result.item = {}
+    with DurableQueue(path) as reopened:
+        assert reopened.inspect(identity) == result
+    assert stored_rows(path) == before
+    assert effect.read_bytes() == b"independent effect sentinel"
+
+
+def test_inspect_decodes_only_selected_envelopes_with_parameterized_sql(inspection_store, monkeypatch):
+    path, identity, expected = inspection_store
+    with DurableQueue(path) as queue:
+        before = stored_rows(path)
+        selected = next(row for row in before[1] if row[0] == identity)
+        decoded, statements = [], []
+        native_connect, native_decode = sqlite3.connect, durable_queue.decode_json
+
+        class ObservedConnection(sqlite3.Connection):
+            def execute(self, statement, parameters=()):
+                statements.append((statement, parameters))
+                return super().execute(statement, parameters)
+
+        def connect(*args, **kwargs):
+            return native_connect(*args, factory=ObservedConnection, **kwargs)
+
+        def decode(body, **kwargs):
+            decoded.append(body)
+            return native_decode(body, **kwargs)
+
+        def forbidden_snapshot():
+            pytest.fail("point inspection materialized the queue")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", connect)
+            patch.setattr(durable_queue, "decode_json", decode)
+            patch.setattr(queue, "snapshot", forbidden_snapshot)
+            assert queue.inspect(identity) == ItemSnapshot(47, expected)
+        assert decoded == [selected[2], selected[4]]
+        assert [entry for entry in statements if "FROM items" in entry[0]] == [
+            ("SELECT * FROM items WHERE id=?", (identity,))]
+        assert stored_rows(path) == before
+
+
+def test_inspect_results_detach_payload_attempts_and_reconciliation(inspection_store):
+    path, identity, expected = inspection_store
+    with DurableQueue(path) as queue:
+        first, other = queue.inspect(identity), queue.inspect(identity)
+        snapshot = queue.snapshot()
+        first.item["payload"]["parts"].append("local edit")
+        first.item["attempts"][0]["evidence"]["transport"][1]["body"] = "local edit"
+        first.item["attempts"][0]["reconciliation"]["evidence"]["worker"].append("local edit")
+        first.item["attempts"].reverse()
+        first.item["attempts"].append({"local": True})
+        assert other == ItemSnapshot(47, expected)
+        assert snapshot.items[6] == expected
+        snapshot.items[6]["attempts"].clear()
+        assert queue.inspect(identity) == other
+    assert read_sql_item(path, identity) == (47, expected)
+
+
+def test_inspect_public_states_retains_exact_history_after_committed_ack_loss(tmp_path, monkeypatch):
+    path, effect = tmp_path / "q", tmp_path / "effect.txt"
+    effect.write_bytes(b"effect observed independently")
+    identities = ("leased", "completed", "failed", "unknown", "retry", "queued", "cancelled")
+    with DurableQueue(path) as queue:
+        revision = queue.enqueue([Record(identity, {"parts": [index, "caf\u00e9"]},
+            priority=10 - index, queued_at=Fraction(1, 3)) for index, identity in enumerate(identities)],
+            expected_revision=0)
+        revision = queue.cancel("cancelled", expected_revision=revision)
+        claimed = lease(queue, revision, now=Fraction(5, 3), lease_seconds=Fraction(7, 3), batch_size=5)
+        assert [item["id"] for item in claimed.items] == list(identities[:5])
+        tokens = {item["id"]: token(item) for item in claimed.items}
+        revision = claimed.revision
+        for outcome in ("completed", "failed", "unknown", "retry"):
+            revision = queue.settle(outcome, expected_revision=revision, token=tokens[outcome],
+                now=2, outcome="unknown" if outcome == "retry" else outcome,
+                evidence={"original": [outcome, {"receipt": "retained"}]})
+        revision = queue.reconcile("retry", expected_revision=revision, resolution="retry",
+            now=Fraction(7, 3), evidence={"readback": ["absent"], "worker": "stopped"})
+        retried = lease(queue, revision, now=3, lease_seconds=2)
+        assert retried.items[0]["id"] == "retry"
+        revision = queue.settle("retry", expected_revision=retried.revision,
+            token=token(retried.items[0]), now=Fraction(10, 3), outcome="unknown",
+            evidence={"second": ["timeout"]})
+        native_connect = sqlite3.connect
+
+        class LostAcknowledgement(sqlite3.Connection):
+            def commit(self):
+                super().commit()  # The real durable publication precedes the simulated loss.
+                error = sqlite3.OperationalError("injected acknowledgement loss after commit")
+                error.sqlite_errorcode = sqlite3.SQLITE_IOERR
+                raise error
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", lambda *args, **kwargs: native_connect(
+                *args, factory=LostAcknowledgement, **kwargs))
+            reject("storage_error", lambda: queue.reconcile("retry", expected_revision=revision,
+                resolution="retry", now=Fraction(11, 3),
+                evidence={"readback": ["absent again"], "worker": "stopped"}))
+        assert read_sql_item(path, "retry")[0] == revision + 1
+    with DurableQueue(path) as queue, DurableQueue(path) as writer:
+        before = stored_rows(path)
+        snapshot = queue.snapshot()
+        for identity in identities:
+            expected_revision, expected = read_sql_item(path, identity)
+            result = queue.inspect(identity)
+            assert result == ItemSnapshot(expected_revision, expected)
+            assert result.item == next(item for item in snapshot.items if item["id"] == identity)
+        retry = queue.inspect("retry")
+        assert retry.item["state"] == "queued"
+        assert [attempt["state"] for attempt in retry.item["attempts"]] == ["unknown", "unknown"]
+        assert [attempt["evidence"] for attempt in retry.item["attempts"]] == [
+            {"original": ["retry", {"receipt": "retained"}]}, {"second": ["timeout"]}]
+        assert [attempt["reconciliation"] for attempt in retry.item["attempts"]] == [
+            {"resolution": "retry", "at": Fraction(7, 3),
+             "evidence": {"readback": ["absent"], "worker": "stopped"}},
+            {"resolution": "retry", "at": Fraction(11, 3),
+             "evidence": {"readback": ["absent again"], "worker": "stopped"}}]
+        assert stored_rows(path) == before
+        assert effect.read_bytes() == b"effect observed independently"
+        observed = queue.inspect("queued")
+        writer.enqueue([Record("unrelated", {})], expected_revision=observed.revision)
+        before = stored_rows(path)
+        reject("stale_revision", lambda: queue.cancel("queued", expected_revision=observed.revision))
+        assert stored_rows(path) == before
+
+
+@pytest.mark.parametrize("identity", [None, True, 3, "", "x" * 257, "\u00e9" * 129,
+                                    "bad\nidentity", "bad\x7fidentity", "\ud800"])
+def test_inspect_invalid_identity_precedes_transaction_and_can_be_corrected(
+        inspection_store, tmp_path, monkeypatch, identity):
+    path, valid, expected = inspection_store
+    effect = tmp_path / "effect.txt"
+    effect.write_bytes(b"unchanged")
+    with DurableQueue(path) as queue:
+        before = stored_rows(path)
+        with monkeypatch.context() as patch:
+            def forbidden_connect(*args, **kwargs):
+                pytest.fail("malformed identity opened a transaction")
+            patch.setattr(sqlite3, "connect", forbidden_connect)
+            reject("invalid_identity", lambda: queue.inspect(identity))
+        assert stored_rows(path) == before
+        assert effect.read_bytes() == b"unchanged"
+        assert queue.inspect(valid) == ItemSnapshot(47, expected)
+        assert stored_rows(path) == before
+
+
+def test_inspect_missing_closed_and_native_read_refusal_leave_store_and_effect_intact(
+        inspection_store, tmp_path, monkeypatch):
+    path, identity, expected = inspection_store
+    effect = tmp_path / "effect.txt"
+    effect.write_bytes(b"unchanged")
+    with DurableQueue(path) as queue:
+        before = stored_rows(path)
+        reject("missing_item", lambda: queue.inspect("not retained"))
+        assert stored_rows(path) == before
+        assert effect.read_bytes() == b"unchanged"
+        assert queue.inspect(identity) == ItemSnapshot(47, expected)
+        native_connect = sqlite3.connect
+        denied = []
+
+        def authorizer(action, table, column, *_args):
+            if action == sqlite3.SQLITE_READ and table == "items" and column == "record":
+                denied.append((table, column))
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def connect(*args, **kwargs):
+            db = native_connect(*args, **kwargs)
+            db.set_authorizer(authorizer)
+            return db
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", connect)
+            with pytest.raises(QueueError) as caught:
+                queue.inspect(identity)
+            assert caught.value.code == "storage_error"
+            assert isinstance(caught.value.__cause__, sqlite3.DatabaseError)
+        assert denied == [("items", "record")]
+        assert stored_rows(path) == before
+        assert effect.read_bytes() == b"unchanged"
+        assert queue.inspect(identity) == ItemSnapshot(47, expected)
+        # Use a native exclusive lock with a zero wait, rather than simulating SQLITE_BUSY.
+        with closing(native_connect(path, isolation_level=None)) as blocker:
+            blocker.execute("BEGIN EXCLUSIVE")
+            with monkeypatch.context() as patch:
+                def impatient_connect(*args, **kwargs):
+                    return native_connect(*args, **dict(kwargs, timeout=0))
+                patch.setattr(sqlite3, "connect", impatient_connect)
+                reject("busy", lambda: queue.inspect(identity))
+            blocker.rollback()
+        assert stored_rows(path) == before
+        assert effect.read_bytes() == b"unchanged"
+        assert queue.inspect(identity) == ItemSnapshot(47, expected)
+    reject("closed", lambda: queue.inspect(identity))
+    assert stored_rows(path) == before
+    assert effect.read_bytes() == b"unchanged"
+
+
+def test_inspect_expired_lease_does_not_grant_retry(tmp_path):
+    path, effect = tmp_path / "q", tmp_path / "effect.txt"
+    effect.write_bytes(b"no new effect")
+    with DurableQueue(path) as queue:
+        queue.enqueue([Record("expired", {})], expected_revision=0)
+        claimed = lease(queue, 1, now=0, lease_seconds=1)
+    with DurableQueue(path) as queue:
+        before = stored_rows(path)
+        assert queue.inspect("expired") == ItemSnapshot(2, claimed.items[0])
+        assert lease(queue, 2, now=100).items == ()
+        assert queue.inspect("expired").item["state"] == "leased"
+        assert stored_rows(path) == before
+        assert effect.read_bytes() == b"no new effect"
+
+
+def test_inspect_revision_and_item_share_read_snapshot_during_writer_commit(tmp_path, monkeypatch):
+    path = tmp_path / "q"
+    with DurableQueue(path) as reader, DurableQueue(path) as writer:
+        reader.enqueue([Record("selected", {"parts": [1]}), Record("other", {})], expected_revision=0)
+        # WAL permits a real writer commit while the old read transaction stays open.
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        old_revision, old_item = read_sql_item(path, "selected")
+        revision_read, committed = Event(), Event()
+        native_revision = reader._revision
+
+        def paused_revision(db):
+            revision = native_revision(db)
+            revision_read.set()
+            assert committed.wait(10), "writer did not finish within the bound"
+            return revision
+
+        monkeypatch.setattr(reader, "_revision", paused_revision)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(reader.inspect, "selected")
+            try:
+                assert revision_read.wait(10), "reader did not establish its snapshot"
+                assert writer.cancel("selected", expected_revision=old_revision) == old_revision + 1
+                assert read_sql_item(path, "selected")[1]["state"] == "cancelled"
+            finally:
+                committed.set()
+            result = future.result(timeout=15)
+        assert result == ItemSnapshot(old_revision, old_item)
+        assert reader.inspect("selected") == ItemSnapshot(old_revision + 1, dict(old_item, state="cancelled"))

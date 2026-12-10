@@ -81,6 +81,14 @@ class Snapshot:
 
 
 @dataclass(frozen=True)
+class ItemSnapshot:
+    """One retained item at a queue revision; nested JSON remains mutable."""
+
+    revision: int
+    item: dict
+
+
+@dataclass(frozen=True)
 class Claims:
     """Only the items admitted by this claim, in policy order."""
 
@@ -304,6 +312,14 @@ class DurableQueue:
             revision = self._revision(db)
             items = tuple(self._item(row) for row in db.execute("SELECT * FROM items ORDER BY sequence"))
             return Snapshot(revision, items)
+
+    def inspect(self, item_id: str) -> ItemSnapshot:
+        """Read only the selected item and revision, without changing queue state."""
+        item_id = _identifier(item_id)
+        with self._transaction() as db:
+            revision = self._revision(db)
+            item = self._item(db.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone())
+            return ItemSnapshot(revision, item)
 
     def enqueue(self, records: Iterable[Record], *, expected_revision: int) -> int:
         """Atomically admit an entire nonempty batch; identities remain reserved."""
