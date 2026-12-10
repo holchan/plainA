@@ -1,8 +1,9 @@
 # Select events and explicitly trigger a node
 
 `plaina.events` reads bounded change hints, selects them and offers one synchronous
-explicit tick. Opening, editing, inspecting, projecting, matching and previewing submit
-no work. A caller supplies both selected sources and exact authorized commands.
+explicit tick. Opening, editing and current-value evaluation submit no work.
+A caller can explicitly retain one observation, or supply selected sources and
+exact authorized commands to Tick.
 There is no polling loop, background process or automatic continuation.
 
 ## Run the example
@@ -46,7 +47,7 @@ fabricates an occurrence or rewrites the input.
 
 `event_definition(code, operation)` declares `select`, `match`, `project`,
 `inspect`, `changes` or `tick` using the ordinary `execute(context, inputs) -> outputs` ABI.
-Inputs and `value` outputs declare the same tagged JSON type. For example,
+Value inputs and `value` outputs declare the same tagged JSON type. For example,
 Project can select all four hint fields and connect its `value` to Match's
 `event` through an ordinary current-value binding. Evaluation resolves that
 connection without submitting work. The three pure leaves return a
@@ -56,6 +57,22 @@ has an explicit `run` action and JSON `request` input. Its conservative effects
 are `local_read`, `local_commit`, `inference`; only those closed runtime effect
 kinds are supported. Installed event source must match the retained declaration
 digest, and the runtime enforces its installed artifact binding.
+
+New Select, Match, Project and Inspector declarations append a `run` input
+action (cardinality one, null schema) after their existing value ports. Submit
+`execution.submit` to that action to retain just that operation's exact result
+and consumed input observations. Select/Match/Project stay pure; Inspector stays
+`read/local_read`. Their defaults and empty state are unchanged. A capture does
+not tick, claim work, advance a cursor, submit a connected consumer or execute
+the inspected object. A connected explicit sink still needs its own authorized
+submission. The capture's own closure and execution records are legitimate new
+workspace observations.
+
+Persisted value-only declarations keep their original ports and still preview.
+Submitting `run` to one returns `missing_port`. To enable capture, publish an
+additive declaration and explicitly adopt it with `graph.edit`, using the current
+graph revision. Adoption preserves the instance and its compatible state; it
+does not rewrite historical definitions or saved observations.
 
 ## Compose Changes with Select
 
@@ -135,6 +152,63 @@ command preserve the saved observation; a fresh read can see later hints. The
 explicit reader itself legitimately adds closure and execution hints, including
 its accepted/running records before the read and its terminal record afterward.
 Those hints remain in the stream. Explicit capture does not tick or deliver work.
+
+## Retain a filtered batch and reopen it
+
+After publishing the Changes and Select definitions above, apply `edits` and
+retain the selected page through Select's ordinary action. Here `runtime` is an
+open workspace host, `composition_ref` is the composition containing the nodes,
+and `workspace_path` is its directory:
+
+```python
+from plaina.runtime import open_workspace
+
+placed = runtime.invoke({"id": "place-filtered-reader", "op": "graph.edit", "args": {
+    "composition": composition_ref,
+    "expected_revision": runtime.inspect(composition_ref)["body"]["graph_revision"],
+    "edits": edits,
+}})
+assert placed["disposition"] == "accepted", placed
+selected_instance = placed["refs"]["select"]
+command = {"id": "retain-filtered-page-1", "op": "execution.submit", "args": {
+    "target": {"node": selected_instance, "port": "run"},
+    "expected_definition": runtime.inspect(selected_instance)["body"]["definition"]["revision"],
+    "inputs": {}, "parent": None,
+}}
+receipt = runtime.invoke(command)
+assert receipt["disposition"] == "accepted", receipt
+execution = receipt["refs"]["execution"]
+assert runtime.inspect(execution)["body"]["status"] == "succeeded"
+saved = runtime.read({"kind": "execution_output", "execution": execution, "port": "value"})
+assert saved["value"]["kind"] == "json"
+assert all(hint["ref"] == text_ref and hint["kind"] == "state"
+           for hint in saved["value"]["value"]["changes"])
+consumed = runtime.inspect(execution)["body"]["inputs"]["batch"]
+runtime.close()
+
+with open_workspace(workspace_path) as reopened:
+    assert reopened.invoke(command) == receipt  # Replay creates no new read or occurrence.
+    assert reopened.read({"kind": "execution_output", "execution": execution,
+                          "port": "value"}) == saved
+    assert reopened.inspect(execution)["body"]["inputs"]["batch"] == consumed
+```
+
+Raw Changes returns an unfiltered hint page. This retained derived observation
+contains only the selected raw hints, preserving their duplicates, order, cursor
+and reset flag. Its saved input retains the original page and ordinary source
+evidence. Hint revisions do not become current object authority. Later producer
+state edits affect new previews and fresh command IDs; the original inputs and
+outputs stay unchanged. Inspector's current preview observes the target now;
+an Inspector `run` saves the exact snapshot read on that occurrence, including
+its revision and body. Neither observation authorizes delivery: explicit Tick
+separately checks current objects and submits only caller-authored commands.
+
+Wrong tagged inputs and missing required inputs are refused before admission.
+Well-typed invalid selectors, duplicate projection fields, malformed/oversized
+batches and missing inspected references can instead produce an accepted
+execution marked `failed` with no outputs. Inspect that execution, correct the
+producer state or inputs, and use a fresh command ID to capture again. Replaying
+the old ID returns its original receipt and preserves its failure evidence.
 
 ## Explicit Tick
 
@@ -275,7 +349,7 @@ acyclic declaration checks.
 From the repository root, with plainA and pytest installed:
 
 ```powershell
-python -m pytest tests/test_events.py -q
+python -m pytest tests/test_event_capture.py tests/test_events.py tests/test_definitions.py -q
 ```
 
 The tests count target calls under duplicate, reordered, stale and reset hints;
@@ -286,6 +360,10 @@ pending state and reopen without replay. The tests do not call a live inference
 provider. Changes tests also compare complete persisted records and a real sink
 sentinel across repeated evaluation, traverse ordered pages, check cursor reuse
 and reset, count real boundary calls, and reopen/replay a saved explicit batch.
+Capture tests retain exact derived results and inspected state, distinguish
+refusal from failed accepted executions, recover through state edits, and adopt
+a legacy value-only declaration explicitly. They check SQL records and real
+sink bytes across previews, capture, close/reopen and command replay.
 
 Automatic scheduling, durable wake delivery, streaming, external writes,
 interrupt/resume, multi-owner transactions and cross-owner draft clearing are
