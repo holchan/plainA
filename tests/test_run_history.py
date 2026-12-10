@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from copy import deepcopy
 import json
 import sqlite3
 import subprocess
@@ -10,7 +11,7 @@ from threading import Event
 
 import pytest
 
-from plaina.api import ApiError
+from plaina.api import ApiError, MAX_BYTES
 from plaina.run_history import RunHistory
 from plaina.runtime import open_workspace
 from test_runtime import EMPTY_STATE, add, command, definition, edit, page, port, put, repeat_graph, submit
@@ -63,6 +64,311 @@ def assert_snapshot(record, snapshot):
         assert record[key] == snapshot["body"][key]
     error = snapshot["body"]["error"]
     assert record["error_code"] == (None if error is None else error["code"])
+
+
+def submit_port(runtime, node_ref, action, command_id):
+    return command(runtime, "execution.submit", {
+        "target": {"node": node_ref, "port": action},
+        "expected_definition": runtime.inspect(node_ref)["body"]["definition"]["revision"],
+        "inputs": {}, "parent": None}, command_id)["refs"]["execution"]
+
+
+def action_pair(runtime, second="Run", source=None):
+    return definition(runtime, runtime.sources, source or '''
+from pathlib import Path
+
+def execute(context, inputs):
+    action = context.runtime.inspect(context.execution)["body"]["target"]["port"]
+    with (Path(context.runtime.workspace.path) / "effects.txt").open("ab") as stream:
+        stream.write((action + "\\n").encode("utf-8"))
+    return ({"value": {"kind": "text", "value": "retained-private-payload" * 10000}}
+            if action == "run" else {"undeclared": {"kind": "text", "value": "failed"}})
+''', [port("run", "in", action=True), port(second, "in", action=True), port("value")],
+        "explicit", ["local_commit"])
+
+
+def action_composition(runtime, leaf, second):
+    return put(runtime, {"ports": [port("start", "in", action=True)], "defaults": {},
+        "state": EMPTY_STATE, "execution": {"behavior": "explicit", "effects": ["local_commit"]},
+        "implementation": {"kind": "composition", "children": [
+            {"key": "leaf", "definition": leaf, "settings": {}}],
+            "bindings": [], "exposed": {}, "actions": [
+                {"edge": edge, "source": {"child": "$entry", "port": "start"},
+                 "target": {"child": "leaf", "port": action}, "gate": None}
+                for edge, action in (("first", "run"), ("again", "run"), ("last", second))]}})
+
+
+@pytest.mark.parametrize("second", ["Run", " run.%_雪🚀 "])
+def test_exact_action_ports_select_captured_targets_with_all_filters(tmp_path, monkeypatch, second):
+    with open_workspace(tmp_path) as runtime:
+        snapshots = capture_executions(runtime, monkeypatch)
+        leaf = action_pair(runtime, second)
+        wrapper = action_composition(runtime, leaf, second)
+        placed = edit(runtime, page(runtime), [add("one", leaf), add("two", leaf), add("group", wrapper)])["refs"]
+        one, two, group = placed["one"], placed["two"], placed["group"]
+        first = submit_port(runtime, one, "run", "one-run")
+        other = submit_port(runtime, one, second, "one-other")
+        another = submit_port(runtime, two, "run", "two-run")
+        root = submit_port(runtime, group, "start", "group-start")
+        # Child Refs come from actual nested public submissions, not history selection.
+        children = [snapshot for snapshot in snapshots.values() if snapshot["body"]["parent"] is not None]
+        assert len(children) == 3
+        child_first, child_again, child_other = [snapshot["ref"] for snapshot in children]
+        child_node = children[0]["body"]["target"]["node"]
+        assert [snapshot["body"]["target"] for snapshot in children] == [
+            {"node": child_node, "port": "run"}, {"node": child_node, "port": "run"},
+            {"node": child_node, "port": second}]
+        assert [snapshot["body"]["parent"] for snapshot in children] == [
+            {"execution": root, "edge": edge, "iteration": 0} for edge in ("first", "again", "last")]
+        before = durable_rows(runtime.workspace.database)
+        effects = (tmp_path / "effects.txt").read_bytes()
+        assert effects == ("run\n" + second + "\nrun\nrun\nrun\n" + second + "\n").encode("utf-8")
+        history = RunHistory(runtime.workspace)
+        from plaina.api import decode
+
+        def summary_only(data):
+            assert b"retained-private-payload" not in data
+            value = decode(data)
+            assert not {"inputs", "outputs", "closure"}.intersection(value)
+            return value
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("History must not submit, load code, decode retained bodies or write")
+
+        monkeypatch.setattr("plaina.run_history.decode", summary_only)
+        monkeypatch.setattr("plaina.workspace.decode", forbidden)
+        monkeypatch.setattr(runtime, "invoke", forbidden)
+        monkeypatch.setattr(runtime, "_run", forbidden)
+        monkeypatch.setattr(runtime.sources, "read", forbidden)
+        monkeypatch.setattr(runtime.workspace, "write", forbidden)
+
+        def browse(expected, **selection):
+            untouched = deepcopy(selection)
+            result = history.page(limit=1, **selection)
+            records = list(result["records"])
+            while result["next_cursor"] is not None:
+                cursor = result["next_cursor"]
+                assert cursor["version"] == 3
+                assert cursor["parent"] == selection.get("parent")
+                assert cursor["target_port"] == selection["target_port"]
+                result = history.page(limit=2, cursor=cursor, **selection)
+                records.extend(result["records"])
+            assert [record["execution_id"] for record in records] == expected
+            for record in records:
+                assert_snapshot(record, snapshots[record["execution_id"]])
+                assert set(record) == {"execution_id", "ref", "revision", "command_id", "target", "definition",
+                    "parent", "status", "dispatch", "error_code", "created_sequence", "observed_sequence",
+                    "receipt", "timings"}
+                assert record["receipt"]["refs"]["execution"] == record["ref"]
+                assert record["receipt"]["disposition"] == "accepted"
+                assert set(record["timings"].values()) == {None}
+            assert selection == untouched
+            assert durable_rows(runtime.workspace.database) == before
+            assert (tmp_path / "effects.txt").read_bytes() == effects
+
+        browse([child_again["object"], child_first["object"], another["object"], first["object"]], target_port="run")
+        browse([child_other["object"], other["object"]], target_port=second)
+        browse([first["object"]], target=one, target_port="run")
+        browse([other["object"]], target=one, target_port=second, status="failed")
+        browse([], target=one, target_port="run", status="failed")
+        browse([another["object"], first["object"]], target_port="run", parent="root", status="succeeded")
+        browse([other["object"]], target_port=second, parent="root", status="failed")
+        browse([child_again["object"], child_first["object"]], target_port="run", parent=root,
+               target=child_node, status="succeeded")
+        browse([], target_port="run", parent=root, status="failed")
+        browse([child_other["object"]], target_port=second, parent=root, status="failed")
+        browse([], target_port=second, parent=child_first)
+        browse([root["object"]], target_port="start", parent="root", status="failed")
+        for missing in ("RUN", "ru", "run%", "absent", "run.%_雪🚀", " run ", "' OR 1=1 --"):
+            browse([], target_port=missing)
+        selected = history.page(limit=1, target=child_node, parent=root, target_port="run")
+        saved = deepcopy(selected["next_cursor"])
+        selected["records"][0]["target"]["node"].clear()
+        selected["next_cursor"]["target"].clear()
+        selected["next_cursor"]["parent"].clear()
+        selected["next_cursor"]["target_port"] = "changed"
+        continued = history.page(cursor=saved, target=child_node, parent=root, target_port="run")
+        assert [record["ref"] for record in continued["records"]] == [child_first]
+        assert history.get(child_again)["target"] == {"node": child_node, "port": "run"}
+        assert durable_rows(runtime.workspace.database) == before
+        assert (tmp_path / "effects.txt").read_bytes() == effects
+
+
+def test_port_cursor_retains_running_revision_new_occurrences_adoption_and_reopen(tmp_path):
+    with open_workspace(tmp_path) as runtime:
+        leaf = action_pair(runtime, source='''
+from pathlib import Path
+
+def execute(context, inputs):
+    action = context.runtime.inspect(context.execution)["body"]["target"]["port"]
+    if action == "run" and not context.runtime.entered.is_set():
+        context.runtime.executions.append(context.execution)
+        context.runtime.entered.set()
+        if not context.runtime.finish.wait(10): raise RuntimeError("test deadline")
+    with (Path(context.runtime.workspace.path) / "effects.txt").open("ab") as stream:
+        stream.write((action + "\\n").encode("utf-8"))
+    return {}
+''')
+        owner = page(runtime)
+        placed = edit(runtime, owner, [add("one", leaf), add("two", leaf)])["refs"]
+        one, two = placed["one"], placed["two"]
+        runtime.executions, runtime.entered, runtime.finish = [], Event(), Event()
+        history = RunHistory(runtime.workspace)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(submit_port, runtime, one, "run", "running")
+            try:
+                assert runtime.entered.wait(10)
+                running = runtime.executions[0]
+                snapshot = runtime.inspect(running)
+                assert snapshot["body"]["status"] == "running"
+                quick = submit_port(runtime, two, "run", "quick")
+                submit_port(runtime, one, "Run", "other-action")
+                before = durable_rows(runtime.workspace.database)
+                effects = (tmp_path / "effects.txt").read_bytes()
+                initial = history.page(limit=1, target_port="run", parent="root")
+                assert [record["ref"] for record in initial["records"]] == [quick]
+                cursor = json.loads(json.dumps(initial["next_cursor"]))
+                assert durable_rows(runtime.workspace.database) == before
+                assert (tmp_path / "effects.txt").read_bytes() == effects
+                runtime.finish.set()
+                assert future.result(timeout=10) == running
+                newer = submit_port(runtime, one, "run", "later")
+            finally:
+                runtime.finish.set()
+        continuation = history.page(limit=2, cursor=cursor, target_port="run", parent="root")
+        assert continuation["through"] == initial["through"]
+        assert continuation["next_cursor"] is None
+        assert [record["ref"] for record in initial["records"] + continuation["records"]] == [quick, running]
+        assert_snapshot(continuation["records"][0], snapshot)
+        fresh = history.page(target_port="run", parent="root")
+        assert [record["ref"] for record in fresh["records"]] == [newer, quick, running]
+        assert fresh["records"][-1]["status"] == "succeeded"
+        assert fresh["records"][-1]["revision"] != snapshot["revision"]
+        assert history.page(target_port="run", status="running")["records"] == []
+        old_first = history.page(limit=1, target=one, target_port="Run")
+        assert old_first["next_cursor"] is None
+        submit_port(runtime, one, "Run", "other-action-2")
+        old_first = history.page(limit=1, target=one, target_port="Run")
+        old_cursor = json.loads(json.dumps(old_first["next_cursor"]))
+        old_continued = history.page(cursor=old_cursor, target=one, target_port="Run")
+        assert [record["command_id"] for record in old_first["records"] + old_continued["records"]] == [
+            "other-action-2", "other-action"]
+        replacement = action_pair(runtime, second="replacement")
+        # No settings edit: adoption explicitly removes Run from this instance.
+        edit(runtime, owner, [{"kind": "adopt", "child": "one", "definition": replacement}])
+        replaced = submit_port(runtime, one, "replacement", "replacement")
+        before = durable_rows(runtime.workspace.database)
+        effects = (tmp_path / "effects.txt").read_bytes()
+        old = history.page(target=one, target_port="Run")
+        assert [record["command_id"] for record in old["records"]] == ["other-action-2", "other-action"]
+        assert all(record["definition"] == leaf for record in old["records"])
+        assert history.page(cursor=old_cursor, target=one, target_port="Run") == old_continued
+        assert [record["ref"] for record in history.page(target=one, target_port="replacement")["records"]] == [replaced]
+        assert history.page(cursor=cursor, target_port="run", parent="root") == continuation
+        assert durable_rows(runtime.workspace.database) == before
+        assert (tmp_path / "effects.txt").read_bytes() == effects
+    with open_workspace(tmp_path) as runtime:
+        history = RunHistory(runtime.workspace)
+        before = durable_rows(runtime.workspace.database)
+        assert history.page(cursor=cursor, target_port="run", parent="root") == continuation
+        assert history.page(target=one, target_port="Run")["records"] == old["records"]
+        assert history.page(cursor=old_cursor, target=one, target_port="Run") == old_continued
+        assert durable_rows(runtime.workspace.database) == before
+        assert (tmp_path / "effects.txt").read_bytes() == effects
+
+
+def test_port_cursor_refusals_preserve_saved_cursor_and_legacy_meaning(tmp_path):
+    with open_workspace(tmp_path) as runtime:
+        leaf = action_pair(runtime)
+        wrapper = action_composition(runtime, leaf, "Run")
+        group = edit(runtime, page(runtime), [add("group", wrapper)])["refs"]["group"]
+        root = submit_port(runtime, group, "start", "group")
+        history = RunHistory(runtime.workspace)
+        children = history.page(parent=root)["records"]
+        child_node = children[0]["target"]["node"]
+        selection = {"status": "succeeded", "target": child_node, "parent": root, "target_port": "run"}
+        cursor = history.page(limit=1, **selection)["next_cursor"]
+        assert set(cursor) == {"version", "workspace", "through", "before", "status", "target", "parent", "target_port"}
+        assert cursor["version"] == 3
+        before = durable_rows(runtime.workspace.database)
+        effects = (tmp_path / "effects.txt").read_bytes()
+        expected = history.page(cursor=cursor, **selection)
+        malformed = [{key: value for key, value in cursor.items() if key != field} for field in cursor]
+        malformed += [{**cursor, key: value} for key, value in (
+            ("version", 1), ("version", 2), ("version", 4), ("version", True),
+            ("workspace", "foreign"), ("through", cursor["through"] + 100),
+            ("through", 2**63), ("before", -1), ("before", True), ("before", 1.5),
+            ("before", "1"), ("before", cursor["through"] + 1), ("through", False),
+            ("target_port", None), ("target_port", ""), ("target_port", []), ("target_port", "\ud800"),
+            ("parent", []), ("target", {}), ("status", []), ("extra", "private-test-value"))]
+        cases = [{**selection, "cursor": invalid} for invalid in malformed]
+        cases += [{**selection, "cursor": cursor, key: value} for key, value in (
+            ("target_port", None), ("target_port", "Run"), ("status", "failed"),
+            ("target", None), ("parent", None), ("parent", "root"))]
+        for args in cases:
+            untouched = deepcopy(args)
+            with pytest.raises(ApiError) as caught:
+                history.page(**args)
+            assert caught.value.error["code"] == "invalid_selection"
+            assert "private-test-value" not in json.dumps(caught.value.error)
+            assert args == untouched
+            assert durable_rows(runtime.workspace.database) == before
+        # Saved old-format fixtures retain all ports, even on the same node.
+        base = {key: value for key, value in cursor.items() if key not in ("parent", "target_port")}
+        base.update(version=1, status=None, target=child_node, before=cursor["through"])
+        v2 = {**base, "version": 2, "parent": root}
+        for legacy, parent in ((base, None), (v2, root)):
+            records = history.page(cursor=legacy, target=child_node, parent=parent)["records"]
+            assert [record["ref"] for record in records] == [record["ref"] for record in children]
+            assert [record["target"]["port"] for record in records] == ["Run", "run", "run"]
+            with pytest.raises(ApiError) as caught:
+                history.page(cursor=legacy, target=child_node, parent=parent, target_port="run")
+            assert caught.value.error["code"] == "invalid_selection"
+        assert history.page(cursor=cursor, **selection) == expected
+        assert len(history.page(**selection)["records"]) == 2
+        assert (tmp_path / "effects.txt").read_bytes() == effects
+        assert durable_rows(runtime.workspace.database) == before
+    with open_workspace(tmp_path / "foreign") as runtime:
+        with pytest.raises(ApiError) as caught:
+            RunHistory(runtime.workspace).page(cursor=cursor, target_port="run")
+        assert caught.value.error["code"] == "invalid_selection"
+
+
+def test_invalid_port_text_fails_before_sql_and_native_failures_remain_visible(tmp_path, monkeypatch):
+    class StringSubclass(str):
+        pass
+
+    with open_workspace(tmp_path) as runtime:
+        history = RunHistory(runtime.workspace)
+        before = durable_rows(runtime.workspace.database)
+
+        def forbidden():
+            pytest.fail("Invalid port text must fail before SQL")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime.workspace, "read", forbidden)
+            for value in ("", True, False, 3, 1.5, [], {}, b"run", StringSubclass("run"), "\ud800"):
+                with pytest.raises(ApiError) as caught:
+                    history.page(target_port=value)
+                assert caught.value.error["code"] == "invalid_selection"
+                assert caught.value.error["refs"] == caught.value.error["evidence"] == []
+            for value in ("x" * MAX_BYTES, "雪" * (MAX_BYTES // 3)):
+                with pytest.raises(ApiError) as caught:
+                    history.page(target_port=value)
+                assert caught.value.error["code"] == "size_limit"
+        assert history.page(target_port="unknown")["records"] == []
+        assert durable_rows(runtime.workspace.database) == before
+        # A real SQLite connection failure, not a fake empty history result.
+        database = runtime.workspace.database
+        runtime.workspace.database = tmp_path / "missing-directory" / "workspace.sqlite3"
+        try:
+            with pytest.raises(sqlite3.OperationalError):
+                history.page(target_port="run")
+        finally:
+            runtime.workspace.database = database
+    with pytest.raises(ApiError) as caught:
+        history.page(target_port="run")
+    assert caught.value.error["code"] == "interrupted"
 
 
 def test_empty_history_and_edits_do_not_create_executions(tmp_path):
@@ -595,6 +901,8 @@ with open_workspace(sys.argv[1]) as runtime: runtime.invoke(json.loads(sys.argv[
         sentinel = (tmp_path / "effects.txt").read_bytes()
         record = history.page(parent=root)["records"][0]
         assert_snapshot(record, snapshot)
+        assert history.page(parent=root, target_port="run")["records"] == [record]
+        assert history.page(parent=root, target_port="Run")["records"] == []
         assert record["status"] == "interrupted"
         assert record["dispatch"] == "unknown"
         assert record["error_code"] == "dispatch_unknown"
@@ -605,6 +913,7 @@ with open_workspace(sys.argv[1]) as runtime: runtime.invoke(json.loads(sys.argv[
         assert roots[0]["status"] == "interrupted"
         assert history.page(parent=child)["records"] == []
         assert history.page(status="succeeded")["records"] == []
+        assert history.page(status="succeeded", target_port="run")["records"] == []
         assert durable_rows(runtime.workspace.database) == before
         assert (tmp_path / "effects.txt").read_bytes() == sentinel
     assert (tmp_path / "effects.txt").read_text() == "attempted\n"

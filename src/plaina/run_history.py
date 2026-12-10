@@ -1,6 +1,6 @@
 """Read-only execution summaries derived from the canonical workspace history."""
 
-from .api import ApiError, decode, validate_record
+from .api import ApiError, decode, encode, validate_record
 from .workspace import Workspace
 
 
@@ -40,6 +40,17 @@ def _invalid(message):
     raise ApiError("invalid_selection", message)
 
 
+def _validate_port(value):
+    if type(value) is not str or not value:
+        _invalid("Target port must be a nonempty strict-Unicode string")
+    try:
+        encode(value)
+    except ApiError as error:
+        if error.error["code"] == "size_limit":
+            raise
+        _invalid("Target port must be a nonempty strict-Unicode string")
+
+
 class RunHistory:
     """Borrow an open Workspace; never open, recover, execute or close its host.
 
@@ -52,10 +63,12 @@ class RunHistory:
             raise TypeError("RunHistory requires an open Workspace")
         self.workspace = workspace
 
-    def page(self, *, limit=100, cursor=None, status=None, target=None, parent=None):
+    def page(self, *, limit=100, cursor=None, status=None, target=None, parent=None,
+             target_port=None):
         """Return records and a nullable continuation cursor bound to the filters.
 
         Status is an exact execution status; target is an exact instance Ref.
+        Target port matches captured target.port exactly, independently of target.
         Parent is None (all), 'root' (no parent), or an execution Ref (direct children).
         Continue with the same filters. Start without a cursor to refresh.
         """
@@ -63,6 +76,8 @@ class RunHistory:
             _invalid("History limit must be 1..1000")
         if status is not None and (type(status) is not str or status not in _STATUSES):
             _invalid("Unknown execution status")
+        if target_port is not None:
+            _validate_port(target_port)
         if target is not None:
             validate_record("Ref", target, "invalid_selection")
             self.workspace.object_id(target)
@@ -75,7 +90,7 @@ class RunHistory:
                 _invalid("Parent must be 'root' or an execution Ref")
             self.workspace.object_id(parent)
         if cursor is not None:
-            self._validate_cursor(cursor, status, target, parent)
+            self._validate_cursor(cursor, status, target, parent, target_port)
 
         with self.workspace.read() as connection:
             connection.execute("PRAGMA query_only=ON")
@@ -105,23 +120,28 @@ class RunHistory:
                 WHERE c.created_sequence<=:before
                     AND (:status IS NULL OR json_extract(r.body, '$.status')=:status)
                     AND (:target IS NULL OR json_extract(r.body, '$.target.node.object')=:target)
+                    AND (:target_port IS NULL OR json_extract(r.body, '$.target.port')=:target_port)
                     AND (:parent IS NULL
                          OR (:parent='root' AND json_extract(r.body, '$.parent') IS NULL)
                          OR json_extract(r.body, '$.parent.execution.object')=:parent_id)
                 ORDER BY c.created_sequence DESC LIMIT :limit
             """, {"before": before, "through": through, "status": status,
                   "target": None if target is None else target["object"],
+                  "target_port": target_port,
                   "parent": None if parent is None else "root" if parent == "root" else "execution",
                   "parent_id": parent["object"] if type(parent) is dict else None,
                   "limit": limit + 1}).fetchall()
             records = [self._record(connection, row) for row in rows[:limit]]
             next_cursor = None
             if len(rows) > limit:
-                next_cursor = {"version": 1 if parent is None else 2, "workspace": self.workspace.id,
+                version = 3 if target_port is not None else 1 if parent is None else 2
+                next_cursor = {"version": version, "workspace": self.workspace.id,
                                "through": through, "before": rows[limit - 1]["created_sequence"] - 1,
                                "status": status, "target": None if target is None else dict(target)}
-                if parent is not None:
+                if version >= 2:
                     next_cursor["parent"] = dict(parent) if type(parent) is dict else parent
+                if version == 3:
+                    next_cursor["target_port"] = target_port
             return {"records": records, "next_cursor": next_cursor,
                     "through": f"{self.workspace.id}:{through}"}
 
@@ -170,21 +190,25 @@ class RunHistory:
                                "finished_at": None, "duration_ms": None})
         return record
 
-    def _validate_cursor(self, cursor, status, target, parent):
+    def _validate_cursor(self, cursor, status, target, parent, target_port):
         fields = {"version", "workspace", "through", "before", "status", "target"}
         if type(cursor) is not dict:
             _invalid("Invalid history cursor fields")
         version = cursor.get("version")
-        if (type(version) is not int or version not in (1, 2)
+        if (type(version) is not int or version not in (1, 2, 3)
                 or cursor.get("workspace") != self.workspace.id):
             _invalid("Unsupported or foreign history cursor")
-        if version == 2:
+        if version >= 2:
             fields.add("parent")
+        if version == 3:
+            fields.add("target_port")
         if set(cursor) != fields:
             _invalid("Invalid history cursor fields")
+        if version == 3:
+            _validate_port(cursor["target_port"])
         if any(type(cursor[key]) is not int or not 0 <= cursor[key] <= _MAX_SEQUENCE
                for key in ("through", "before")) or cursor["before"] > cursor["through"]:
             _invalid("Invalid history cursor sequence")
         if (cursor["status"] != status or cursor["target"] != target
-                or cursor.get("parent") != parent):
+                or cursor.get("parent") != parent or cursor.get("target_port") != target_port):
             _invalid("History cursor filters changed")
