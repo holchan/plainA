@@ -192,6 +192,7 @@ def _layers(adjacency: dict[str, set[str]]) -> dict[str, int]:
 def layout_graph(
     graph: dict[str, Any],
     *,
+    direction: str = "left_to_right",
     horizontal_spacing: float = 80,
     vertical_spacing: float = 40,
     node_width: float = 200,
@@ -207,8 +208,12 @@ def layout_graph(
     default width/height by node ID. Optional bounds are (x, y, width, height);
     the complete result must fit without clipping or rescaling. ``pinned_node_ids``
     retains exact original coordinates for a list of unique existing node IDs.
-    Movable nodes keep their topology columns and advance downward past pins.
+    ``direction`` is ``left_to_right`` (columns) or ``top_to_bottom`` (rows).
+    Movable nodes keep their topology rank, clearing pins downward in columns
+    or rightward in rows. Dimensions and gaps always retain their physical axes.
     """
+    if type(direction) is not str or direction not in ("left_to_right", "top_to_bottom"):
+        raise LayoutError("invalid_direction")
     horizontal_spacing = _number(horizontal_spacing, nonnegative=True)
     vertical_spacing = _number(vertical_spacing, nonnegative=True)
     node_width = _number(node_width, positive=True)
@@ -247,21 +252,44 @@ def layout_graph(
         fixed[identity] = occupied
     if len(pinned) == len(adjacency):
         return deepcopy(graph)
-    obstacles = [fixed[node] for node in sorted(fixed, key=lambda node: (fixed[node][1], node))]
+    obstacle_axis = 0 if direction == "top_to_bottom" else 1
+    obstacles = [fixed[node] for node in sorted(fixed, key=lambda node: (fixed[node][obstacle_axis], node))]
 
     layers = _layers(adjacency)
-    last_column = max(rank for node, rank in layers.items() if node not in pinned)
-    columns: dict[int, list[str]] = {}
+    last_rank = max(rank for node, rank in layers.items() if node not in pinned)
+    groups: dict[int, list[str]] = {}
     for node, rank in sorted(layers.items()):
-        if rank <= last_column:
-            columns.setdefault(rank, []).append(node)
+        if rank <= last_rank:
+            groups.setdefault(rank, []).append(node)
     positions: dict[str, tuple[float, float]] = {}
-    x = origin_x
-    for rank in sorted(columns):
+    x, y = origin_x, origin_y
+    for rank in sorted(groups):
+        members = groups[rank]
+        movable = [node for node in members if node not in pinned]
+        if direction == "top_to_bottom":
+            x = origin_x
+            bottom = y
+            for node in members:
+                width, height = dimensions[node]
+                node_bottom = _advance(y, height)
+                bottom = max(bottom, node_bottom)
+                if node in pinned:
+                    continue
+                right = _advance(x, width)
+                # Left-first scanning cannot re-enter an obstacle already cleared.
+                for obstacle in obstacles:
+                    if _overlaps((x, y, right, node_bottom), obstacle):
+                        x = _advance(obstacle[2], horizontal_spacing)
+                        right = _advance(x, width)
+                _check_bounds((x, y, right, node_bottom), rectangle)
+                positions[node] = x, y
+                if node != movable[-1]:
+                    x = _advance(right, horizontal_spacing)
+            if rank < last_rank:
+                y = _advance(bottom, vertical_spacing)
+            continue
         y = origin_y
         right = x
-        members = columns[rank]
-        movable = [node for node in members if node not in pinned]
         for node in members:
             width, height = dimensions[node]
             node_right = _advance(x, width)
@@ -279,7 +307,7 @@ def layout_graph(
             positions[node] = x, y
             if node != movable[-1]:
                 y = _advance(bottom, vertical_spacing)
-        if rank < last_column:
+        if rank < last_rank:
             x = _advance(right, horizontal_spacing)
 
     result = deepcopy(graph)
@@ -291,6 +319,7 @@ def layout_graph(
 
 _LAYOUT_LIMITS = Limits(max_bytes=1048576, max_depth=64, max_values=100000)
 _LAYOUT_OPTIONS = frozenset({
+    "direction",
     "horizontal_spacing", "vertical_spacing", "node_width", "node_height",
     "node_dimensions", "origin", "bounds", "pinned_node_ids",
 })
