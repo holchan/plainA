@@ -38,6 +38,7 @@ caching and MIME sniffing. HEAD returns GET headers without a body.
 | --- | --- |
 | `GET /api/describe` | Unmodified `Runtime.describe()`: interface identity, actual operations, capabilities and limits. |
 | `GET /api/snapshot?cursor=...&limit=100` | Bounded change page and current snapshots of its distinct referenced objects. |
+| `GET /api/telemetry?limit=100&status=failed` | Canonical execution telemetry from the open workspace; optional exact target and continuation selection. |
 | `POST /api/command` | A Runtime Command `{id, op, args}`; returns its Receipt. |
 | `POST /api/inspect` | A Ref `{workspace, object}`; returns `Runtime.inspect(ref)`. |
 | `POST /api/read` | A Runtime ReadRequest; returns `Runtime.read(request)`. |
@@ -90,6 +91,65 @@ unexpected failure or lost HTTP response can follow a committed command; inspect
 state and reconcile using the original command ID. HTTP success or a durable
 acceptance receipt alone does not establish terminal execution or external success.
 
+## Execution telemetry
+
+`GET /api/telemetry` returns the existing [Telemetry](telemetry.md) snapshot
+`{executions, next_cursor, through}`, derived from canonical RunHistory in the
+host-owned open workspace. It retains no second history or browser-owned state.
+Each request only reads: it does not collect observations, submit commands,
+execute nodes, start a scheduler, persist a projection or refresh automatically.
+Host startup recovery is separate from querying telemetry.
+
+All query parameters are optional and may appear at most once:
+
+| Parameter | Selection |
+| --- | --- |
+| `limit` | Decimal integer 1..1000, default 100; bounds returned executions. |
+| `status` | Exact canonical `accepted`, `running`, `succeeded`, `failed` or `interrupted`; omitted means all statuses. |
+| `target` | UTF-8 URL-encoded JSON instance Ref, `{workspace, object}`; omitted means all targets. |
+| `cursor` | UTF-8 URL-encoded JSON object from `next_cursor`, passed unchanged with the same status and target filters. |
+
+For example, explicitly fetch a filtered page and its continuation:
+
+```python
+import json
+from urllib.parse import urlencode
+from urllib.request import urlopen
+
+base = "http://127.0.0.1:8000/api/telemetry?"
+selection = {"limit": 25, "status": "failed"}
+with urlopen(base + urlencode(selection)) as response:
+    page = json.load(response)
+if page["next_cursor"] is not None:
+    selection["cursor"] = json.dumps(page["next_cursor"])
+    with urlopen(base + urlencode(selection)) as response:
+        continuation = json.load(response)
+```
+
+Rows follow newest execution creation order. `through` is a persisted event
+boundary, not a timestamp. Continue until `next_cursor` is null; an empty valid
+selection returns `executions: []`. A continuation preserves that boundary and
+its observations across later executions, completions and host close/reopen.
+Page size may change. Omit the cursor to explicitly refresh current history.
+
+Execution status, dispatch and receipt disposition retain their distinct
+canonical meanings. An accepted receipt can accompany a failed or interrupted
+execution; unknown dispatch stays unknown. Local success does not establish
+remote effect completion. Timing and usage observations remain null when
+unknown; counts do not imply elapsed time, cost or usage. Labels default to
+execution IDs; the route accepts no custom labels. Input/output payloads and
+arbitrary error text are excluded by the canonical summary.
+
+The encoded query is limited to 4096 ASCII characters; non-ASCII values must be
+UTF-8 percent-encoded. Malformed encoding/JSON, duplicate keys or parameters,
+unknown parameters, blank selections and invalid limits return structured HTTP
+400 errors. Canonical invalid selections and changed, foreign or future cursors
+return 400 `invalid_selection`, rather than an empty snapshot or a cursor reset.
+Foreign target refs return 404 `missing_reference`. Oversized queries or encoded
+responses return 413 `size_limit`; reduce the page size for a response overflow.
+No partial snapshot is returned as success. Storage failures use the host's
+visible error path. Existing request-line bounds and Host/Origin checks apply.
+
 ## Ownership and limits
 
 `WorkspaceServer(path, host='127.0.0.1', port=8000)` owns the Runtime and socket.
@@ -123,7 +183,7 @@ From a development checkout with its source selected:
 
 ```powershell
 $env:PYTHONPATH = 'src'
-python -m pytest tests/test_host.py -q
+python -m pytest tests/test_host.py tests/test_telemetry.py tests/test_run_history.py -q
 ```
 
 Tests use ephemeral ports, temporary workspaces, actual HTTP requests, SQLite
@@ -132,6 +192,12 @@ observed file effect. The browser-shell resource test injects only a temporary
 package resource directory; it does not prove the full shell or its runtime
 adapter. Full browser interaction and the combined installed assets require the
 corresponding browser implementation and its tests.
+
+Telemetry HTTP tests include persisted filtered pages across host close/reopen,
+an unchanged cursor boundary after a newer execution, a real process crash with
+unknown dispatch, and SQLite/effect-sentinel comparisons around read-only queries.
+The telemetry suite also requires Node.js 22+ and Chromium for its real dashboard
+fixtures; see [telemetry verification](telemetry.md#verification).
 
 Default-port authority tests send real HTTP to ephemeral sockets while advertising
 port 80 on the server. They cover Host and Origin separately, explicit and omitted
