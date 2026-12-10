@@ -90,6 +90,20 @@ callbacks, focus handling and history.
   Native Enter/Space activate focused buttons. Tab visits the active header,
   its close button, then the enabled reopen button. Inactive headers and close
   buttons are reached through arrow navigation or pointer input.
+- **Ctrl+Shift+ArrowLeft / Ctrl+Shift+ArrowRight** moves the focused header one
+  position left/right without wrapping. At the corresponding end it does nothing
+  and emits no change. A move preserves the active ID, all tab/state metadata and
+  focus on the same tab, including an inactive header retained after a host
+  update. The strip scrolls to keep the focused header visible. The shortcut
+  applies only to headers, requires Ctrl+Shift without Alt or Meta, and does not
+  reorder tabs while typing in host controls.
+
+Reordering changes only the presentation order of open tabs. Each successful
+move emits exactly one detached `onChange` snapshot; the host still owns contents,
+drafts and persisted presentation. The host can synchronously accept the proposed
+order with `setState(nextState)` or replace it with its governing order, silently
+and with focus preserved by ID where possible. Closing a moved tab records its
+current index; reopen restores that position using the clamped-index rule above.
 
 History exists only for closes performed in this mount. `setState` retains that
 history, dropping entries whose IDs are already open to prevent duplicates.
@@ -113,7 +127,8 @@ explicit Chromium executable. Missing prerequisites fail rather than skip.
 The suite owns an ephemeral loopback server, temporary browser profile and hidden
 headless process. It drives real clicks and keys and reads selection, focus,
 callback snapshots, literal titles, atomic non-JSON rejection and independent
-mount behavior. Set
+mount behavior. Reorder checks include synchronous host overrides and actual
+header/scroll geometry in a constrained-width strip. Set
 `PLAINA_COMPONENT_ASSETS` to an installed `plaina/web` directory to serve those
 exact JS/CSS bytes instead; missing resources fail without a checkout fallback.
 These are component checks, not a complete workspace host or assistive-technology

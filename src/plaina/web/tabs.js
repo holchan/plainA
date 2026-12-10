@@ -106,8 +106,10 @@ export function mountTabs({ container, state, onChange }) {
     if (focus) {
       const target = [...list.querySelectorAll('button')].find(element =>
         element.dataset.id === focus.id && element.dataset.action === focus.action);
-      (target || list.querySelector('[aria-selected="true"]') || reopen).focus();
-      if (focus.action === 'reopen' && !reopen.disabled) reopen.focus();
+      const control = focus.action === 'reopen' && !reopen.disabled ? reopen
+        : target || list.querySelector('[aria-selected="true"]') || reopen;
+      control.focus();
+      control.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
   }
 
@@ -121,6 +123,16 @@ export function mountTabs({ container, state, onChange }) {
   function activate(id) {
     if (id === current.activeId) return;
     publish({ ...current, activeId: id }, { action: 'activate', id });
+  }
+
+  function moveTab(id, offset) {
+    const index = current.tabs.findIndex(tab => tab.id === id);
+    const destination = index + offset;
+    if (index < 0 || destination < 0 || destination >= current.tabs.length) return;
+    const tabs = [...current.tabs];
+    const [tab] = tabs.splice(index, 1);
+    tabs.splice(destination, 0, tab);
+    publish({ ...current, tabs }, { action: 'activate', id });
   }
 
   function closeTab(id) {
@@ -151,7 +163,14 @@ export function mountTabs({ container, state, onChange }) {
 
   list.addEventListener('keydown', event => {
     const tab = event.target.closest('[role="tab"]');
-    if (!tab || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (!tab || event.altKey || event.metaKey) return;
+    if (event.ctrlKey) {
+      if (event.shiftKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+        event.preventDefault();
+        moveTab(tab.dataset.id, event.key === 'ArrowLeft' ? -1 : 1);
+      }
+      return;
+    }
     const index = current.tabs.findIndex(item => item.id === tab.dataset.id);
     let next;
     if (event.key === 'ArrowRight') next = (index + 1) % current.tabs.length;
