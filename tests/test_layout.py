@@ -65,12 +65,13 @@ def test_dag_flows_left_to_right_with_layered_forks_and_joins():
     assert_rectangles(result, {node["id"]: (200, 120) for node in result["nodes"]})
 
 
-def test_custom_dimensions_spacing_origin_and_inclusive_bounds():
+@pytest.mark.parametrize("pin_options", [{}, {"pinned_node_ids": []}])
+def test_custom_dimensions_spacing_origin_and_inclusive_bounds(pin_options):
     graph = graph_for(["a", "b", "c"], [("a", "c"), ("b", "c")])
     sizes = {"a": (53, 17), "b": (11, 31), "c": (23, 29)}
     snapshot = deepcopy(sizes)
     options = dict(node_dimensions=sizes, horizontal_spacing=7, vertical_spacing=5,
-                   origin=(-10, -20), bounds=(-10, -20, 83, 53))
+                   origin=(-10, -20), bounds=(-10, -20, 83, 53), **pin_options)
     result = layout_graph(graph, **options)
     assert coordinates(result) == {"a": (-10, -20), "b": (-10, 2), "c": (50, -20)}
     assert sizes == snapshot
@@ -135,7 +136,8 @@ def test_repeated_layout_is_idempotent_and_array_permutations_do_not_move_ids():
         assert placed["edges"] == shuffled["edges"]
 
 
-def test_preserves_every_field_except_coordinates_and_owns_returned_containers():
+@pytest.mark.parametrize("pin_options", [{}, {"pinned_node_ids": ["read"]}])
+def test_preserves_every_field_except_coordinates_and_owns_returned_containers(pin_options):
     graph = graph_for(["read", "write"], [("read", "write")])
     graph["title"] = "Notes \u03b1"
     graph["viewport"] = {"zoom": 1.25, "selection": ["write"]}
@@ -145,8 +147,10 @@ def test_preserves_every_field_except_coordinates_and_owns_returned_containers()
     graph["edges"][0]["source"]["extra"] = [None, 13]
     graph["edges"][0]["style"] = {"color": "blue"}
     before = deepcopy(graph)
-    result = layout_graph(graph)
+    result = layout_graph(graph, **pin_options)
     assert graph == before
+    if pin_options:
+        assert coordinates(result)["read"] == (-17, 23)
     restored = deepcopy(result)
     for old, node in zip(graph["nodes"], restored["nodes"], strict=True):
         node["x"], node["y"] = old["x"], old["y"]
@@ -158,15 +162,16 @@ def test_preserves_every_field_except_coordinates_and_owns_returned_containers()
     assert graph == before
 
 
-def test_empty_and_single_node_graphs_return_new_graphs():
+@pytest.mark.parametrize("pin_options", [{}, {"pinned_node_ids": []}])
+def test_empty_and_single_node_graphs_return_new_graphs(pin_options):
     graph = {"nodes": [], "edges": [], "metadata": {"name": "empty"}}
-    assert layout_graph(graph) == graph
-    assert layout_graph(graph) is not graph
+    assert layout_graph(graph, **pin_options) == graph
+    assert layout_graph(graph, **pin_options) is not graph
     with pytest.raises(LayoutError, match="invalid_geometry"):
-        layout_graph(graph, bounds=(0, 0, -1, 20))
+        layout_graph(graph, bounds=(0, 0, -1, 20), **pin_options)
     single = graph_for(["only"])
     single["nodes"][0]["ports"] = []
-    result = layout_graph(single, origin=(2.5, -3.5))
+    result = layout_graph(single, origin=(2.5, -3.5), **pin_options)
     assert coordinates(result) == {"only": (2.5, -3.5)}
 
 
@@ -311,4 +316,255 @@ def test_out_of_bounds_failure_is_atomic_and_errors_do_not_echo_payloads():
         layout_graph(graph, bounds=(0, 0, 1, 1))
     assert caught.value.code == "bounds_exceeded"
     assert str(caught.value) == "bounds_exceeded"
+    assert graph == before
+
+
+def test_multiple_pins_clear_successive_obstacles_with_variable_dimensions():
+    graph = graph_for(["m1", "a-fixed", "m2", "z-fixed", "m3"])
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    nodes["z-fixed"].update(x=-12.0, y=-18)
+    nodes["a-fixed"].update(x=-6, y=0.0)
+    sizes = {"m1": (8, 7), "m2": (10, 6), "m3": (12, 4),
+             "z-fixed": (18, 10), "a-fixed": (5, 8)}
+    overrides = {node: size for node, size in sizes.items() if node != "m2"}
+    pins = ["a-fixed", "z-fixed"]
+    before, sizes_before, pins_before = deepcopy(graph), deepcopy(overrides), pins.copy()
+    bounds = (-12, -20, 18, 51)
+    result = layout_graph(
+        graph, pinned_node_ids=pins, node_width=10, node_height=6,
+        node_dimensions=overrides, vertical_spacing=2, origin=(-10, -20), bounds=bounds,
+    )
+    assert coordinates(result) == {
+        "m1": (-10, 10), "m2": (-10, 19), "m3": (-10, 27),
+        "z-fixed": (-12.0, -18), "a-fixed": (-6, 0.0),
+    }
+    assert type(result["nodes"][3]["x"]) is float
+    assert type(result["nodes"][3]["y"]) is int
+    assert type(result["nodes"][1]["x"]) is int
+    assert type(result["nodes"][1]["y"]) is float
+    assert_rectangles(result, sizes, bounds=bounds)
+    assert graph == before
+    assert overrides == sizes_before
+    assert pins == pins_before
+
+
+def test_wide_pin_blocks_multiple_columns_and_can_reverse_its_incident_edge():
+    graph = graph_for(["start", "next", "pin"], [("start", "next"), ("next", "pin")])
+    graph["nodes"][2].update(x=5, y=-2)
+    sizes = {"start": (10, 4), "next": (15, 7), "pin": (100, 11)}
+    result = layout_graph(graph, pinned_node_ids=["pin"], node_dimensions=sizes,
+                          horizontal_spacing=3, vertical_spacing=2)
+    assert coordinates(result) == {"start": (0, 11), "next": (13, 11), "pin": (5, -2)}
+    assert_rectangles(result, sizes)
+
+
+def test_pinned_columns_keep_their_nominal_width_even_when_all_members_are_fixed():
+    graph = graph_for(["source", "middle", "end"], [("source", "middle"), ("middle", "end")])
+    graph["nodes"][0].update(x=-40, y=-10)
+    graph["nodes"][1].update(x=100, y=50)
+    sizes = {"source": (13, 7), "middle": (21, 9), "end": (5, 3)}
+    result = layout_graph(graph, pinned_node_ids=["middle", "source"], node_dimensions=sizes,
+                          horizontal_spacing=4, origin=(-10, -20))
+    assert coordinates(result) == {"source": (-40, -10), "middle": (100, 50), "end": (32, -20)}
+    assert_rectangles(result, sizes)
+
+
+def test_pins_with_cycles_and_disconnected_nodes_are_idempotent_and_permutation_stable():
+    graph = graph_for(
+        ["before", "a", "b", "c", "after", "self", "island", "other", "tail"],
+        [("before", "a"), ("a", "b"), ("b", "c"), ("c", "a"),
+         ("c", "after"), ("self", "self"), ("other", "tail")],
+    )
+    graph["nodes"][1].update(x=3, y=-7)
+    graph["nodes"][5].update(x=-50, y=12)
+    sizes = {node["id"]: (10, 8) for node in graph["nodes"]}
+    sizes["a"] = (15, 17)
+    bounds = (-50, -10, 83, 53)
+    options = dict(node_dimensions=sizes, horizontal_spacing=4, vertical_spacing=3,
+                   origin=(-10, -10), bounds=bounds, pinned_node_ids=["self", "a"])
+    expected = {
+        "before": (-10, -10), "a": (3, -7), "b": (4, 13), "c": (4, 24),
+        "after": (23, -10), "self": (-50, 12), "island": (-10, 1),
+        "other": (-10, 12), "tail": (4, 35),
+    }
+    before = deepcopy(graph)
+    result = layout_graph(graph, **options)
+    assert coordinates(result) == expected
+    assert_rectangles(result, sizes, bounds=bounds)
+    assert layout_graph(result, **options) == result
+    assert graph == before
+    rng = random.Random(113)
+    for _ in range(12):
+        shuffled = deepcopy(graph)
+        rng.shuffle(shuffled["nodes"])
+        rng.shuffle(shuffled["edges"])
+        pins = ["a", "self"]
+        rng.shuffle(pins)
+        dimension_items = list(sizes.items())
+        rng.shuffle(dimension_items)
+        for node in shuffled["nodes"]:
+            rng.shuffle(node["ports"])
+            if node["id"] not in pins:
+                node.update(x=rng.randrange(-100, 100), y=rng.randrange(-100, 100))
+        placed = layout_graph(shuffled, **{**options, "pinned_node_ids": pins,
+                                          "node_dimensions": dict(dimension_items)})
+        assert coordinates(placed) == expected
+        assert_rectangles(placed, sizes, bounds=bounds)
+        assert [node["id"] for node in placed["nodes"]] == [node["id"] for node in shuffled["nodes"]]
+        assert placed["edges"] == shuffled["edges"]
+
+
+def test_all_pinned_rectangles_can_touch_each_other_and_every_bound_exactly():
+    graph = graph_for(["a", "b", "c", "d"], [("a", "d"), ("d", "a")])
+    for node, point in zip(graph["nodes"], [(-10, -20), (-5.0, -20), (-10, -13), (-5, -13.0)], strict=True):
+        node["x"], node["y"] = point
+    sizes = {"a": (5, 7), "b": (7, 7), "c": (5, 11), "d": (7, 11)}
+    bounds = (-10, -20, 12, 18)
+    before, sizes_before = deepcopy(graph), deepcopy(sizes)
+    result = layout_graph(graph, pinned_node_ids=["d", "b", "a", "c"], node_dimensions=sizes,
+                          bounds=bounds, origin=(1e308, -1e308))
+    assert result == before
+    assert coordinates(result) == {"a": (-10, -20), "b": (-5.0, -20),
+                                   "c": (-10, -13), "d": (-5, -13.0)}
+    assert_rectangles(result, sizes, bounds=bounds)
+    result["nodes"][0]["ports"].clear()
+    assert graph == before
+    assert sizes == sizes_before
+
+
+@pytest.mark.parametrize("pin_position", [(10, 0), (-10, 0), (0, 10), (0, -10)])
+def test_movable_rectangles_can_touch_pins_without_being_displaced(pin_position):
+    graph = graph_for(["movable", "pin"])
+    graph["nodes"][1]["x"], graph["nodes"][1]["y"] = pin_position
+    result = layout_graph(graph, pinned_node_ids=["pin"], node_width=10, node_height=10,
+                          bounds=(-10, -10, 30, 30))
+    assert coordinates(result) == {"movable": (0, 0), "pin": pin_position}
+    assert_rectangles(result, {"movable": (10, 10), "pin": (10, 10)}, bounds=(-10, -10, 30, 30))
+
+
+@pytest.mark.parametrize("pins, code", [
+    ("PRIVATE_PIN_SENTINEL", "invalid_pinned_nodes"),
+    (("PRIVATE_PIN_SENTINEL",), "invalid_pinned_nodes"),
+    ({"PRIVATE_PIN_SENTINEL"}, "invalid_pinned_nodes"),
+    ({"PRIVATE_PIN_SENTINEL": True}, "invalid_pinned_nodes"),
+    (True, "invalid_pinned_nodes"), (42, "invalid_pinned_nodes"),
+    ([None], "invalid_pinned_nodes"), ([""], "invalid_pinned_nodes"),
+    ([False], "invalid_pinned_nodes"), ([1], "invalid_pinned_nodes"),
+    ([["PRIVATE_PIN_SENTINEL"]], "invalid_pinned_nodes"),
+    (["PRIVATE_PIN_SENTINEL", "PRIVATE_PIN_SENTINEL"], "invalid_pinned_nodes"),
+    (["PRIVATE_UNKNOWN_SENTINEL"], "unknown_pinned_node"),
+])
+def test_pin_selection_errors_are_payload_free_atomic_and_recoverable(pins, code):
+    graph = graph_for(["PRIVATE_PIN_SENTINEL"])
+    sizes = {"PRIVATE_PIN_SENTINEL": [10, 12]}
+    before, sizes_before, pins_before = deepcopy(graph), deepcopy(sizes), deepcopy(pins)
+    with pytest.raises(LayoutError) as caught:
+        layout_graph(graph, pinned_node_ids=pins, node_dimensions=sizes)
+    assert caught.value.code == str(caught.value) == code
+    assert graph == before
+    assert sizes == sizes_before
+    assert pins == pins_before
+    result = layout_graph(graph, pinned_node_ids=["PRIVATE_PIN_SENTINEL"], node_dimensions=sizes)
+    assert coordinates(result) == {"PRIVATE_PIN_SENTINEL": (-17, 23)}
+    assert_rectangles(result, sizes)
+
+
+def test_unknown_pins_are_rejected_even_for_an_empty_graph():
+    with pytest.raises(LayoutError) as caught:
+        layout_graph({"nodes": [], "edges": []}, pinned_node_ids=["PRIVATE_UNKNOWN_SENTINEL"])
+    assert caught.value.code == str(caught.value) == "unknown_pinned_node"
+
+
+@pytest.mark.parametrize("second_position", [(0, 0), (9, 0), (0, 9), (5, 5), (-9, 0)])
+def test_overlapping_pins_fail_and_correcting_selection_recovers(second_position):
+    graph = graph_for(["PRIVATE_PIN_SENTINEL", "movable"])
+    graph["nodes"][0].update(x=0, y=0)
+    graph["nodes"][1]["x"], graph["nodes"][1]["y"] = second_position
+    sizes = {"PRIVATE_PIN_SENTINEL": (10, 10), "movable": (10, 10)}
+    pins = ["movable", "PRIVATE_PIN_SENTINEL"]
+    before, sizes_before, pins_before = deepcopy(graph), deepcopy(sizes), pins.copy()
+    with pytest.raises(LayoutError) as caught:
+        layout_graph(graph, pinned_node_ids=pins, node_dimensions=sizes)
+    assert caught.value.code == str(caught.value) == "overlapping_pinned_nodes"
+    assert graph == before
+    assert sizes == sizes_before
+    assert pins == pins_before
+    result = layout_graph(graph, pinned_node_ids=["PRIVATE_PIN_SENTINEL"], node_dimensions=sizes,
+                          vertical_spacing=0)
+    assert coordinates(result) == {"PRIVATE_PIN_SENTINEL": (0, 0), "movable": (0, 10)}
+    assert_rectangles(result, sizes)
+
+
+@pytest.mark.parametrize("pin_position", [(-1, 0), (0, -1), (1, 0), (0, 1)])
+def test_pins_outside_each_bound_fail_and_larger_bounds_recover(pin_position):
+    graph = graph_for(["PRIVATE_PIN_SENTINEL"])
+    graph["nodes"][0]["x"], graph["nodes"][0]["y"] = pin_position
+    sizes = {"PRIVATE_PIN_SENTINEL": (10, 10)}
+    before, sizes_before = deepcopy(graph), deepcopy(sizes)
+    with pytest.raises(LayoutError) as caught:
+        layout_graph(graph, pinned_node_ids=["PRIVATE_PIN_SENTINEL"], node_dimensions=sizes,
+                     bounds=(0, 0, 10, 10))
+    assert caught.value.code == str(caught.value) == "bounds_exceeded"
+    assert graph == before
+    assert sizes == sizes_before
+    result = layout_graph(graph, pinned_node_ids=["PRIVATE_PIN_SENTINEL"], node_dimensions=sizes,
+                          bounds=(-1, -1, 12, 12))
+    assert coordinates(result) == {"PRIVATE_PIN_SENTINEL": pin_position}
+    assert_rectangles(result, sizes, bounds=(-1, -1, 12, 12))
+
+
+def test_obstacle_placement_failure_returns_no_partial_graph_and_larger_bounds_recover():
+    graph = graph_for(["pin", "movable"])
+    graph["nodes"][0].update(x=0, y=0)
+    sizes = {"pin": [10, 10], "movable": [10, 10]}
+    pins = ["pin"]
+    before, sizes_before, pins_before = deepcopy(graph), deepcopy(sizes), pins.copy()
+    result = None
+    with pytest.raises(LayoutError) as caught:
+        result = layout_graph(graph, pinned_node_ids=pins, node_dimensions=sizes,
+                              vertical_spacing=0, bounds=(0, 0, 10, 19))
+    assert caught.value.code == str(caught.value) == "bounds_exceeded"
+    assert result is None
+    assert graph == before
+    assert sizes == sizes_before
+    assert pins == pins_before
+    result = layout_graph(graph, pinned_node_ids=pins, node_dimensions=sizes,
+                          vertical_spacing=0, bounds=(0, 0, 10, 20))
+    assert coordinates(result) == {"pin": (0, 0), "movable": (0, 10)}
+    assert_rectangles(result, sizes, bounds=(0, 0, 10, 20))
+    assert graph == before
+    assert sizes == sizes_before
+
+
+@pytest.mark.parametrize("options, code", [
+    ({"node_width": 0}, "invalid_geometry"),
+    ({"vertical_spacing": -1}, "invalid_geometry"),
+    ({"origin": (math.inf, 0)}, "invalid_geometry"),
+    ({"bounds": (0, 0, 0, 10)}, "invalid_geometry"),
+    ({"node_dimensions": {"pin": (1, 0)}}, "invalid_geometry"),
+    ({"node_dimensions": {"PRIVATE_UNKNOWN_SENTINEL": (1, 1)}}, "unknown_node_dimension"),
+])
+def test_all_pinned_graphs_still_validate_geometry_options(options, code):
+    graph = graph_for(["pin"])
+    before, options_before = deepcopy(graph), deepcopy(options)
+    with pytest.raises(LayoutError) as caught:
+        layout_graph(graph, pinned_node_ids=["pin"], **options)
+    assert caught.value.code == str(caught.value) == code
+    assert graph == before
+    assert options == options_before
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize("value, code", [
+    (math.inf, "invalid_geometry"), (True, "invalid_geometry"),
+    ("0", "invalid_geometry"), (1e308, "geometry_range"),
+    (-1e308, "geometry_range"),
+])
+def test_all_pinned_graphs_validate_original_coordinate_geometry(axis, value, code):
+    graph = graph_for(["pin"])
+    graph["nodes"][0][axis] = value
+    before = deepcopy(graph)
+    with pytest.raises(LayoutError) as caught:
+        layout_graph(graph, pinned_node_ids=["pin"])
+    assert caught.value.code == str(caught.value) == code
     assert graph == before

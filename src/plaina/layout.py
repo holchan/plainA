@@ -9,6 +9,9 @@ import math
 from typing import Any
 
 
+_Rectangle = tuple[float, float, float, float]
+
+
 class LayoutError(ValueError):
     """Rejected graph or geometry; ``code`` never includes caller payloads."""
 
@@ -46,6 +49,35 @@ def _identifier(value: object) -> str:
     if type(value) is not str or not value:
         raise LayoutError("invalid_graph")
     return value
+
+
+def _pin_selection(value: object, node_ids: Mapping[str, object]) -> set[str]:
+    if value is None:
+        return set()
+    if type(value) is not list:
+        raise LayoutError("invalid_pinned_nodes")
+    selected: set[str] = set()
+    for node in value:
+        if type(node) is not str or not node or node in selected:
+            raise LayoutError("invalid_pinned_nodes")
+        if node not in node_ids:
+            raise LayoutError("unknown_pinned_node")
+        selected.add(node)
+    return selected
+
+
+def _overlaps(first: _Rectangle, second: _Rectangle) -> bool:
+    ax, ay, ar, ab = first
+    bx, by, br, bb = second
+    return ax < br and bx < ar and ay < bb and by < ab
+
+
+def _check_bounds(occupied: _Rectangle, bounds: _Rectangle | None) -> None:
+    if bounds is not None:
+        x, y, right, bottom = occupied
+        left_limit, top_limit, right_limit, bottom_limit = bounds
+        if x < left_limit or y < top_limit or right > right_limit or bottom > bottom_limit:
+            raise LayoutError("bounds_exceeded")
 
 
 def _graph_structure(graph: object) -> dict[str, set[str]]:
@@ -164,12 +196,15 @@ def layout_graph(
     node_dimensions: Mapping[str, tuple[float, float]] | None = None,
     origin: tuple[float, float] = (0, 0),
     bounds: tuple[float, float, float, float] | None = None,
+    pinned_node_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return a deep copy with layered ``x``/``y`` placement; never save or run it.
 
     Dimensions and spacing are canvas units. ``node_dimensions`` overrides the
     default width/height by node ID. Optional bounds are (x, y, width, height);
-    the complete result must fit without clipping or rescaling.
+    the complete result must fit without clipping or rescaling. ``pinned_node_ids``
+    retains exact original coordinates for a list of unique existing node IDs.
+    Movable nodes keep their topology columns and advance downward past pins.
     """
     horizontal_spacing = _number(horizontal_spacing, nonnegative=True)
     vertical_spacing = _number(vertical_spacing, nonnegative=True)
@@ -195,30 +230,57 @@ def layout_graph(
             width, height = _sequence(size, 2)
             dimensions[node] = _number(width, positive=True), _number(height, positive=True)
 
+    pinned = _pin_selection(pinned_node_ids, adjacency)
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    fixed: dict[str, _Rectangle] = {}
+    for identity in sorted(pinned):
+        node = nodes[identity]
+        x, y = node["x"], node["y"]
+        width, height = dimensions[identity]
+        occupied = x, y, _advance(x, width), _advance(y, height)
+        _check_bounds(occupied, rectangle)
+        if any(_overlaps(occupied, other) for other in fixed.values()):
+            raise LayoutError("overlapping_pinned_nodes")
+        fixed[identity] = occupied
+    if len(pinned) == len(adjacency):
+        return deepcopy(graph)
+    obstacles = [fixed[node] for node in sorted(fixed, key=lambda node: (fixed[node][1], node))]
+
+    layers = _layers(adjacency)
+    last_column = max(rank for node, rank in layers.items() if node not in pinned)
     columns: dict[int, list[str]] = {}
-    for node, rank in sorted(_layers(adjacency).items()):
-        columns.setdefault(rank, []).append(node)
+    for node, rank in sorted(layers.items()):
+        if rank <= last_column:
+            columns.setdefault(rank, []).append(node)
     positions: dict[str, tuple[float, float]] = {}
     x = origin_x
     for rank in sorted(columns):
         y = origin_y
         right = x
         members = columns[rank]
-        for index, node in enumerate(members):
+        movable = [node for node in members if node not in pinned]
+        for node in members:
             width, height = dimensions[node]
-            node_right, bottom = _advance(x, width), _advance(y, height)
+            node_right = _advance(x, width)
+            if node in pinned:
+                right = max(right, node_right)
+                continue
+            bottom = _advance(y, height)
             right = max(right, node_right)
-            if rectangle is not None:
-                left_limit, top_limit, right_limit, bottom_limit = rectangle
-                if x < left_limit or y < top_limit or node_right > right_limit or bottom > bottom_limit:
-                    raise LayoutError("bounds_exceeded")
+            # Top-first scanning cannot re-enter an obstacle already cleared.
+            for obstacle in obstacles:
+                if _overlaps((x, y, node_right, bottom), obstacle):
+                    y = _advance(obstacle[3], vertical_spacing)
+                    bottom = _advance(y, height)
+            _check_bounds((x, y, node_right, bottom), rectangle)
             positions[node] = x, y
-            if index + 1 < len(members):
+            if node != movable[-1]:
                 y = _advance(bottom, vertical_spacing)
-        if rank + 1 < len(columns):
+        if rank < last_column:
             x = _advance(right, horizontal_spacing)
 
     result = deepcopy(graph)
     for node in result["nodes"]:
-        node["x"], node["y"] = positions[node["id"]]
+        if node["id"] not in pinned:
+            node["x"], node["y"] = positions[node["id"]]
     return result
