@@ -80,8 +80,9 @@ with history.group(label="drag node") as drag:
 Choose either explicit begin/end/cancel or the context manager for a gesture;
 the context manager owns its group's lifecycle. Groups cannot nest, and undo
 and redo are rejected while a group is active. An invalid update leaves the
-group and its current preview unchanged. An invalid final snapshot or label
-passed to `end_group` cancels the group, restores its start and raises
+group and its current preview unchanged. An invalid final snapshot or label,
+or a final transition exceeding the history byte budget, cancels the group,
+restores its start and raises
 `EditHistoryError`. Cancellation changes only the history's current snapshot;
 the host must also restore its displayed preview.
 
@@ -91,20 +92,56 @@ Recording a changed edit after `undo()` removes every redo step after the
 current point. No-ops, cancelled groups and rejected edits preserve the redo
 branch. A changed group removes it only when committed.
 
-`max_edits` is a positive integer (100 by default), counting retained
-transitions across undo and redo together. It discards the oldest undo steps
-once full. Each snapshot crosses the product's strict JSON codec with limits
+`max_edits` (100 by default) and `max_history_bytes` (16,777,216 bytes by
+default) are keyword options requiring positive built-in integers, excluding
+booleans. They count committed transitions across undo and redo together.
+On a changed record or group commit, the redo branch is discarded and the
+oldest undo transitions are evicted until both budgets hold. A single proposed
+transition larger than `max_history_bytes` raises `history_byte_limit` before
+changing any committed entries, current state or redo history. A refused
+`end_group` restores its starting snapshot and clears the group, preserving
+committed history and redo. No-ops and cancelled groups consume no budget.
+
+`retained_bytes` is the sum, for every retained `Edit`, of:
+
+- Strict compact UTF-8 JSON bytes for `before`.
+- Strict compact UTF-8 JSON bytes for `after`.
+- UTF-8 bytes for `label`, without JSON quotes or escaping (zero for `None`).
+
+JSON syntax and escaping count. Equal snapshots count again in each transition;
+there is no deduplication discount. Undo/redo only moves the cursor, leaving
+`retained_bytes` unchanged. Empty history reports zero. Group previews count
+only when their one final transition commits.
+
+For example, numeric snapshots have costs equal to their decimal JSON lengths:
+
+```python
+bounded = EditHistory(0, max_edits=10, max_history_bytes=5)
+bounded.record(0, 1)       # 1 + 1 = 2 bytes
+bounded.record(1, 22)      # 1 + 2 = 3 bytes; total equals the budget
+assert bounded.retained_bytes == 5
+bounded.record(22, 333)    # 2 + 3 = 5 bytes; evicts both earlier transitions
+assert len(bounded) == 1 and bounded.retained_bytes == 5
+assert bounded.undo() == 22
+assert bounded.undo() is None
+assert bounded.redo() == 333
+```
+
+Each snapshot crosses the product's strict JSON codec with limits
 of 1 MiB of encoded UTF-8 JSON, 64 nested containers and 100,000 value
 occurrences (including object keys). Labels are optional strings of at most
-256 UTF-8 bytes. Limits apply to individual payloads, not an exact process
-memory budget; stored before/after snapshots and returned copies also consume
-memory. Sets, custom objects and subclasses, tuples, bytes, non-finite numbers,
+256 UTF-8 bytes. The aggregate is an encoded committed-payload budget, with
+bounded current/group snapshots in addition; those live previews still obey
+the per-snapshot limits even when they cannot fit as a transition. It does not
+measure Python heap size, metadata or detached copies held by callers.
+Sets, custom objects and subclasses, tuples, bytes, non-finite numbers,
 invalid Unicode, cycles and non-string keys are rejected rather than converted.
 
 ## Inspection and errors
 
-`max_edits`, `current`, `has_current`, `can_undo`, `can_redo`, `undo_count` and
-`redo_count` are read-only properties. Counts and navigation flags refer to
+`max_edits`, `max_history_bytes`, `retained_bytes`, `current`, `has_current`,
+`can_undo`, `can_redo`, `undo_count` and `redo_count` are read-only properties.
+Counts, retained bytes and navigation flags refer to
 committed entries even while a group previews an edit. `len(history)` counts
 all retained transitions. `history.edits` and iteration yield detached
 `Edit(before, after, label)` records in chronological order, including the redo
@@ -117,6 +154,8 @@ no snapshot contents in its message:
 | --- | --- |
 | `stale_before` | Read `current` and reconcile the local edit before recording again. |
 | `invalid_max_edits` | Supply a positive integer, excluding booleans. |
+| `invalid_max_history_bytes` | Supply a positive built-in integer, excluding booleans. |
+| `history_byte_limit` | Reduce the proposed transition/label, or create a new history with a larger budget. A refused group is cleared; restore the displayed preview from `current` before starting another. |
 | `invalid_label` | Supply null or a valid Unicode string within 256 UTF-8 bytes. |
 | `missing_initial` | Supply an initial snapshot before starting a group. |
 | `group_active` | Finish or cancel the active group before navigating or starting another. |
@@ -143,4 +182,5 @@ side effect was undone.
 From the checkout, with the project importable in the active Python environment,
 run `python -m pytest tests/test_edit_history.py tests/test_serialization.py -q`.
 The history tests include a real child process that writes a file once; recording,
-undoing and redoing the node's deletion leave that file unchanged.
+byte eviction, undo and redo leave that file unchanged. The guide's executable
+examples also run against an isolated installed wheel.
