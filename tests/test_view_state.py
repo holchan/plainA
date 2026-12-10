@@ -5,6 +5,7 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 
@@ -68,6 +69,73 @@ def test_absent_load_and_construction_create_nothing(tmp_path):
     first.state["panels"]["inspector"] = True
     assert store.load().state["panels"] == {}
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.fixture
+def fifo_path(tmp_path):
+    if os.name != "posix":
+        pytest.skip("requires POSIX os.mkfifo on a real filesystem")
+    path = tmp_path / "private-view.json"
+    os.mkfifo(path)
+    try:
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("operation", ["load", "save"])
+def test_fifo_refusal_without_writer_and_explicit_path_recovery(fifo_path, operation):
+    before = fifo_path.lstat()
+    assert stat.S_ISFIFO(before.st_mode)
+    proposed = state()
+    # No process opens a FIFO writer. finish() only kills/reaps a hung regression.
+    process = child("""
+import json, sys
+from plaina.view_state import ViewStateError, ViewStateStore
+
+stages = []
+def audit(event, arguments):
+    if event == 'tempfile.mkstemp':
+        stages.append(event)
+sys.addaudithook(audit)
+store = ViewStateStore(sys.argv[1])
+try:
+    if sys.argv[2] == 'load':
+        store.load()
+    else:
+        store.save(json.loads(sys.argv[3]), expected_revision=None)
+except ViewStateError as error:
+    if sys.argv[2] == 'save':
+        import fcntl
+        # A separate open description must acquire the lock before this child exits.
+        with store.path.with_name(store.path.name + '.lock').open('a+b') as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print(json.dumps([error.code, error.reason, str(error), stages]))
+else:
+    raise AssertionError('FIFO was not refused')
+""", fifo_path, operation, json.dumps(proposed))
+    assert json.loads(finish(process)) == [
+        "corrupt", "not_regular_file", "corrupt: not_regular_file", [],
+    ]
+    after = fifo_path.lstat()
+    assert stat.S_ISFIFO(after.st_mode)
+    assert (after.st_dev, after.st_ino) == (before.st_dev, before.st_ino)
+    lock = fifo_path.with_name(fifo_path.name + ".lock")
+    assert set(fifo_path.parent.iterdir()) == (
+        {fifo_path, lock} if operation == "save" else {fifo_path})
+    if operation == "save":
+        assert stat.S_ISREG(lock.lstat().st_mode)
+
+    # Only the test host removes the FIFO and explicitly selects a normal path.
+    fifo_path.unlink()
+    corrected = fifo_path.with_name("corrected-view.json")
+    saved = ViewStateStore(corrected).save(proposed, expected_revision=None)
+    assert ViewStateStore(corrected).load() == saved
+    assert json.loads(corrected.read_text("utf-8")) == {
+        "format": "plaina.view-state", "version": 1,
+        "revision": saved.revision, "state": proposed,
+    }
+    assert not list(corrected.parent.glob(".view-state-*.tmp"))
 
 
 def test_save_reopen_and_independent_wire_readback(tmp_path):

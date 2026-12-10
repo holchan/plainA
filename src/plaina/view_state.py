@@ -111,7 +111,10 @@ class ViewStateStore:
     def load(self) -> ViewSnapshot:
         """Read one complete snapshot, or fresh defaults if the file is absent."""
         try:
-            with self.path.open("rb") as handle:
+            # A POSIX FIFO must open without a peer before we can reject its type.
+            nonblocking = os.O_NONBLOCK if os.name == "posix" else 0
+            with open(self.path, "rb", opener=lambda path, flags: os.open(
+                    path, flags | nonblocking)) as handle:
                 if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
                     raise ViewStateError("corrupt", "not_regular_file")
                 data = handle.read(MAX_BYTES + 1)
