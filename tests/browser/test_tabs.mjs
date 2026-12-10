@@ -202,7 +202,7 @@ async function click(selector) {
 }
 
 async function key(value, modifiers = 0) {
-  const codes = {Tab:9, Enter:13, ' ':32, Home:36, End:35, ArrowLeft:37, ArrowRight:39, Delete:46};
+  const codes = {Tab:9, Enter:13, Escape:27, ' ':32, Home:36, End:35, ArrowLeft:37, ArrowRight:39, Delete:46};
   await cdp.call('Input.dispatchKeyEvent', {type:'keyDown', key:value,
     code:value === ' ' ? 'Space' : value, windowsVirtualKeyCode:codes[value], modifiers,
     ...(value === 'Enter' ? {text:'\r'} : value === ' ' ? {text:' '} : {})});
@@ -883,4 +883,457 @@ test('a synchronous host can accept updates with setState without repeated notif
   assert.equal(await cdp.evaluate('changes.length'), 2);
   assert.equal(await selected(), 'notes');
   assert.deepEqual(await focused(), ['activate','notes']);
+});
+
+// These complete expected snapshots are authored independently of DOM order and
+// the component's insertion calculation. Unicode is literal, including metadata.
+const pointerInput = {tabs:[
+  {id:'notes',title:'Notes 漢字',resource:{path:'草稿.txt'},metadata:{draft:['é',null]}},
+  {id:'flow',title:'Flow 🧭',config:{zoom:2}},
+  {id:'results',title:'<Results> Ω',metadata:{rows:[1,2]}},
+  {id:'archive',title:'Archive café',history:{saved:false}},
+],activeId:'results',layout:{label:'作業 🗂',panes:[1,2]}};
+const pointerRight = {tabs:[
+  {id:'flow',title:'Flow 🧭',config:{zoom:2}},
+  {id:'results',title:'<Results> Ω',metadata:{rows:[1,2]}},
+  {id:'archive',title:'Archive café',history:{saved:false}},
+  {id:'notes',title:'Notes 漢字',resource:{path:'草稿.txt'},metadata:{draft:['é',null]}},
+],activeId:'results',layout:{label:'作業 🗂',panes:[1,2]}};
+const pointerLeft = {tabs:[
+  {id:'archive',title:'Archive café',history:{saved:false}},
+  {id:'notes',title:'Notes 漢字',resource:{path:'草稿.txt'},metadata:{draft:['é',null]}},
+  {id:'flow',title:'Flow 🧭',config:{zoom:2}},
+  {id:'results',title:'<Results> Ω',metadata:{rows:[1,2]}},
+],activeId:'results',layout:{label:'作業 🗂',panes:[1,2]}};
+const pointerActiveLeft = {tabs:[
+  {id:'results',title:'<Results> Ω',metadata:{rows:[1,2]}},
+  {id:'notes',title:'Notes 漢字',resource:{path:'草稿.txt'},metadata:{draft:['é',null]}},
+  {id:'flow',title:'Flow 🧭',config:{zoom:2}},
+  {id:'archive',title:'Archive café',history:{saved:false}},
+],activeId:'results',layout:{label:'作業 🗂',panes:[1,2]}};
+const pointerClicked = {tabs:[
+  {id:'notes',title:'Notes 漢字',resource:{path:'草稿.txt'},metadata:{draft:['é',null]}},
+  {id:'flow',title:'Flow 🧭',config:{zoom:2}},
+  {id:'results',title:'<Results> Ω',metadata:{rows:[1,2]}},
+  {id:'archive',title:'Archive café',history:{saved:false}},
+],activeId:'notes',layout:{label:'作業 🗂',panes:[1,2]}};
+
+async function preparePointer(hostMode = 'local') {
+  await cdp.evaluate(`view.destroy();
+    // Observe actual animation ownership, without replacing the browser scheduler.
+    window.pendingFrames = new Set();
+    const requestFrame = window.requestAnimationFrame.bind(window);
+    const cancelFrame = window.cancelAnimationFrame.bind(window);
+    window.requestAnimationFrame = callback => {
+      const id = requestFrame(time => {pendingFrames.delete(id); callback(time);});
+      pendingFrames.add(id);
+      return id;
+    };
+    window.cancelAnimationFrame = id => {pendingFrames.delete(id); cancelFrame(id);};
+    window.pointerInput = ${JSON.stringify(pointerInput)};
+    function freeze(value) {
+      if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); }
+    }
+    freeze(pointerInput);
+    window.hostMode = ${JSON.stringify(hostMode)};
+    view = mountTabs({container:document.querySelector('#first'),state:pointerInput,
+      onChange: next => {
+        changes.push(next);
+        if (hostMode !== 'local') view.setState(hostMode === 'override' ? pointerInput : next);
+      }});
+    window.pointerId = null;
+    document.querySelector('#first').addEventListener('pointerdown', event => {pointerId = event.pointerId;}, true);
+    window.content = document.querySelector('#content');
+    content.innerHTML = '<textarea id="unsent">Unsent 漢字 draft</textarea>';
+    // Detect accidental work through the usual browser I/O and form boundaries.
+    window.effects = [];
+    window.fetch = (...args) => {effects.push('fetch'); throw new Error('Unexpected fetch');};
+    XMLHttpRequest.prototype.open = () => {effects.push('xhr'); throw new Error('Unexpected XHR');};
+    document.addEventListener('submit', event => {effects.push('submit'); event.preventDefault();});`);
+}
+
+async function point(selector, fraction = 0.5) {
+  return cdp.evaluate(`(() => {
+    const box = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+    return {x:box.left + box.width * ${fraction}, y:box.top + box.height / 2};
+  })()`);
+}
+async function mouse(type, position, extra = {}) {
+  // Chromium requires the held button on moves as well as buttons:1; button:none
+  // releases capture between moves even though pointermove reports buttons:1.
+  await cdp.call('Input.dispatchMouseEvent', {type,...position,
+    button:'left',
+    buttons:type === 'mouseReleased' ? 0 : 1, clickCount:type === 'mouseMoved' ? 0 : 1,...extra});
+}
+async function press(selector) {
+  const start = await point(selector);
+  await mouse('mousePressed', start);
+  return start;
+}
+async function beginDrag(source = 'notes', target = 'archive', fraction = 0.9, mount = '#first') {
+  await press(`${mount} [role="tab"][data-id="${source}"]`);
+  const end = await point(`${mount} [role="tab"][data-id="${target}"]`, fraction);
+  await mouse('mouseMoved', end);
+  return end;
+}
+const markerCount = () => cdp.evaluate(`document.querySelectorAll('#first .plaina-tabs-insertion').length`);
+async function assertNoGestureResources() {
+  assert.equal(await markerCount(), 0);
+  assert.equal(await cdp.evaluate('pendingFrames.size'), 0, 'No animation survives gesture cleanup');
+  assert.equal(await cdp.evaluate(`document.querySelector('#first [role="tablist"]').hasPointerCapture(pointerId)`), false);
+}
+async function assertPointerInput() {
+  assert.deepEqual(await cdp.evaluate('pointerInput'), pointerInput);
+  assert.equal(await cdp.evaluate(`(() => {
+    function frozen(value) { return !value || typeof value !== 'object'
+      || (Object.isFrozen(value) && Object.values(value).every(frozen)); }
+    return frozen(pointerInput);
+  })()`), true);
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+  assert.deepEqual(await cdp.evaluate(`[document.querySelector('#content') === content,
+    document.querySelector('#unsent').value]`), [true,'Unsent 漢字 draft']);
+}
+
+for (const [source,target,fraction,expected] of [
+  ['notes','archive',0.9,pointerRight],
+  ['archive','notes',0.1,pointerLeft],
+  ['results','notes',0.1,pointerActiveLeft],
+]) {
+  test(`real mouse drags ${source} across multiple positions, previews silently and commits once`, async () => {
+    await preparePointer();
+    const end = await beginDrag(source,target,fraction);
+    assert.deepEqual(await order(), ['notes','flow','results','archive']);
+    assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('#first [role="tab"]'), el => el.textContent)`),
+      ['Notes 漢字','Flow 🧭','<Results> Ω','Archive café']);
+    assert.equal(await selected(), 'results');
+    assert.equal(await cdp.evaluate('changes.length'), 0);
+    assert.equal(await markerCount(), 1);
+    assert.equal(await cdp.evaluate(`document.querySelector('#first [role="tablist"]').hasPointerCapture(pointerId)`), true);
+    const marker = await cdp.evaluate(`(() => {
+      const marker = document.querySelector('.plaina-tabs-insertion');
+      const box = marker.getBoundingClientRect();
+      return {hidden:marker.hidden,width:box.width,height:box.height};
+    })()`);
+    assert.equal(marker.hidden, false);
+    assert.ok(marker.width > 0 && marker.height > 0, 'Insertion marker must be visible');
+    await mouse('mouseReleased', end);
+    assert.deepEqual(await latest(), expected);
+    assert.deepEqual(await order(), expected.tabs.map(tab => tab.id));
+    assert.equal(await selected(), 'results');
+    assert.deepEqual(await focused(), ['activate',source]);
+    assert.equal(await cdp.evaluate('changes.length'), 1);
+    await assertNoGestureResources();
+    await assertPointerInput();
+    // A distinct ordinary click still activates an inactive tab after suppression.
+    await click(tab(source === 'results' ? 'flow' : source));
+    assert.equal(await cdp.evaluate('changes.length'), 2);
+  });
+}
+
+test('real no-op return suppresses trailing activation; a four-pixel press remains an ordinary click', async () => {
+  await preparePointer();
+  await beginDrag();
+  const start = await point(tab('notes'));
+  await mouse('mouseMoved', start);
+  assert.equal(await markerCount(), 1, 'Return remains a genuine captured drag');
+  await mouse('mouseReleased', start);
+  assert.deepEqual(await order(), ['notes','flow','results','archive']);
+  assert.equal(await selected(), 'results');
+  assert.equal(await cdp.evaluate('changes.length'), 0);
+  await assertNoGestureResources();
+  const down = await press(tab('notes'));
+  const small = {...down,x:down.x + 4};
+  await mouse('mouseMoved', small);
+  assert.equal(await markerCount(), 0);
+  await mouse('mouseReleased', small);
+  assert.deepEqual(await latest(), pointerClicked);
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  assert.deepEqual(await focused(), ['activate','notes']);
+  await assertPointerInput();
+});
+
+test('five CSS pixels starts capture and follows header midpoints, including a close-button drop', async () => {
+  await preparePointer();
+  const start = await press(tab('notes'));
+  await mouse('mouseMoved', {...start,x:start.x + 5});
+  assert.equal(await markerCount(), 1);
+  // Just before/after the midpoint must produce distinct insertion boundaries.
+  const middle = await point(tab('results'));
+  await mouse('mouseMoved', {...middle,x:middle.x - 1});
+  assert.equal(await markerCount(), 1);
+  const left = await cdp.evaluate(`document.querySelector('.plaina-tabs-insertion').getBoundingClientRect().left`);
+  await mouse('mouseMoved', {...middle,x:middle.x + 1});
+  const right = await cdp.evaluate(`document.querySelector('.plaina-tabs-insertion').getBoundingClientRect().left`);
+  assert.ok(right > left, 'Crossing the header midpoint advances the marker');
+  const end = await point(close('archive'));
+  await mouse('mouseMoved', end);
+  await mouse('mouseReleased', end);
+  assert.deepEqual(await latest(), pointerRight);
+  assert.equal(await cdp.evaluate('changes.length'), 1, 'Trailing click must not close its drop target');
+  assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(reopen)}).disabled`), true);
+});
+
+test('close and reopen retain a mouse-moved tab at its new index with complete metadata', async () => {
+  await preparePointer();
+  const end = await beginDrag();
+  await mouse('mouseReleased', end);
+  await click(close('notes'));
+  assert.deepEqual(await latest(), {tabs:[
+    {id:'flow',title:'Flow 🧭',config:{zoom:2}},
+    {id:'results',title:'<Results> Ω',metadata:{rows:[1,2]}},
+    {id:'archive',title:'Archive café',history:{saved:false}},
+  ],activeId:'results',layout:{label:'作業 🗂',panes:[1,2]}});
+  await click(reopen);
+  assert.deepEqual(await latest(), {tabs:[
+    {id:'flow',title:'Flow 🧭',config:{zoom:2}},
+    {id:'results',title:'<Results> Ω',metadata:{rows:[1,2]}},
+    {id:'archive',title:'Archive café',history:{saved:false}},
+    {id:'notes',title:'Notes 漢字',resource:{path:'草稿.txt'},metadata:{draft:['é',null]}},
+  ],activeId:'notes',layout:{label:'作業 🗂',panes:[1,2]}});
+  assert.deepEqual(await focused(), ['activate','notes']);
+  assert.equal(await cdp.evaluate('changes.length'), 3);
+  await assertPointerInput();
+});
+
+for (const mode of ['accept','override']) {
+  test(`synchronous host ${mode} governs a committed mouse drop with one callback`, async () => {
+    await preparePointer(mode);
+    const end = await beginDrag();
+    await mouse('mouseReleased', end);
+    assert.deepEqual(await latest(), pointerRight);
+    assert.deepEqual(await order(), mode === 'accept'
+      ? ['flow','results','archive','notes'] : ['notes','flow','results','archive']);
+    assert.equal(await selected(), 'results');
+    assert.deepEqual(await focused(), ['activate','notes']);
+    assert.equal(await cdp.evaluate('changes.length'), 1);
+    await assertNoGestureResources();
+    await assertPointerInput();
+  });
+}
+
+for (const cancellation of ['Escape','outside release','authoritative replacement','pointercancel','lostpointercapture']) {
+  test(`${cancellation} cancels a real drag without stale writes and permits mouse and keyboard recovery`, async () => {
+    await preparePointer();
+    const end = await beginDrag();
+    if (cancellation === 'Escape') await key('Escape');
+    else if (cancellation === 'authoritative replacement') {
+      await cdp.evaluate(`view.setState({...pointerInput,activeId:'flow'});`);
+    } else if (cancellation === 'outside release') {
+      const outside = await point('#after');
+      await mouse('mouseMoved', outside);
+      await mouse('mouseReleased', outside);
+    } else {
+      // Inject lifecycle signals separately; all gesture movement still uses CDP hit testing.
+      await cdp.evaluate(`document.querySelector('#first [role="tablist"]').dispatchEvent(
+        new PointerEvent(${JSON.stringify(cancellation)}, {bubbles:true,pointerId}));`);
+    }
+    if (cancellation !== 'outside release') await mouse('mouseReleased', end);
+    assert.deepEqual(await order(), ['notes','flow','results','archive']);
+    assert.equal(await selected(), cancellation === 'authoritative replacement' ? 'flow' : 'results');
+    assert.equal(await cdp.evaluate('changes.length'), 0);
+    await assertNoGestureResources();
+    await cdp.evaluate('view.setState(pointerInput)');
+    const fresh = await beginDrag();
+    await mouse('mouseReleased', fresh);
+    assert.deepEqual(await latest(), pointerRight);
+    assert.equal(await cdp.evaluate('changes.length'), 1);
+    assert.deepEqual(await focused(), ['activate','notes']);
+    await key('ArrowLeft', 10);
+    assert.deepEqual(await latest(), {tabs:[
+      {id:'flow',title:'Flow 🧭',config:{zoom:2}},
+      {id:'results',title:'<Results> Ω',metadata:{rows:[1,2]}},
+      {id:'notes',title:'Notes 漢字',resource:{path:'草稿.txt'},metadata:{draft:['é',null]}},
+      {id:'archive',title:'Archive café',history:{saved:false}},
+    ],activeId:'results',layout:{label:'作業 🗂',panes:[1,2]}});
+    assert.equal(await cdp.evaluate('changes.length'), 2);
+    await assertPointerInput();
+  });
+}
+
+test('invalid setState keeps the same usable captured drag and accepted state', async () => {
+  await preparePointer();
+  const end = await beginDrag();
+  assert.deepEqual(await cdp.evaluate(`(() => {
+    const dom = document.querySelector('#first').innerHTML;
+    const focus = document.activeElement;
+    try { view.setState({...pointerInput,tabs:[pointerInput.tabs[0],pointerInput.tabs[0]]}); }
+    catch (error) { return [error instanceof TypeError,
+      dom === document.querySelector('#first').innerHTML,document.activeElement === focus,
+      document.querySelector('#first [role="tablist"]').hasPointerCapture(pointerId)]; }
+  })()`), [true,true,true,true]);
+  assert.equal(await cdp.evaluate('changes.length'), 0);
+  await mouse('mouseReleased', end);
+  assert.deepEqual(await latest(), pointerRight);
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+});
+
+test('consumed, modified and composing Escape leave the drag usable; eligible Escape cancels', async () => {
+  await preparePointer();
+  await beginDrag();
+  await cdp.evaluate(`window.consumeEscape = event => {
+      if (event.key === 'Escape') event.preventDefault();
+    };
+    document.addEventListener('keydown', consumeEscape, true);
+    window.escapes = [];
+    window.addEventListener('keydown', event => escapes.push(event.defaultPrevented));`);
+  await key('Escape');
+  assert.equal(await markerCount(), 1);
+  await cdp.evaluate(`document.removeEventListener('keydown', consumeEscape, true);`);
+  await key('Escape', 8);
+  assert.equal(await markerCount(), 1);
+  for (const extra of ['isComposing:true','keyCode:229','modifierAltGraph:true']) {
+    await cdp.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {
+      key:'Escape',bubbles:true,cancelable:true,${extra}}));`);
+    assert.equal(await markerCount(), 1);
+  }
+  await cdp.evaluate(`document.activeElement.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));`);
+  await key('Escape');
+  assert.equal(await markerCount(), 1);
+  await cdp.evaluate(`document.activeElement.dispatchEvent(new CompositionEvent('compositionend', {bubbles:true}));`);
+  await key('Escape');
+  assert.equal(await markerCount(), 0);
+  assert.deepEqual(await cdp.evaluate('escapes'), [true,false,false,false,false,false,true]);
+  await mouse('mouseReleased', await point(tab('archive')));
+  assert.equal(await cdp.evaluate('changes.length'), 0);
+});
+
+test('ineligible real presses do not reorder; injected nonmouse signals are ignored', async () => {
+  await preparePointer();
+  const start = await point(tab('notes'));
+  const end = await point(tab('archive'), 0.9);
+  for (const modifiers of [1,2,4,8]) {
+    await mouse('mousePressed', start, {modifiers});
+    await mouse('mouseMoved', end, {modifiers});
+    assert.equal(await markerCount(), 0);
+    await mouse('mouseReleased', end, {modifiers});
+  }
+  for (const [button,buttons] of [['right',2],['middle',4]]) {
+    await mouse('mousePressed', start, {button,buttons});
+    await mouse('mouseMoved', end, {button,buttons});
+    assert.equal(await markerCount(), 0);
+    await mouse('mouseReleased', end, {button});
+  }
+  // A host's capturing cancellation must be honored before the component handles down.
+  await cdp.evaluate(`window.consumeDown = event => event.preventDefault();
+    document.addEventListener('pointerdown', consumeDown, true);`);
+  await mouse('mousePressed', start);
+  await mouse('mouseMoved', end);
+  assert.equal(await markerCount(), 0);
+  await mouse('mouseReleased', end);
+  await cdp.evaluate(`document.removeEventListener('pointerdown', consumeDown, true);
+    document.querySelector('#first [role="tab"]').focus();
+    document.activeElement.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));`);
+  await mouse('mousePressed', start);
+  await mouse('mouseMoved', end);
+  assert.equal(await markerCount(), 0);
+  await mouse('mouseReleased', end);
+  await cdp.evaluate(`document.activeElement.dispatchEvent(new CompositionEvent('compositionend', {bubbles:true}));`);
+  for (const pointerType of ['touch','pen']) {
+    await cdp.evaluate(`document.querySelector(${JSON.stringify(tab('notes'))}).dispatchEvent(
+      new PointerEvent('pointerdown', {bubbles:true,pointerType:${JSON.stringify(pointerType)},
+        isPrimary:true,button:0,buttons:1,pointerId:99}));`);
+    await mouse('mouseMoved', end);
+    assert.equal(await markerCount(), 0);
+  }
+  for (const selector of [close('notes'),reopen]) {
+    await press(selector);
+    await mouse('mouseMoved', end);
+    assert.equal(await markerCount(), 0);
+    await mouse('mouseReleased', end);
+  }
+  assert.deepEqual(await order(), ['notes','flow','results','archive']);
+  assert.equal(await cdp.evaluate('changes.length'), 0);
+  const fresh = await beginDrag();
+  await mouse('mouseReleased', fresh);
+  assert.deepEqual(await latest(), pointerRight);
+});
+
+test('edge dragging scrolls to initially offscreen targets in both directions and stops at actual bounds', async () => {
+  await preparePointer();
+  await cdp.evaluate(`document.querySelector('#first').style.width = '500px';`);
+  const geometry = () => cdp.evaluate(`(() => {
+    const list = document.querySelector('#first [role="tablist"]');
+    const box = list.getBoundingClientRect();
+    const last = list.querySelector('[data-id="archive"]').getBoundingClientRect();
+    const first = list.querySelector('[data-id="notes"]').getBoundingClientRect();
+    return {left:box.left,right:box.left + list.clientWidth,y:box.top + 15,
+      scroll:list.scrollLeft,max:list.scrollWidth - list.clientWidth,
+      firstLeft:first.left,lastLeft:last.left,lastRight:last.right};
+  })()`);
+  const start = await geometry();
+  assert.ok(start.max > 0);
+  assert.ok(start.lastLeft >= start.right, 'Last target must initially be offscreen');
+  await press(tab('notes'));
+  const edge = {x:start.right - 2,y:start.y};
+  await mouse('mouseMoved', edge);
+  await until(async () => {const box = await geometry(); return box.scroll >= box.max - 1;}, 'Right edge failed to reach scroll bound');
+  const right = await geometry();
+  assert.ok(right.scroll > start.scroll);
+  assert.ok(right.lastRight <= right.right + 1, 'Offscreen target must become reachable');
+  assert.equal(await cdp.evaluate('changes.length'), 0);
+  await mouse('mouseReleased', edge);
+  assert.deepEqual(await latest(), pointerRight);
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  assert.deepEqual(await focused(), ['activate','notes']);
+  const fromRight = await geometry();
+  assert.ok(fromRight.firstLeft > fromRight.left);
+  const hiddenFirst = await cdp.evaluate(`document.querySelector('#first [data-id="flow"]').getBoundingClientRect().right`);
+  assert.ok(hiddenFirst <= fromRight.left, 'New first target must initially be offscreen to the left');
+  await press(tab('notes'));
+  const leftEdge = {x:fromRight.left + 2,y:fromRight.y};
+  await mouse('mouseMoved', leftEdge);
+  await until(async () => (await geometry()).scroll === 0, 'Left edge failed to reach scroll bound');
+  await mouse('mouseReleased', leftEdge);
+  assert.deepEqual(await latest(), pointerInput);
+  assert.equal(await cdp.evaluate('changes.length'), 2);
+  assert.deepEqual(await focused(), ['activate','notes']);
+  const stopped = (await geometry()).scroll;
+  await cdp.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  assert.equal((await geometry()).scroll, stopped);
+  assert.equal(await markerCount(), 0);
+  await assertPointerInput();
+});
+
+test('two mounts isolate drags; destroy stops edge scrolling and retained DOM stays inert', async () => {
+  await preparePointer();
+  await cdp.evaluate(`window.otherChanges = [];
+    window.other = mountTabs({container:document.querySelector('#second'),state:pointerInput,
+      onChange: next => otherChanges.push(next)});`);
+  const end = await beginDrag();
+  // Replacing another mount cannot cancel this mount's provisional order.
+  await cdp.evaluate(`other.setState(pointerInput);`);
+  assert.equal(await markerCount(), 1);
+  await mouse('mouseReleased', end);
+  assert.deepEqual(await latest(), pointerRight);
+  assert.deepEqual(await order('#second'), ['notes','flow','results','archive']);
+  assert.equal(await cdp.evaluate('otherChanges.length'), 0);
+  await cdp.evaluate(`view.setState(pointerInput); document.querySelector('#first').style.width = '500px';`);
+  await press(tab('notes'));
+  const edge = await cdp.evaluate(`(() => {
+    const box = document.querySelector('#first [role="tablist"]').getBoundingClientRect();
+    return {x:box.right - 2,y:box.top + 15};
+  })()`);
+  await mouse('mouseMoved', edge);
+  await until(() => cdp.evaluate(`document.querySelector('#first [role="tablist"]').scrollLeft > 5`), 'Drag never scrolled');
+  await cdp.evaluate(`window.retained = document.querySelector('#first .plaina-tabs');
+    view.destroy(); view.destroy(); view.setState({tabs:[],activeId:null});
+    document.querySelector('#first').append(retained);
+    window.stoppedScroll = retained.querySelector('[role="tablist"]').scrollLeft;`);
+  await mouse('mouseReleased', edge);
+  await cdp.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  assert.equal(await cdp.evaluate(`retained.querySelector('[role="tablist"]').scrollLeft === stoppedScroll`), true);
+  assert.equal(await markerCount(), 0);
+  assert.equal(await cdp.evaluate(`retained.querySelector('[role="tablist"]').hasPointerCapture(pointerId)`), false);
+  // Real gestures on reinserted DOM cannot revive listeners or publish stale work.
+  await cdp.evaluate(`document.querySelector('#first').style.width = '900px';`);
+  const inert = await beginDrag();
+  await mouse('mouseReleased', inert);
+  await key('ArrowRight', 10);
+  assert.deepEqual(await order(), ['notes','flow','results','archive']);
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  const otherEnd = await beginDrag('archive','notes',0.1,'#second');
+  await mouse('mouseReleased', otherEnd);
+  assert.deepEqual(await cdp.evaluate('otherChanges'), [pointerLeft]);
+  assert.deepEqual(await order(), ['notes','flow','results','archive']);
+  await assertPointerInput();
 });
