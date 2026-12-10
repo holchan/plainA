@@ -77,10 +77,21 @@ Detached roots are inactive; reattaching a root resumes its binding until
 than once. Each mounted view owns and destroys its binding.
 
 Input, textarea, select, contenteditable (including inherited and plaintext-only
-content) and elements with textbox, searchbox, combobox or spinbutton roles keep
-their keys. Open shadow-root editors are recognized through the event's composed
-path. Hosts of closed shadow-root editors must expose an appropriate editing role
-or cancel handled keydowns themselves because the internal target is hidden.
+content) and elements declaring `textbox`, `searchbox`, `combobox` or `spinbutton`
+role tokens keep their keys. The guard splits the `role` attribute on ASCII
+whitespace (space, tab, newline, form feed and carriage return), including leading
+and trailing whitespace. It conservatively protects any editing token anywhere
+in the list: `role=" textbox "`, `role="unknown-role textbox"` and
+`role="button textbox"` all fence workspace commands. This is a shortcut guard,
+not a complete ARIA role resolver; it does not select the first supported role.
+Only complete tokens match, so `textbox-extra` and `searchboxish` do not fence
+commands. Removing the role or replacing it with `button` permits shortcuts on
+the next eligible keydown.
+
+The guard checks the event's composed path, protecting focusable descendants of
+role-bearing editors as well as editors inside open shadow roots. Hosts of closed
+shadow-root editors must expose an appropriate editing role or cancel handled
+keydowns themselves because the internal target is hidden.
 Custom editors with neither editable semantics nor an editing role must also
 cancel their keys. Normal buttons and other noneditable workspace controls can
 use the shortcuts.
@@ -112,8 +123,12 @@ scratch profiles are created under `C:/tmp/` and removed after the suite.
 
 Checks use real CDP key events for focus scope, both modifier families, native
 text selection/deletion/undo, held keys, explicit Run, omitted handlers and
-teardown. Composition lifecycle and legacy/per-event IME flags are injected into
-the real browser; these checks do not establish hardware IME conformance.
+teardown. Custom-role fixtures check tokenized roles, descendants, open shadow
+paths, role changes and retained editor key handling across two mounts; these
+are interaction checks, not native text-editing or assistive-technology
+conformance claims. Composition lifecycle and legacy/per-event IME flags are
+injected into the real browser; these checks do not establish hardware IME
+conformance.
 Command handlers are injected fixture boundaries. Application mounting,
 selection/history/search integration, actual runtime acceptance, operating-system
 shortcut delivery, closed shadow editors and assistive technology require

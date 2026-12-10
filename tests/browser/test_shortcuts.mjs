@@ -210,6 +210,159 @@ async function key(key, modifiers = 0) {
 const names = () => cdp.evaluate('calls.map(call => call[0])');
 const nativeMod = process.platform === 'darwin' ? 4 : 2;
 
+// Non-native editors deliberately leave defaults untouched. Their own Delete /
+// Backspace handling changes a draft; the document observer checks cancellation
+// after the workspace binding has had its opportunity to handle the same keys.
+async function mountRoleEditors(kind = 'self') {
+  await cdp.evaluate(`(() => {
+    binding.destroy();
+    window.roleCounts = {};
+    window.roleEditors = {};
+    window.roleTargets = {};
+    window.roleBindings = {};
+    window.editorKeys = [];
+    for (const mount of ['workspace', 'other']) {
+      const container = document.getElementById(mount);
+      const counts = roleCounts[mount] = {delete: 0, run: 0, other: 0};
+      const other = () => { counts.other++; };
+      roleBindings[mount] = bindShortcuts({container, commands: {
+        delete: () => { counts.delete++; }, run: () => { counts.run++; },
+        selectAll: other, undo: other, redo: other, openSearch: other,
+      }});
+      let parent = container;
+      if (${JSON.stringify(kind)} === 'shadow') {
+        const host = document.createElement('div');
+        container.append(host);
+        parent = host.attachShadow({mode: 'open'});
+      }
+      const editor = roleEditors[mount] = document.createElement('div');
+      editor.tabIndex = 0;
+      editor.setAttribute('role', ' textbox ');
+      editor.dataset.draft = 'Custom draft';
+      editor.textContent = 'Custom role editor';
+      parent.append(editor);
+      let target = editor;
+      if (${JSON.stringify(kind)} !== 'self') {
+        target = document.createElement('span');
+        target.tabIndex = 0;
+        target.textContent = 'Focusable descendant';
+        editor.append(target);
+      }
+      roleTargets[mount] = target;
+      editor.addEventListener('keydown', event => {
+        editorKeys.push({mount, key: event.key, trusted: event.isTrusted});
+        if (event.key === 'Delete' || event.key === 'Backspace') {
+          editor.dataset.draft = editor.dataset.draft.slice(0, -1);
+        }
+      });
+    }
+  })()`);
+}
+
+async function focusRoleEditor(mount) {
+  assert.equal(await cdp.evaluate(`(() => {
+    const target = roleTargets[${JSON.stringify(mount)}];
+    target.focus();
+    return target.getRootNode().activeElement === target;
+  })()`), true, `${mount} custom editor has focus`);
+}
+
+for (const kind of ['self', 'descendant', 'shadow']) {
+  test(`tokenized editing roles retain real keys on ${kind} paths in two mounts`, async () => {
+    await mountRoleEditors(kind);
+    const roles = [
+      ' textbox ', 'unknown-role textbox', '\ttextbox\n',
+      'unknown-role\tsearchbox\nbutton', '\rcombobox\f', ' spinbutton ',
+      'button textbox',
+    ];
+    const keys = [['Delete', 0], ['Backspace', 0]];
+    for (const modifier of [2, 4]) {
+      keys.push(['a', modifier], ['z', modifier], ['Z', modifier | 8],
+        ['y', modifier], ['k', modifier], ['Enter', modifier]);
+    }
+    for (const mount of ['workspace', 'other']) {
+      for (const role of roles) {
+        await cdp.evaluate(`roleEditors[${JSON.stringify(mount)}].setAttribute('role', ${JSON.stringify(role)});
+          roleEditors[${JSON.stringify(mount)}].dataset.draft = 'Custom draft';
+          events.length = 0; editorKeys.length = 0;`);
+        await focusRoleEditor(mount);
+        for (const [value, modifiers] of keys) await key(value, modifiers);
+        const context = `${mount}, ${kind}, role ${JSON.stringify(role)}`;
+        assert.deepEqual(await cdp.evaluate('roleCounts'), {
+          workspace: {delete: 0, run: 0, other: 0}, other: {delete: 0, run: 0, other: 0},
+        }, context);
+        assert.deepEqual(await cdp.evaluate('events.map(event => [event.key, event.trusted, event.prevented])'),
+          keys.map(([value]) => [value, true, false]), context);
+        assert.deepEqual(await cdp.evaluate('editorKeys'),
+          keys.map(([value]) => ({mount, key: value, trusted: true})), context);
+        assert.equal(await cdp.evaluate(`roleEditors[${JSON.stringify(mount)}].dataset.draft`),
+          'Custom dra', `The custom editor handles deletion: ${context}`);
+      }
+    }
+  });
+}
+
+test('current roles permit commands after editing tokens are replaced or removed', async () => {
+  await mountRoleEditors('descendant');
+  for (const mount of ['workspace', 'other']) {
+    await focusRoleEditor(mount);
+    await key('Delete');
+    assert.deepEqual(await cdp.evaluate(`roleCounts[${JSON.stringify(mount)}]`), {delete: 0, run: 0, other: 0});
+    // Include non-ASCII whitespace to distinguish ASCII token boundaries.
+    for (const role of ['button', null, 'textbox-extra', 'searchboxish',
+      'combobox-extra spinbuttonish', 'unknown-role', 'textbox\u00a0button']) {
+      await cdp.evaluate(`(() => {
+        const editor = roleEditors[${JSON.stringify(mount)}];
+        ${role === null ? "editor.removeAttribute('role')" : `editor.setAttribute('role', ${JSON.stringify(role)})`};
+        events.length = 0;
+      })()`);
+      const previous = await cdp.evaluate(`({...roleCounts[${JSON.stringify(mount)}]})`);
+      await key('Delete');
+      await key('Enter', nativeMod);
+      await key('a', nativeMod);
+      assert.deepEqual(await cdp.evaluate(`roleCounts[${JSON.stringify(mount)}]`), {
+        delete: previous.delete + 1, run: previous.run + 1, other: previous.other + 1,
+      }, `Exactly one dispatch per command for role ${JSON.stringify(role)}`);
+      assert.deepEqual(await cdp.evaluate('events.map(event => event.prevented)'), [true, true, true]);
+    }
+  }
+  assert.deepEqual(await cdp.evaluate('roleCounts'), {
+    workspace: {delete: 7, run: 7, other: 7}, other: {delete: 7, run: 7, other: 7},
+  }, 'Each mount dispatches only its own commands.');
+});
+
+test('tokenized editor protection survives repeats, teardown and reattachment', async () => {
+  await mountRoleEditors('shadow');
+  await focusRoleEditor('workspace');
+  await down('Delete');
+  await down('Delete', 0, true);
+  await cdp.call('Input.dispatchKeyEvent', {type: 'keyUp', key: 'Delete'});
+  await key('Enter', nativeMod);
+  assert.deepEqual(await cdp.evaluate('events.map(event => [event.repeat, event.prevented])'),
+    [[false, false], [true, false], [false, false]]);
+  assert.equal(await cdp.evaluate('roleEditors.workspace.dataset.draft'), 'Custom dra');
+  await cdp.evaluate('workspace.remove(); document.body.append(workspace); events.length = 0;');
+  await focusRoleEditor('workspace');
+  await key('Delete');
+  await key('Enter', nativeMod);
+  assert.deepEqual(await cdp.evaluate('events.map(event => event.prevented)'), [false, false]);
+  assert.deepEqual(await cdp.evaluate('roleCounts.workspace'), {delete: 0, run: 0, other: 0});
+  await cdp.evaluate(`roleBindings.workspace.destroy(); roleBindings.workspace.destroy();
+    roleEditors.workspace.removeAttribute('role'); events.length = 0;`);
+  await key('Delete');
+  await key('Enter', nativeMod);
+  assert.deepEqual(await cdp.evaluate('roleCounts.workspace'), {delete: 0, run: 0, other: 0});
+  assert.deepEqual(await cdp.evaluate('events.map(event => event.prevented)'), [false, false]);
+  await cdp.evaluate(`roleBindings.workspace = bindShortcuts({container: workspace, commands});`);
+  await key('Delete');
+  await key('Enter', nativeMod);
+  assert.deepEqual(await names(), ['delete', 'run'], 'Rebinding dispatches each eligible command once.');
+  await focusRoleEditor('other');
+  await key('Delete');
+  await key('Enter', nativeMod);
+  assert.deepEqual(await cdp.evaluate('roleCounts.other'), {delete: 0, run: 0, other: 0});
+});
+
 test('real focused key events dispatch the documented commands for Control and Meta', async () => {
   await focus('#canvas');
   await key('Delete');

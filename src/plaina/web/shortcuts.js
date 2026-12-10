@@ -1,4 +1,5 @@
 const commandNames = ['delete', 'selectAll', 'undo', 'redo', 'openSearch', 'run'];
+const editingRoles = ['textbox', 'searchbox', 'combobox', 'spinbutton'];
 
 function commandFor(event) {
   // AltGraph and mixed modifiers must not turn typing into a command.
@@ -18,7 +19,9 @@ function isEditor(element) {
   return element?.nodeType === 1 && (
     ['INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName)
     || element.isContentEditable
-    || ['textbox', 'searchbox', 'combobox', 'spinbutton'].includes(element.getAttribute('role'))
+    // Conservatively protect any editing token, including fallback roles.
+    || (element.getAttribute('role') || '').split(/[\t\n\f\r ]+/)
+      .some(role => editingRoles.includes(role))
   );
 }
 
