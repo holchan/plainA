@@ -124,9 +124,9 @@ def _graph_snapshot(graph: object) -> dict:
     return snapshot
 
 
-def _selection(snapshot: dict, selected_node_ids: object) -> set[str]:
-    selected = _detach(selected_node_ids)
-    if type(selected) is not list or len(selected) > MAX_NODES:
+def _selection(records: list[dict], selected_ids: object, limit: int) -> set[str]:
+    selected = _detach(selected_ids)
+    if type(selected) is not list or len(selected) > limit:
         raise ClipboardError("invalid_selection")
     identities = set()
     for identity in selected:
@@ -134,7 +134,7 @@ def _selection(snapshot: dict, selected_node_ids: object) -> set[str]:
         if identity in identities:
             raise ClipboardError("duplicate_selection")
         identities.add(identity)
-    if not identities <= {node["id"] for node in snapshot["nodes"]}:
+    if not identities <= {record["id"] for record in records}:
         raise ClipboardError("unknown_selection")
     return identities
 
@@ -142,7 +142,7 @@ def _selection(snapshot: dict, selected_node_ids: object) -> set[str]:
 def delete_selection(graph: dict, selected_node_ids: list[str]) -> DeleteResult:
     """Remove selected nodes and all incident edges; report IDs in graph order."""
     snapshot = _graph_snapshot(graph)
-    identities = _selection(snapshot, selected_node_ids)
+    identities = _selection(snapshot["nodes"], selected_node_ids, MAX_NODES)
     nodes, removed_nodes = [], []
     for node in snapshot["nodes"]:
         if node["id"] in identities:
@@ -159,10 +159,24 @@ def delete_selection(graph: dict, selected_node_ids: list[str]) -> DeleteResult:
     return DeleteResult(snapshot, tuple(removed_nodes), tuple(removed_edges))
 
 
+def delete_edges(graph: dict, selected_edge_ids: list[str]) -> DeleteResult:
+    """Remove exact presentation edges, retaining nodes; report IDs in graph order."""
+    snapshot = _graph_snapshot(graph)
+    identities = _selection(snapshot["edges"], selected_edge_ids, MAX_EDGES)
+    edges, removed_edges = [], []
+    for edge in snapshot["edges"]:
+        if edge["id"] in identities:
+            removed_edges.append(edge["id"])
+        else:
+            edges.append(edge)
+    snapshot["edges"] = edges
+    return DeleteResult(snapshot, (), tuple(removed_edges))
+
+
 def copy_selection(graph: dict, selected_node_ids: list[str]) -> CopyResult:
     """Copy selected nodes and internal edges; report crossing edges in graph order."""
     snapshot = _graph_snapshot(graph)
-    identities = _selection(snapshot, selected_node_ids)
+    identities = _selection(snapshot["nodes"], selected_node_ids, MAX_NODES)
     nodes = [node for node in snapshot["nodes"] if node["id"] in identities]
     edges, excluded = [], []
     for edge in snapshot["edges"]:

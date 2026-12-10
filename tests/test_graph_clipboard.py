@@ -8,7 +8,9 @@ import uuid
 import pytest
 
 from plaina.edit_history import EditHistory
-from plaina.graph_clipboard import ClipboardError, copy_selection, delete_selection, paste_selection
+from plaina.graph_clipboard import (
+    MAX_EDGES, ClipboardError, copy_selection, delete_edges, delete_selection, paste_selection,
+)
 
 
 def source_graph():
@@ -237,6 +239,240 @@ def test_delete_and_history_leave_real_effect_and_referenced_file_untouched(tmp_
     assert json.dumps(graph) == original
 
 
+def wire_graph():
+    return {
+        "title": "Composition", "metadata": {"values": [None, False, True, 0, 1, 1.0]},
+        "nodes": [
+            {"id": "shared", "label": "Text", "x": -12.5, "y": 20,
+             "ports": [{"id": "out", "label": "Value", "direction": "out", "type": "text"},
+                       {"id": "in", "label": "Input", "direction": "in"}],
+             "value": {"draft": [None, False, 0, 1.0], "reference": {"id": "file"}}},
+            {"id": "b", "label": "Capture", "x": 80, "y": 0.5,
+             "ports": [{"id": "in", "label": "Input", "direction": "in"},
+                       {"id": "out", "label": "Value", "direction": "out"}],
+             "enabled": True},
+        ],
+        "edges": [
+            {"id": "shared", "source": {"node": "shared", "port": "out", "extra": [False, 0]},
+             "target": {"node": "b", "port": "in"}, "metadata": {"values": [None, True, 1]}},
+            {"id": "parallel", "source": {"node": "shared", "port": "out"},
+             "target": {"node": "b", "port": "in", "extra": [None, False, 0]},
+             "metadata": {"reference": {"id": "shared"}}},
+            {"id": "back", "source": {"node": "b", "port": "out"},
+             "target": {"node": "shared", "port": "in"}, "active": False},
+            {"id": "loop", "source": {"node": "b", "port": "out"},
+             "target": {"node": "b", "port": "in"}, "value": None},
+        ],
+    }
+
+
+def expected_wires():
+    # Authored independently of wire_graph and the deletion implementation.
+    return {
+        "shared": {"id": "shared", "source": {"node": "shared", "port": "out", "extra": [False, 0]},
+                   "target": {"node": "b", "port": "in"}, "metadata": {"values": [None, True, 1]}},
+        "parallel": {"id": "parallel", "source": {"node": "shared", "port": "out"},
+                     "target": {"node": "b", "port": "in", "extra": [None, False, 0]},
+                     "metadata": {"reference": {"id": "shared"}}},
+        "back": {"id": "back", "source": {"node": "b", "port": "out"},
+                 "target": {"node": "shared", "port": "in"}, "active": False},
+        "loop": {"id": "loop", "source": {"node": "b", "port": "out"},
+                 "target": {"node": "b", "port": "in"}, "value": None},
+    }
+
+
+def expected_wire_graph(edges):
+    return {
+        "title": "Composition", "metadata": {"values": [None, False, True, 0, 1, 1.0]},
+        "nodes": [
+            {"id": "shared", "label": "Text", "x": -12.5, "y": 20,
+             "ports": [{"id": "out", "label": "Value", "direction": "out", "type": "text"},
+                       {"id": "in", "label": "Input", "direction": "in"}],
+             "value": {"draft": [None, False, 0, 1.0], "reference": {"id": "file"}}},
+            {"id": "b", "label": "Capture", "x": 80, "y": 0.5,
+             "ports": [{"id": "in", "label": "Input", "direction": "in"},
+                       {"id": "out", "label": "Value", "direction": "out"}],
+             "enabled": True},
+        ],
+        "edges": edges,
+    }
+
+
+@pytest.mark.parametrize("selected,survivors,removed", [
+    (["shared"], ("parallel", "back", "loop"), ("shared",)),
+    (["loop", "parallel"], ("shared", "back"), ("parallel", "loop")),
+    (["loop"], ("shared", "parallel", "back"), ("loop",)),
+    (["back"], ("shared", "parallel", "loop"), ("back",)),
+    ([], ("shared", "parallel", "back", "loop"), ()),
+    (["loop", "back", "parallel", "shared"], (), ("shared", "parallel", "back", "loop")),
+], ids=["shared-node-id", "reversed-multi-wire", "self", "cycle", "empty", "all"])
+def test_delete_edges_preserves_exact_nodes_metadata_and_order(selected, survivors, removed):
+    graph = wire_graph()
+    original, selection_before = json.dumps(graph), selected.copy()
+    records = expected_wires()
+    expected = expected_wire_graph([records[identity] for identity in survivors])
+    result = delete_edges(graph, selected)
+    # JSON distinguishes null/booleans/integers/floats throughout every record.
+    assert json.dumps(result.graph) == json.dumps(expected)
+    assert result.removed_node_ids == ()
+    assert result.removed_edge_ids == removed
+    assert json.dumps(graph) == original
+    assert selected == selection_before
+    history = EditHistory(graph)
+    assert history.record(graph, result.graph, label="Remove wires") is bool(selected)
+    assert len(history) == int(bool(selected))
+    if selected:
+        assert json.dumps(history.undo()) == original
+        assert json.dumps(history.redo()) == json.dumps(expected)
+
+
+@pytest.mark.parametrize("selected", [[], ["loop"], ["loop", "back", "parallel", "shared"]])
+def test_delete_edges_detaches_repeated_results_inputs_and_aliased_containers(selected):
+    graph = wire_graph()
+    graph["metadata"]["shared"] = graph["nodes"][0]["value"]
+    original = json.dumps(graph)
+    first, second = delete_edges(graph, selected), delete_edges(graph, selected)
+    expected = json.dumps(second.graph)
+    first.graph["nodes"][0]["value"]["draft"].clear()
+    assert first.graph["metadata"]["shared"]["draft"] == [None, False, 0, 1.0]
+    first.graph["metadata"]["shared"]["reference"].clear()
+    first.graph["metadata"]["values"].clear()
+    first.graph["nodes"][0]["ports"][0]["type"] = "changed"
+    if first.graph["edges"]:
+        first.graph["edges"][0]["source"]["extra"].append("changed")
+        first.graph["edges"][0]["metadata"]["values"].clear()
+    assert json.dumps(graph) == original
+    assert json.dumps(second.graph) == expected
+    graph["nodes"][0]["value"]["reference"].clear()
+    graph["nodes"][1]["ports"].clear()
+    graph["edges"][1]["target"]["extra"].clear()
+    graph["metadata"]["values"].clear()
+    assert json.dumps(second.graph) == expected
+
+
+@pytest.mark.parametrize("selection,code", [
+    (["b"], "unknown_selection"), (["absent"], "unknown_selection"),
+    (["shared", "shared"], "duplicate_selection"), ("shared", "invalid_selection"),
+    (None, "invalid_selection"), (("shared",), "unsupported_type"),
+    ([None], "invalid_id"), ([True], "invalid_id"), ([""], "invalid_id"),
+    (["bad\n"], "invalid_id"), (["x" * 257], "invalid_id"),
+    (["\N{GREEK CAPITAL LETTER OMEGA}" * 129], "invalid_id"),
+    ([str(index) for index in range(MAX_EDGES + 1)], "invalid_selection"),
+    (["x" * 1_048_577], "byte_limit"), ([None] * 100_001, "value_limit"),
+])
+def test_delete_edges_refuses_invalid_selection_atomically_and_allows_correction(selection, code):
+    graph = wire_graph()
+    original, selected_before = json.dumps(graph), json.dumps(selection)
+    history = EditHistory(graph)
+    with pytest.raises(ClipboardError, match=f"^{code}$"):
+        result = delete_edges(graph, selection)
+        history.record(graph, result.graph)
+    assert json.dumps(graph) == original
+    assert json.dumps(selection) == selected_before
+    assert len(history) == 0 and history.redo_count == 0
+    assert json.dumps(history.current) == original
+    corrected = delete_edges(graph, ["loop", "parallel"])
+    expected = expected_wire_graph([expected_wires()["shared"], expected_wires()["back"]])
+    assert json.dumps(corrected.graph) == json.dumps(expected)
+    assert history.record(graph, corrected.graph)
+    assert len(history) == 1
+
+
+def test_delete_edges_accepts_max_edges_short_ids_and_preserves_selection_budgets():
+    node = {"id": "a", "label": "A", "x": 0, "y": 0, "ports": [
+        {"id": "out", "label": "Out", "direction": "out"},
+        {"id": "in", "label": "In", "direction": "in"}]}
+    graph = {"nodes": [node], "edges": [
+        {"id": str(index), "source": {"node": "a", "port": "out"},
+         "target": {"node": "a", "port": "in"}} for index in range(MAX_EDGES)
+    ], "metadata": {"saved": None}}
+    selection = [str(index) for index in reversed(range(MAX_EDGES))]
+    result = delete_edges(graph, selection)
+    assert result.graph == {"nodes": [{
+        "id": "a", "label": "A", "x": 0, "y": 0, "ports": [
+            {"id": "out", "label": "Out", "direction": "out"},
+            {"id": "in", "label": "In", "direction": "in"}]}],
+        "edges": [], "metadata": {"saved": None}}
+    assert result.removed_node_ids == ()
+    assert result.removed_edge_ids == tuple(str(index) for index in range(MAX_EDGES))
+    assert len(graph["edges"]) == MAX_EDGES
+    assert selection == [str(index) for index in reversed(range(MAX_EDGES))]
+    nested = None
+    for _ in range(33):
+        nested = [nested]
+    selected_before = json.dumps(nested)
+    rejects("depth_limit", delete_edges, graph, nested)
+    assert json.dumps(nested) == selected_before
+    graph["edges"].append({"id": "overflow", "source": {"node": "a", "port": "out"},
+                           "target": {"node": "a", "port": "in"}})
+    original = json.dumps(graph)
+    rejects("graph_limit", delete_edges, graph, [])
+    assert json.dumps(graph) == original
+
+
+def test_delete_edges_history_does_not_execute_or_change_real_files(tmp_path, monkeypatch):
+    reference = tmp_path / "reference.txt"
+    reference.write_bytes(b"retained source\r\n")
+    effect, script = tmp_path / "effect.txt", tmp_path / "node.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(effect)!r}).open('a', encoding='utf-8') as output:\n"
+        "    output.write('executed\\n')\n"
+        f"Path({str(reference)!r}).write_bytes(b'node changed reference')\n",
+        encoding="utf-8",
+    )
+    command = [sys.executable, "-I", str(script)]
+    ran = subprocess.run(command, capture_output=True, text=True, timeout=15,
+                         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+    assert ran.returncode == 0, ran.stderr
+    assert effect.read_text(encoding="utf-8") == "executed\n"
+    assert reference.read_bytes() == b"node changed reference"
+    reference.write_bytes(b"retained source\r\n")
+    effect_before, reference_before = effect.read_bytes(), reference.read_bytes()
+    script_before = script.read_bytes()
+    graph = wire_graph()
+    node_data = {"command": command, "code": script.read_text(encoding="utf-8"),
+                 "file": {"id": "file", "path": str(reference)}}
+    graph["nodes"][0].update(node_data)
+    expected = expected_wire_graph([expected_wires()["shared"], expected_wires()["back"]])
+    expected["nodes"][0].update(node_data)
+    original = json.dumps(graph)
+    history = EditHistory(graph)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("presentation edit allocated, executed or read a source")
+
+    monkeypatch.setattr(uuid, "uuid4", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    # Observe source reads while leaving independent read_bytes checks available.
+    monkeypatch.setattr(type(script), "read_text", forbidden)
+    with pytest.raises(ClipboardError, match="^unknown_selection$"):
+        refused = delete_edges(graph, ["loop", "missing"])
+        history.record(graph, refused.graph)
+    assert len(history) == 0 and json.dumps(history.current) == original
+    assert effect.read_bytes() == effect_before
+    assert reference.read_bytes() == reference_before
+    result = delete_edges(graph, ["loop", "parallel"])
+    assert result.removed_node_ids == ()
+    assert result.removed_edge_ids == ("parallel", "loop")
+    assert json.dumps(result.graph) == json.dumps(expected)
+    assert history.record(graph, result.graph, label="Remove two wires")
+    assert (len(history), history.undo_count, history.redo_count) == (1, 1, 0)
+    assert effect.read_bytes() == effect_before
+    assert reference.read_bytes() == reference_before
+    for _ in range(2):
+        assert json.dumps(history.undo()) == original
+        assert (history.undo_count, history.redo_count) == (0, 1)
+        assert effect.read_bytes() == effect_before
+        assert reference.read_bytes() == reference_before
+        assert json.dumps(history.redo()) == json.dumps(expected)
+        assert (history.undo_count, history.redo_count) == (1, 0)
+        assert effect.read_bytes() == effect_before
+        assert reference.read_bytes() == reference_before
+    assert script.read_bytes() == script_before
+    assert json.dumps(graph) == original
+
+
 def fresh_id(kind, identity):
     return "new-" + identity
 
@@ -449,6 +685,13 @@ def test_malformed_graphs_are_rejected_even_outside_selection_before_id_allocati
         assert len(history) == 0
         assert json.dumps(history.current) == original
 
+    for selection in ([], ["text-join"], ["sink-loop"]):
+        selected_before = selection.copy()
+        with pytest.raises(ClipboardError, match=f"^{code}$"):
+            delete_edges(graph, selection)
+        assert json.dumps(graph) == original
+        assert selection == selected_before
+
     def forbidden(*args):
         pytest.fail("invalid graph called allocator")
 
@@ -533,6 +776,7 @@ def test_hostile_or_unbounded_node_values_are_rejected_without_interpretation(va
     rejects(code, copy_selection, graph, ["text"])
     rejects(code, paste, source_graph(), graph)
     rejects(code, delete_selection, graph, ["sink"])
+    rejects(code, delete_edges, graph, [])
     assert graph["nodes"][0]["value"] is value
 
 
@@ -543,6 +787,7 @@ def test_cycles_depth_and_value_counts_have_visible_bounded_failures():
     graph["nodes"][0]["value"] = cycle
     rejects("cyclic_value", copy_selection, graph, ["text"])
     rejects("cyclic_value", delete_selection, graph, ["sink"])
+    rejects("cyclic_value", delete_edges, graph, ["sink-loop"])
     assert graph["nodes"][0]["value"] is cycle and cycle[0] is cycle
     nested = None
     for _ in range(33):
@@ -550,10 +795,12 @@ def test_cycles_depth_and_value_counts_have_visible_bounded_failures():
     graph["nodes"][0]["value"] = nested
     rejects("depth_limit", copy_selection, graph, ["text"])
     rejects("depth_limit", delete_selection, graph, ["sink"])
+    rejects("depth_limit", delete_edges, graph, [])
     assert graph["nodes"][0]["value"] is nested
     graph["nodes"][0]["value"] = [None] * 100_001
     rejects("value_limit", copy_selection, graph, ["text"])
     rejects("value_limit", delete_selection, graph, ["sink"])
+    rejects("value_limit", delete_edges, graph, ["sink-loop"])
     assert graph["nodes"][0]["value"] == [None] * 100_001
 
 
@@ -581,9 +828,12 @@ def test_custom_objects_never_run_conversion_copy_iteration_or_execution_hooks()
         rejects("unsupported_type", copy_selection, graph, ["text"])
         rejects("unsupported_type", paste, {"nodes": [], "edges": []}, graph)
         rejects("unsupported_type", delete_selection, graph, ["sink"])
+        rejects("unsupported_type", delete_edges, graph, ["sink-loop"])
+        rejects("unsupported_type", delete_edges, source_graph(), value)
         assert graph["nodes"][0]["value"] is value
     rejects("unsupported_type", copy_selection, HostileDict(), [])
     rejects("unsupported_type", delete_selection, HostileDict(), [])
+    rejects("unsupported_type", delete_edges, HostileDict(), [])
 
 
 def test_graph_port_and_combined_destination_bounds():
@@ -595,9 +845,11 @@ def test_graph_port_and_combined_destination_bounds():
     graph["nodes"].append(dict(node, id="1000"))
     rejects("graph_limit", copy_selection, graph, [])
     rejects("graph_limit", delete_selection, graph, ["0"])
+    rejects("graph_limit", delete_edges, graph, [])
     node["ports"] = [{"id": str(index), "label": "P", "direction": "out"} for index in range(257)]
     rejects("invalid_ports", copy_selection, {"nodes": [node], "edges": []}, ["a"])
     rejects("invalid_ports", delete_selection, {"nodes": [node], "edges": []}, ["a"])
+    rejects("invalid_ports", delete_edges, {"nodes": [node], "edges": []}, [])
     graph = source_graph()
     graph["edges"] = [dict(graph["edges"][0], id=str(index)) for index in range(5001)]
     rejects("graph_limit", copy_selection, graph, [])
