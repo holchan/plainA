@@ -230,19 +230,137 @@ def test_workspace_exclusive_host_and_format_refusal(tmp_path):
         open_workspace(tmp_path)
 
 
-def test_unversioned_existing_database_is_preserved(tmp_path):
+def database_contents(database):
+    """Observe storage independently, closing SQLite before reading main-file bytes."""
+    with closing(sqlite3.connect(database)) as db:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        journal_mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+        schema = db.execute("SELECT * FROM sqlite_master ORDER BY type,name").fetchall()
+        rows = {}
+        for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"):
+            quoted = '"' + name.replace('"', '""') + '"'
+            rows[name] = db.execute(f"SELECT * FROM {quoted} ORDER BY rowid").fetchall()
+    return {"version": version, "journal_mode": journal_mode, "schema": schema,
+            "rows": rows, "bytes": database.read_bytes()}
+
+
+@pytest.mark.parametrize("version,message", [
+    (0, "Unversioned workspace records require their original reader"),
+    (99, "Unsupported workspace format"),
+])
+def test_incompatible_existing_database_is_preserved(tmp_path, version, message):
     directory = tmp_path / ".plaina"
     directory.mkdir()
     database = directory / "workspace.sqlite3"
     with closing(sqlite3.connect(database)) as db:
+        assert db.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
         db.execute("CREATE TABLE original(value TEXT)")
         db.execute("INSERT INTO original VALUES('retain this')")
+        db.execute(f"PRAGMA user_version={version}")
         db.commit()
-    with pytest.raises(ApiError, match="original reader"):
-        open_workspace(tmp_path)
+    before = database_contents(database)
+    assert before["version"] == version
+    assert before["journal_mode"] == "delete"
+    assert before["rows"] == {"original": [("retain this",)]}
+    for _ in range(2):
+        with pytest.raises(ApiError) as refused:
+            open_workspace(tmp_path)
+        assert refused.value.error["code"] == "invalid_version"
+        assert str(refused.value) == message
+        assert database_contents(database) == before
     with closing(sqlite3.connect(database)) as db:
         assert db.execute("SELECT value FROM original").fetchall() == [("retain this",)]
         assert db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [("original",)]
+
+
+def test_unsupported_workspace_preserves_evidence_and_releases_host(tmp_path):
+    sink = tmp_path / "effects.txt"
+    with open_workspace(tmp_path) as runtime:
+        workspace_id = runtime.workspace.id
+        leaf = definition(runtime, runtime.sources, f'''
+from pathlib import Path
+sink = Path({str(sink)!r})
+with sink.open("ab") as stream:
+    stream.write(b"loaded\\n")
+
+def execute(context, inputs):
+    with sink.open("ab") as stream:
+        stream.write(b"executed\\n")
+    state = context.runtime.read({{"kind": "state_current", "instance": context.instance}})
+    return {{"value": {{"kind": "text", "value": state["value"]["value"]["text"]}}}}
+''', [port("run", "in", action=True), port("value")], "explicit", ["local_commit"],
+            state={"schema": {"type": "object", "required": ["text"],
+                   "additionalProperties": False, "properties": {"text": {"type": "string"}}},
+                   "initial": {"text": "saved draft"}})
+        node = edit(runtime, page(runtime), [add("writer", leaf)])["refs"]["writer"]
+        receipt = submit(runtime, node, "completed")
+        assert saved(runtime, receipt)["value"] == {"kind": "text", "value": "saved draft"}
+        pending = submit(runtime, node, "lost-host")["refs"]["execution"]
+        # Inject a lost-host record; refusal must not perform normal recovery.
+        with runtime.workspace.write() as db:
+            body = runtime.workspace.get(db, pending, "execution")["body"]
+            body.update(status="running", dispatch="unknown", outputs=None)
+            runtime.workspace.put(db, pending["object"], "execution", body)
+        database = runtime.workspace.database
+    sentinel = sink.read_bytes()
+    assert sentinel.count(b"executed\n") == 2
+    assert b"loaded\n" in sentinel
+    with closing(sqlite3.connect(database)) as db:
+        supported_version = db.execute("PRAGMA user_version").fetchone()[0]
+        assert supported_version == 2
+        db.execute("PRAGMA user_version=99")
+        db.commit()
+    before = database_contents(database)
+    assert ("workspace", workspace_id) in before["rows"]["meta"]
+    assert before["rows"]["cells"] and before["rows"]["code"]
+    assert before["rows"]["receipts"] and before["rows"]["revisions"]
+    assert before["rows"]["executions"] and before["rows"]["pending_executions"]
+    assert any(row[1] == "definition" for row in before["rows"]["objects"])
+    for _ in range(2):
+        with pytest.raises(ApiError, match="^Unsupported workspace format$") as refused:
+            open_workspace(tmp_path)
+        assert refused.value.error["code"] == "invalid_version"
+        assert database_contents(database) == before
+        assert sink.read_bytes() == sentinel
+        with closing(sqlite3.connect(database)) as db:
+            assert db.execute("SELECT value FROM meta WHERE key='workspace'").fetchone()[0] == workspace_id
+            retained = json.loads(db.execute("SELECT body FROM receipts WHERE id='completed'").fetchone()[0])
+            assert retained == receipt
+            execution = json.loads(db.execute("SELECT body FROM objects WHERE id=?",
+                                             (receipt["refs"]["execution"]["object"],)).fetchone()[0])
+            assert execution["status"] == "succeeded"
+            assert execution["outputs"]["value"]["value"] == {"kind": "text", "value": "saved draft"}
+    # Test-only version correction: no product downgrade or repair is performed.
+    with closing(sqlite3.connect(database)) as db:
+        db.execute(f"PRAGMA user_version={supported_version}")
+        db.commit()
+    with open_workspace(tmp_path) as runtime:
+        assert runtime.workspace.id == workspace_id
+        assert saved(runtime, receipt)["value"] == {"kind": "text", "value": "saved draft"}
+        recovered = runtime.inspect(pending)["body"]
+        assert recovered["status"] == "interrupted"
+        assert recovered["error"]["code"] == "dispatch_unknown"
+    assert sink.read_bytes() == sentinel
+
+
+@pytest.mark.parametrize("existing_empty_database", [False, True], ids=["new", "empty-version-zero"])
+def test_workspace_creation_and_supported_reopen_use_wal(tmp_path, existing_empty_database):
+    database = tmp_path / ".plaina" / "workspace.sqlite3"
+    if existing_empty_database:
+        database.parent.mkdir()
+        with closing(sqlite3.connect(database)) as db:
+            assert db.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 0
+            assert db.execute("SELECT * FROM sqlite_master").fetchall() == []
+    with open_workspace(tmp_path) as runtime:
+        workspace_id = runtime.workspace.id
+        root = page(runtime)
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    with open_workspace(tmp_path) as runtime:
+        assert runtime.workspace.id == workspace_id
+        assert runtime.inspect(root)["body"]["name"] == "Research"
 
 
 def test_fresh_process_crash_retains_unknown_without_replay(tmp_path):
