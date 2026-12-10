@@ -41,6 +41,273 @@ def child_options():
     return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
+def stored_rows(path):
+    """Read canonical bytes and counters independently of queue projections."""
+    with closing(sqlite3.connect(path)) as db:
+        return (tuple(db.execute("SELECT * FROM meta ORDER BY singleton")),
+                tuple(db.execute("SELECT * FROM items ORDER BY sequence")))
+
+
+def test_reprioritize_preserves_records_snapshots_sequence_and_exact_claim_order(tmp_path):
+    path = tmp_path / "q"
+    workspace = tmp_path / "workspace.json"
+    workspace.write_bytes(b'{"draft":"unsent"}')
+    with DurableQueue(path) as queue:
+        queue.enqueue([
+            Record("old", {"workspace": str(workspace), "output": "export.txt"},
+                   queued_at=Fraction(1, 3)),
+            Record("first", {}, priority=Fraction(1, 2), queued_at=Fraction(46, 3)),
+            Record("later", "\u00e9", priority=-2, queued_at=Fraction(46, 3)),
+            Record("last", {}, priority=-1, queued_at=Fraction(46, 3)),
+        ], expected_revision=0)
+        before = queue.snapshot()
+        rows_before = stored_rows(path)
+        assert queue.reprioritize("later", priority=Fraction(2, 4), expected_revision=1) == 2
+        assert before.items[2]["priority"] == -2
+        assert before.revision == 1 and all(item["attempts"] == [] for item in before.items)
+        assert workspace.read_bytes() == b'{"draft":"unsent"}'
+        assert {entry.name for entry in tmp_path.iterdir()} == {"q", "workspace.json"}
+        expected_items = tuple(dict(item, priority=Fraction(1, 2)) if item["id"] == "later"
+                               else item for item in before.items)
+        assert queue.snapshot().items == expected_items
+    with DurableQueue(path) as queue:
+        assert queue.snapshot().revision == 2
+        assert queue.snapshot().items == expected_items
+        meta, rows = stored_rows(path)
+        old_meta, old_rows = rows_before
+        assert meta == ((1, 2, 4, old_meta[0][3]),)
+        # Independently authored compact UTF-8 rational/Unicode record oracle.
+        encoded = (b'{"id":"later","payload":"\xc3\xa9","priority":'
+                   b'{"numerator":1,"denominator":2},"queued_at":'
+                   b'{"numerator":46,"denominator":3}}')
+        assert rows == old_rows[:2] + (("later", 2, encoded, "queued", b"[]"),) + old_rows[3:]
+        # Current-revision equal edits publish nothing, even after reopening.
+        for _ in range(3):
+            assert queue.reprioritize("later", priority=Fraction(1, 2), expected_revision=2) == 2
+            assert stored_rows(path) == (meta, rows)
+        revision = queue.enqueue([Record("new", {}, priority=-10)], expected_revision=2)
+        assert queue.snapshot().items[-1]["sequence"] == 4
+        # At 46/3, old has aged exactly 1/2 point. All three leaders tie;
+        # insertion sequence breaks both the age tie and the first/later tie.
+        claimed = lease(queue, revision, now=Fraction(46, 3), batch_size=5)
+        assert [item["id"] for item in claimed.items] == ["old", "first", "later", "last", "new"]
+        assert claimed.items[2]["priority"] == Fraction(1, 2)
+        assert before.items[2]["priority"] == -2 and before.items[2]["attempts"] == []
+
+
+def test_claim_and_reprioritize_race_publish_exactly_one_revision(tmp_path):
+    path = tmp_path / "q"
+    with DurableQueue(path) as queue, DurableQueue(path) as other:
+        revision = queue.enqueue([Record("target", {}, priority=2), Record("other", {})],
+                                 expected_revision=0)
+        barrier = Barrier(2)
+
+        def contend(action):
+            barrier.wait(timeout=10)
+            try:
+                if action == "edit":
+                    return queue.reprioritize("target", priority=Fraction(7, 3),
+                                              expected_revision=revision)
+                return lease(other, revision, now=0)
+            except QueueError as error:
+                return error.code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            edited, claimed = list(pool.map(contend, ("edit", "claim")))
+        assert (edited, claimed).count("stale_revision") == 1
+        assert queue.snapshot().revision == 2
+        if edited == "stale_revision":
+            assert claimed.revision == 2
+            assert claimed.items[0]["priority"] == 2
+            rows = stored_rows(path)
+            reject("item_not_editable", lambda: queue.reprioritize(
+                "target", priority=Fraction(7, 3), expected_revision=2))
+            assert stored_rows(path) == rows
+            assert claimed.items[0]["priority"] == 2
+        else:
+            assert edited == 2 and claimed == "stale_revision"
+            claimed = lease(other, 2, now=0)
+            assert claimed.items[0]["priority"] == Fraction(7, 3)
+        assert [item["id"] for item in claimed.items] == ["target"]
+        original = claimed.items[0]
+        revision = queue.settle("target", expected_revision=claimed.revision, token=token(original),
+            outcome="completed", evidence={"receipt": "observed"}, now=1)
+    with DurableQueue(path) as queue:
+        item = queue.snapshot().items[0]
+        assert item["priority"] == original["priority"]
+        assert item["attempts"] == [dict(original["attempts"][0], state="completed", updated_at=1,
+                                        evidence={"receipt": "observed"})]
+        rows = stored_rows(path)
+        reject("item_not_editable", lambda: queue.reprioritize(
+            "target", priority=original["priority"], expected_revision=revision))
+        assert stored_rows(path) == rows
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "unknown", "expired"])
+def test_reprioritize_never_rewrites_attempted_work_or_retry_evidence(tmp_path, outcome):
+    path = tmp_path / "q"
+    with DurableQueue(path) as queue:
+        queue.enqueue([Record("a", {}), Record("b", {})], expected_revision=0)
+        revision = queue.reprioritize("a", priority=Fraction(-5, 3), expected_revision=1)
+        claimed = lease(queue, revision, now=0, batch_size=2)
+        captured = claimed.items[1]
+        assert captured["id"] == "a" and captured["priority"] == Fraction(-5, 3)
+
+        def refuse_edit():
+            rows = stored_rows(path)
+            for priority in (0, Fraction(-5, 3)):
+                reject("item_not_editable", lambda: queue.reprioritize(
+                    "a", priority=priority, expected_revision=revision))
+                assert stored_rows(path) == rows
+
+        revision = claimed.revision
+        refuse_edit()  # A live lease refuses even an equal-priority no-op.
+        if outcome != "expired":
+            revision = queue.settle("a", expected_revision=revision, token=token(captured),
+                outcome=outcome, evidence={"observation": outcome}, now=1)
+        refuse_edit()
+        before = queue.snapshot()
+        if outcome in {"unknown", "expired"}:
+            recovery = queue.recovery(now=10)
+            recovered = next(row for row in recovery.items if row["item"]["id"] == "a")
+            assert recovered["reason"] == ("outcome_unknown" if outcome == "unknown" else "lease_expired")
+            assert recovered["item"] == before.items[0]
+            assert queue.snapshot() == before
+    with DurableQueue(path) as queue:
+        assert queue.snapshot() == before
+        refuse_edit()
+        if outcome == "completed":
+            return
+        revision = queue.reconcile("a", expected_revision=revision, resolution="retry",
+            evidence={"effect": "absent", "worker": "quiescent"}, now=10)
+        retry = queue.snapshot().items[0]
+        assert retry["state"] == "queued" and retry["priority"] == captured["priority"]
+        assert retry["attempts"] == [dict(before.items[0]["attempts"][0], reconciliation={
+            "resolution": "retry", "at": 10,
+            "evidence": {"effect": "absent", "worker": "quiescent"}})]
+        refuse_edit()
+    with DurableQueue(path) as queue:
+        assert queue.snapshot().items[0] == retry
+        refuse_edit()
+        again = lease(queue, revision, now=10)
+        assert again.items[0]["id"] == "a"
+        assert again.items[0]["priority"] == captured["priority"]
+        assert again.items[0]["attempts"][0] == retry["attempts"][0]
+        assert len(again.items[0]["attempts"]) == 2
+
+
+class IntSubclass(int):
+    pass
+
+
+class FractionSubclass(Fraction):
+    pass
+
+
+@pytest.mark.parametrize("priority", [
+    True, False, 1.0, float("nan"), float("inf"), "1", None, {},
+    IntSubclass(1), FractionSubclass(1, 2), 2**256, -(2**256), Fraction(1, 2**256),
+])
+def test_reprioritize_rejects_malformed_priorities_without_any_row_change(tmp_path, priority):
+    path = tmp_path / "q"
+    with DurableQueue(path) as queue:
+        queue.enqueue([Record("a", {}), Record("b", {})], expected_revision=0)
+        before = stored_rows(path)
+        reject("invalid_number", lambda: queue.reprioritize("a", priority=priority, expected_revision=1))
+        assert stored_rows(path) == before
+        assert queue.reprioritize("a", priority=-1, expected_revision=1) == 2
+
+
+@pytest.mark.parametrize("priority", [2**256 - 1, -(2**256 - 1), Fraction(-1, 2**256 - 1)])
+def test_reprioritize_accepts_signed_256_bit_rational_boundaries(tmp_path, priority):
+    with DurableQueue(tmp_path / "q") as queue:
+        queue.enqueue([Record("a", {})], expected_revision=0)
+        assert queue.reprioritize("a", priority=priority, expected_revision=1) == 2
+        assert queue.snapshot().items[0]["priority"] == priority
+
+
+@pytest.mark.parametrize("expected, code", [
+    (0, "stale_revision"), (2, "stale_revision"), (None, "invalid_revision"),
+    (True, "invalid_revision"), (1.0, "invalid_revision"), ("1", "invalid_revision"),
+    (IntSubclass(1), "invalid_revision"), (-1, "invalid_revision"), (2**63, "invalid_revision"),
+])
+def test_reprioritize_validates_revision_even_for_equal_priority(tmp_path, expected, code):
+    path = tmp_path / "q"
+    with DurableQueue(path) as queue:
+        queue.enqueue([Record("a", {}), Record("b", {})], expected_revision=0)
+        before = stored_rows(path)
+        reject(code, lambda: queue.reprioritize("a", priority=Fraction(0), expected_revision=expected))
+        assert stored_rows(path) == before
+        assert queue.reprioritize("a", priority=Fraction(2, 1), expected_revision=1) == 2
+        assert stored_rows(path)[1][0][2] == b'{"id":"a","payload":{},"priority":2,"queued_at":0}'
+
+
+@pytest.mark.parametrize("identity, code", [
+    ("absent", "missing_item"), ("", "invalid_identity"), (True, "invalid_identity"),
+    ("bad\n", "invalid_identity"), ("\ud800", "invalid_identity"), ("\u00e9" * 129, "invalid_identity"),
+])
+def test_reprioritize_validates_identity_even_for_equal_priority(tmp_path, identity, code):
+    path = tmp_path / "q"
+    with DurableQueue(path) as queue:
+        queue.enqueue([Record("a", {}), Record("b", {})], expected_revision=0)
+        before = stored_rows(path)
+        reject(code, lambda: queue.reprioritize(identity, priority=0, expected_revision=1))
+        assert stored_rows(path) == before
+        assert queue.reprioritize("a", priority=1, expected_revision=1) == 2
+
+
+@pytest.mark.parametrize("budget", ["record", "aggregate"])
+def test_reprioritize_recalculates_exact_record_and_aggregate_byte_budgets(tmp_path, budget):
+    path = tmp_path / "q"
+    encoded = (b'{"id":"a","payload":"\xc3\xa9","priority":'
+               b'{"numerator":1,"denominator":2},"queued_at":0}')
+    other = b'{"id":"b","payload":{},"priority":0,"queued_at":0}'
+    limits = Limits(max_record_bytes=len(encoded) + (10 if budget == "aggregate" else 0),
+                    max_payload_bytes=len(encoded) + 2 * len(other) + (10 if budget == "record" else 0))
+    with DurableQueue(path, limits=limits) as queue:
+        queue.enqueue([Record("a", "\u00e9"), Record("b", {}), Record("c", {})], expected_revision=0)
+        assert queue.reprioritize("a", priority=Fraction(1, 2), expected_revision=1) == 2
+        before = stored_rows(path)
+        assert before[1][0][2] == encoded
+        assert sum(len(row[2]) for row in before[1]) == len(encoded) + 2 * len(other)
+        for _ in range(3):
+            assert queue.reprioritize("a", priority=Fraction(2, 4), expected_revision=2) == 2
+            assert stored_rows(path) == before
+        # Exactly one additional decimal byte exceeds the selected inclusive bound.
+        reject("record_too_large" if budget == "record" else "payload_budget",
+               lambda: queue.reprioritize("a", priority=Fraction(1, 20), expected_revision=2))
+        assert stored_rows(path) == before
+        # Shrinking releases actual bytes; repeated edits do not accumulate charges.
+        assert queue.reprioritize("a", priority=1, expected_revision=2) == 3
+        assert queue.reprioritize("a", priority=Fraction(1, 2), expected_revision=3) == 4
+    with DurableQueue(path) as queue:
+        assert queue.snapshot().revision == 4
+        assert stored_rows(path)[1] == before[1]
+
+
+def test_reprioritize_native_refusal_rolls_back_record_and_revision(tmp_path):
+    path = tmp_path / "q"
+    with DurableQueue(path) as queue:
+        queue.enqueue([Record("a", {}), Record("b", {})], expected_revision=0)
+        before = stored_rows(path)
+        with closing(sqlite3.connect(path)) as db:
+            # Refuse revision publication after the item record has been updated.
+            db.execute("CREATE TRIGGER reject_revision BEFORE UPDATE OF revision ON meta "
+                       "BEGIN SELECT RAISE(ABORT, 'injected storage refusal'); END")
+            db.commit()
+        reject("storage_error", lambda: queue.reprioritize("a", priority=Fraction(1, 2),
+                                                          expected_revision=1))
+        assert stored_rows(path) == before
+    with DurableQueue(path) as queue:
+        assert stored_rows(path) == before
+        # Equal values do not attempt publication even when writes would be refused.
+        assert queue.reprioritize("a", priority=Fraction(0), expected_revision=1) == 1
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("DROP TRIGGER reject_revision")
+            db.commit()
+        assert queue.reprioritize("a", priority=Fraction(1, 2), expected_revision=1) == 2
+
+
 def test_close_reopen_preserves_identity_policy_inputs_leases_and_terminal_evidence(tmp_path):
     path = tmp_path / "queue.sqlite3"
     payload = {"workspace": "notes", "node": "summarize", "inputs": ["caf\u00e9", None]}
