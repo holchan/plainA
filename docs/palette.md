@@ -29,8 +29,8 @@ remain available on the original object passed to `onSelect`.
 The search matches substrings of definition titles and port labels without regard
 to letter case. Leading and trailing query whitespace is ignored. It does not
 reorder or edit definitions and never calls `onSelect`. Use the
-search field with Arrow Up or Down to navigate results, Home or End to reach the
-first or last result, and Enter to select the active result (the first match if
+search field with unmodified Arrow Up or Down to navigate results, Home or End to
+reach the first or last result, and Enter to select the active result (the first match if
 none is active). Selection hides the results and returns focus to search before
 calling `onSelect` once with the original definition object. Arrow navigation
 wraps at either end. Escape hides results and an empty-state message while
@@ -38,6 +38,16 @@ retaining the query; typing or using an arrow key opens matching results again. 
 selection calls the same host callback as keyboard selection. The field is a
 combobox tied to an accessible listbox, and empty definitions and unmatched
 searches display a live status message.
+
+Palette navigation, Escape dismissal and Enter selection require no modifiers.
+Shift, Control, Meta, Alt, AltGraph and mixed modifiers leave native search-field
+editing available without moving the active result, reopening dismissed results
+or selecting a definition. In particular, Shift+Home/End selects search text.
+The form-safe exception is modified Enter: it is prevented to avoid submitting an
+enclosing form, but never selects a node. Unmodified Enter also prevents form
+submission when results are empty or dismissed. Held Enter does not repeat a
+selection. Keydowns already cancelled by a host listener (`defaultPrevented`),
+composition events and legacy IME key code 229 do not perform palette commands.
 
 Pass a new `{ definitions, query }` state object to `setState(state)` to replace
 the displayed definitions and reset navigation. Search edits belong to the
@@ -63,7 +73,8 @@ node --test tests/browser/test_palette.mjs
 
 The suite starts an ephemeral loopback asset server and a headless Chromium
 profile, drives search and keyboard input through CDP, checks independent
-instances and literal hostile labels, and removes its profile under `C:/tmp`
+instances, literal hostile labels, native modified text selection, host-cancelled
+keys and enclosing-form submission counts, and removes its profile under `C:/tmp`
 on Windows. Set `PLAINA_BROWSER` to choose a Chromium executable or
 `PLAINA_TEST_TMPDIR` to choose a scratch directory. Missing browser prerequisites
 fail the run.
@@ -75,6 +86,8 @@ authoritative; missing JS or CSS fails without a source-checkout fallback.
 These checks cover the mounted UI with explicit in-memory host callbacks. They do
 not establish a complete workspace's catalogue loading, node placement,
 persistence or execution integration. Browser accessibility roles and keyboard
-paths are checked; assistive-technology, native IME and mobile testing remain
-separate. There is no list virtualization or performance claim for very large
+paths are checked. AltGraph, composition and repeat flags are injected into
+browser events; they do not establish physical AltGraph or native IME behavior.
+Assistive-technology, native IME and mobile testing remain separate. There is no
+list virtualization or performance claim for very large
 catalogues.

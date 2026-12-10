@@ -160,7 +160,12 @@ export function mountPalette({ container, state, onSelect }) {
     render();
   });
   listen(search, 'keydown', event => {
-    if (event.isComposing || event.keyCode === 229) return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || event.getModifierState('AltGraph')) {
+      // Keep native text editing, but never submit an enclosing form via Enter.
+      if (event.key === 'Enter') event.preventDefault();
+      return;
+    }
     if (event.key === 'Escape' && !dismissed) {
       event.preventDefault();
       event.stopPropagation();
