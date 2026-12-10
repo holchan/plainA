@@ -198,9 +198,12 @@ beforeEach(async () => {
   })()`);
 });
 
-async function click(selector) {
+// Wrapped labels provide the accessible names of the native controls.
+const control = (name, scope = 'document') => `Array.from(${scope}.querySelectorAll('label')).find(label => label.firstChild.textContent === ${JSON.stringify(name)}).control`;
+
+async function clickElement(expression) {
   const point = await cdp.evaluate(`(() => {
-    const element = document.querySelector(${JSON.stringify(selector)});
+    const element = ${expression};
     element.scrollIntoView({block:'center'});
     const box = element.getBoundingClientRect();
     return {x:box.x + box.width / 2, y:box.y + box.height / 2};
@@ -209,19 +212,227 @@ async function click(selector) {
   await cdp.call('Input.dispatchMouseEvent', { type:'mouseReleased', ...point, button:'left', clickCount:1 });
 }
 
+const click = selector => clickElement(`document.querySelector(${JSON.stringify(selector)})`);
+const clickControl = (name, scope) => clickElement(control(name, scope));
+
 async function key(key, code, modifiers = 0) {
   await cdp.call('Input.dispatchKeyEvent', { type:'keyDown', key, windowsVirtualKeyCode:code, modifiers });
   await cdp.call('Input.dispatchKeyEvent', { type:'keyUp', key, windowsVirtualKeyCode:code, modifiers });
 }
 
 async function search(text) {
-  await click('input[type=search]');
+  await clickControl('Search executions');
   await key('a', 65, process.platform === 'darwin' ? 4 : 2);
   await cdp.call('Input.insertText', { text });
 }
 
-const visibleIds = () => cdp.evaluate(`Array.from(document.querySelectorAll('tbody tr:not([hidden])'), row => row.dataset.executionId)`);
+async function selectOption(name, text, scope) {
+  const index = await cdp.evaluate(`Array.from((${control(name, scope)}).options).findIndex(option => option.textContent === ${JSON.stringify(text)})`);
+  assert.ok(index >= 0, `Missing ${name} option: ${text}`);
+  await clickControl(name, scope);
+  await key('Home', 36);
+  for (let step = 0; step < index; step++) await key('ArrowDown', 40);
+  await key('Enter', 13);
+  assert.equal(await cdp.evaluate(`(${control(name, scope)}).selectedOptions[0].textContent`), text);
+}
+
+const visibleIds = (scope = 'document') => cdp.evaluate(`Array.from(${scope}.querySelectorAll('tbody tr:not([hidden])'), row => row.dataset.executionId)`);
 const cells = id => cdp.evaluate(`Array.from(document.querySelector('[data-execution-id="${id}"]').cells, cell => cell.textContent)`);
+
+const mixedSnapshot = { executions: [
+  {id:'success', label:'failed interrupted report', status:'succeeded', receipt:{disposition:'failed'}, dispatch:'interrupted'},
+  {id:'failure', label:'Report export', status:'failed', receipt:{disposition:'accepted'}, dispatch:'unknown'},
+  {id:'failure-variant', label:'Report import', status:' FAILED '},
+  {id:'interrupt', label:'failed report', status:'interrupted', receipt:{disposition:'accepted'}, dispatch:'unknown'},
+  {id:'interrupt-variant', label:'Report wait', status:' InTeRrUpTeD '},
+  {id:'cancel', label:'failed report', status:'cancelled'},
+  {id:'failed-running', label:'Report running', status:'running', receipt:{disposition:'failed'}, dispatch:'failed'},
+  {id:'missing', label:'Report missing'},
+  {id:'blank', label:'Report blank', status:' \t '},
+  {id:'unicode', label:'failed report', status:'  审核⚙️  '},
+  {id:'unicode-variant', status:'审核⚙️'},
+  {id:'literal-all', status:'all'},
+  {id:'unknown', status:' UNKNOWN '},
+  {id:'literal-other', status:'other'},
+  {id:'literal-finished', status:'finished'},
+] };
+
+test('isolates literal normalized statuses and ANDs exact, group and substring filters', async () => {
+  await cdp.evaluate(`dashboard.setState(${JSON.stringify(mixedSnapshot)})`);
+  assert.deepEqual(await visibleIds(), [
+    'success','failure','failure-variant','interrupt','interrupt-variant','cancel','failed-running',
+    'missing','blank','unicode','unicode-variant','literal-all','unknown','literal-other','literal-finished',
+  ]);
+  assert.deepEqual(await cdp.evaluate(`Array.from((${control('Exact execution status')}).options, option => option.textContent)`), [
+    'All execution statuses','all','cancelled','failed','finished','interrupted','other','running','succeeded','Unknown','审核⚙️',
+  ]);
+  assert.equal(await cdp.evaluate(`(${control('Exact execution status')}).selectedOptions[0].textContent`), 'All execution statuses');
+  const allValue = await cdp.evaluate(`(${control('Exact execution status')}).value`);
+  await selectOption('Exact execution status', 'failed');
+  assert.deepEqual(await visibleIds(), ['failure','failure-variant']);
+  assert.deepEqual((await cells('failure')).slice(1, 4), ['failed','accepted','unknown']);
+  assert.equal((await cells('failure-variant'))[1], ' FAILED ');
+  await search('FAILED');
+  assert.deepEqual(await visibleIds(), ['failure','failure-variant'], 'IDs and labels containing failed cannot override the exact predicate.');
+  await selectOption('Execution status', 'Finished');
+  assert.deepEqual(await visibleIds(), ['failure','failure-variant']);
+  await search('IMPORT');
+  assert.deepEqual(await visibleIds(), ['failure-variant']);
+  assert.equal(await cdp.evaluate(`document.querySelector('[role=status]').textContent`), 'Showing 1 of 15 executions');
+  await selectOption('Execution status', 'Active');
+  assert.deepEqual(await visibleIds(), []);
+  assert.equal(await cdp.evaluate(`document.querySelector('[role=status]').textContent`), 'Showing 0 of 15 executions');
+  assert.equal(await cdp.evaluate(`document.querySelector('.plaina-dashboard > p:last-child').textContent`), 'No executions match the filters.');
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('dd'), cell => cell.textContent)`), ['15','0','1','7','7']);
+  await click('button');
+  assert.deepEqual(await cdp.evaluate(`[
+    document.activeElement === (${control('Search executions')}), (${control('Search executions')}).value,
+    (${control('Execution status')}).value, (${control('Exact execution status')}).selectedOptions[0].textContent,
+  ]`), [true,'','all','All execution statuses']);
+  assert.deepEqual(await visibleIds(), [
+    'success','failure','failure-variant','interrupt','interrupt-variant','cancel','failed-running',
+    'missing','blank','unicode','unicode-variant','literal-all','unknown','literal-other','literal-finished',
+  ]);
+  await selectOption('Exact execution status', 'interrupted');
+  assert.deepEqual(await visibleIds(), ['interrupt','interrupt-variant']);
+  assert.equal((await cells('interrupt-variant'))[1], ' InTeRrUpTeD ');
+  await search('failed');
+  assert.deepEqual(await visibleIds(), ['interrupt']);
+  await search('');
+  await selectOption('Exact execution status', 'cancelled');
+  assert.deepEqual(await visibleIds(), ['cancel']);
+  await selectOption('Exact execution status', 'running');
+  assert.deepEqual(await visibleIds(), ['failed-running']);
+  assert.deepEqual((await cells('failed-running')).slice(1, 4), ['running','failed','failed']);
+  await selectOption('Exact execution status', 'Unknown');
+  assert.deepEqual(await visibleIds(), ['missing','blank','unknown']);
+  assert.deepEqual([(await cells('missing'))[1], (await cells('blank'))[1], (await cells('unknown'))[1]], ['Unknown','Unknown',' UNKNOWN ']);
+  await selectOption('Exact execution status', '审核⚙️');
+  assert.deepEqual(await visibleIds(), ['unicode','unicode-variant']);
+  assert.equal((await cells('unicode'))[1], '  审核⚙️  ');
+  await selectOption('Exact execution status', 'other');
+  assert.deepEqual(await visibleIds(), ['literal-other']);
+  await selectOption('Exact execution status', 'finished');
+  assert.deepEqual(await visibleIds(), ['literal-finished']);
+  await selectOption('Exact execution status', 'all');
+  assert.notEqual(await cdp.evaluate(`(${control('Exact execution status')}).value`), allValue);
+  assert.deepEqual(await visibleIds(), ['literal-all']);
+  await selectOption('Exact execution status', 'All execution statuses');
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+});
+
+test('retains exact selection through frozen reordered, absent, rejected and returning snapshots', async () => {
+  await cdp.evaluate(`window.freezeSnapshot = state => {
+    for (const row of state.executions) {
+      if (row.receipt) Object.freeze(row.receipt);
+      Object.freeze(row);
+    }
+    Object.freeze(state.executions); return Object.freeze(state);
+  };
+  window.original = freezeSnapshot({executions:Array.from({length:36}, (_, index) => ({
+    id:'row'+index, status:' FAILED ', receipt:{disposition:'accepted'}, dispatch:'unknown',
+  }))});
+  window.originalJSON = JSON.stringify(original);
+  dashboard.setState(original);`);
+  await selectOption('Execution status', 'Finished');
+  await selectOption('Exact execution status', 'failed');
+  await search('ROW');
+  await selectOption('Exact execution status', 'failed');
+  await cdp.evaluate(`window.savedExact = ${control('Exact execution status')};
+    window.savedSelection = savedExact.value;
+    window.savedRow = document.querySelector('[data-execution-id=row15]');
+    window.scrollBox = document.querySelector('.plaina-dashboard-table');
+    scrollBox.querySelector('table').style.minWidth = '1400px';
+    scrollBox.scrollTop = 700; scrollBox.scrollLeft = 150;
+    window.savedTop = scrollBox.scrollTop; window.savedLeft = scrollBox.scrollLeft;
+    window.reordered = freezeSnapshot({executions:[...original.executions].reverse().map(row =>
+      row.id === 'row15' ? {...row,receipt:{disposition:'rejected'},dispatch:'observed'} : row)});
+    window.reorderedJSON = JSON.stringify(reordered);
+    dashboard.setState(reordered);`);
+  assert.deepEqual(await visibleIds(), [
+    'row35','row34','row33','row32','row31','row30','row29','row28','row27','row26','row25','row24',
+    'row23','row22','row21','row20','row19','row18','row17','row16','row15','row14','row13','row12',
+    'row11','row10','row9','row8','row7','row6','row5','row4','row3','row2','row1','row0',
+  ]);
+  assert.deepEqual(await cdp.evaluate(`[
+    savedExact === (${control('Exact execution status')}), savedExact === document.activeElement,
+    savedExact.value === savedSelection, savedExact.selectedOptions[0].textContent,
+    (${control('Execution status')}).value, (${control('Search executions')}).value,
+    savedRow === document.querySelector('[data-execution-id=row15]'),
+    scrollBox.scrollTop === savedTop, savedTop > 0, scrollBox.scrollHeight > scrollBox.clientHeight,
+    scrollBox.scrollLeft === savedLeft, savedLeft > 0, scrollBox.scrollWidth > scrollBox.clientWidth,
+  ]`), [true,true,true,'failed','finished','ROW',true,true,true,true,true,true,true]);
+  assert.deepEqual((await cells('row15')).slice(1, 4), [' FAILED ','rejected','observed']);
+  await cdp.evaluate(`window.absent = freezeSnapshot({executions:[{id:'row15',status:'interrupted'}]});
+    window.absentJSON = JSON.stringify(absent); dashboard.setState(absent);`);
+  assert.deepEqual(await visibleIds(), []);
+  assert.deepEqual(await cdp.evaluate(`[
+    savedExact.value === savedSelection, savedExact.selectedOptions[0].textContent,
+    savedExact === document.activeElement, savedRow === document.querySelector('[data-execution-id=row15]'),
+    document.querySelector('[role=status]').textContent,
+    document.querySelector('.plaina-dashboard > p:last-child').textContent,
+    ...Array.from(savedExact.options, option => option.textContent),
+  ]`), [true,'failed',true,true,'Showing 0 of 1 executions','No executions match the filters.',
+    'All execution statuses','failed','interrupted']);
+  await cdp.evaluate(`window.savedOptions = savedExact.innerHTML;
+    window.invalid = freezeSnapshot({executions:[{id:'row15',status:'poison'}, {id:'row15',status:'all'}]});
+    window.invalidJSON = JSON.stringify(invalid);`);
+  assert.equal(await cdp.evaluate(`(() => {
+    try { dashboard.setState(invalid); return false; } catch (error) { return error instanceof TypeError; }
+  })()`), true);
+  assert.deepEqual(await cdp.evaluate(`[
+    savedOptions === savedExact.innerHTML, savedExact.value === savedSelection,
+    savedExact === document.activeElement, savedRow === document.querySelector('[data-execution-id=row15]'),
+    savedRow.cells[1].textContent, document.querySelector('[role=status]').textContent,
+  ]`), [true,true,true,true,'interrupted','Showing 0 of 1 executions']);
+  await cdp.evaluate('dashboard.setState(original)');
+  assert.deepEqual(await visibleIds(), [
+    'row0','row1','row2','row3','row4','row5','row6','row7','row8','row9','row10','row11',
+    'row12','row13','row14','row15','row16','row17','row18','row19','row20','row21','row22','row23',
+    'row24','row25','row26','row27','row28','row29','row30','row31','row32','row33','row34','row35',
+  ]);
+  assert.deepEqual(await cdp.evaluate(`[
+    savedExact.value === savedSelection, savedExact === document.activeElement,
+    savedRow === document.querySelector('[data-execution-id=row15]'),
+    JSON.stringify(original) === originalJSON, JSON.stringify(reordered) === reorderedJSON,
+    JSON.stringify(absent) === absentJSON, JSON.stringify(invalid) === invalidJSON,
+  ]`), [true,true,true,true,true,true,true]);
+  await selectOption('Execution status', 'Active');
+  assert.deepEqual(await visibleIds(), []);
+  await selectOption('Execution status', 'Finished');
+  assert.equal(await cdp.evaluate('savedExact.value === savedSelection'), true);
+  await click('button');
+  assert.equal(await cdp.evaluate(`(${control('Exact execution status')}).selectedOptions[0].textContent`), 'All execution statuses');
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+});
+
+test('keeps exact, group and search filters independent between two mounts', async () => {
+  await cdp.evaluate(`dashboard.setState(${JSON.stringify(mixedSnapshot)});
+    window.firstRoot = document.querySelector('.plaina-dashboard');
+    window.otherContainer = document.createElement('div'); document.querySelector('main').append(otherContainer);
+    window.other = makeDashboard(otherContainer, ${JSON.stringify(mixedSnapshot)});`);
+  await selectOption('Exact execution status', 'failed', 'firstRoot');
+  await selectOption('Execution status', 'Finished', 'firstRoot');
+  await search('IMPORT');
+  await selectOption('Exact execution status', 'interrupted', 'otherContainer');
+  assert.deepEqual(await visibleIds('firstRoot'), ['failure-variant']);
+  assert.deepEqual(await visibleIds('otherContainer'), ['interrupt','interrupt-variant']);
+  assert.deepEqual(await cdp.evaluate(`[
+    (${control('Execution status', 'otherContainer')}).value,
+    (${control('Search executions', 'otherContainer')}).value,
+  ]`), ['all','']);
+  await click('button');
+  assert.deepEqual(await visibleIds('otherContainer'), ['interrupt','interrupt-variant']);
+  await cdp.evaluate('other.setState({executions:[{id:"arriving",status:"interrupted"}]})');
+  assert.deepEqual(await visibleIds('otherContainer'), ['arriving']);
+  assert.equal(await cdp.evaluate(`(${control('Exact execution status', 'firstRoot')}).selectedOptions[0].textContent`), 'All execution statuses');
+  await cdp.evaluate('dashboard.destroy()');
+  assert.deepEqual(await visibleIds('otherContainer'), ['arriving']);
+  assert.equal(await cdp.evaluate('timers.size'), 1);
+  await cdp.evaluate('other.destroy()');
+  assert.equal(await cdp.evaluate('timers.size'), 0);
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+});
 
 test('renders real execution status, counts and elapsed cells with the packaged stylesheet', async () => {
   assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('dd'), cell => cell.textContent)`), ['5','1','1','2','1']);
@@ -249,16 +460,16 @@ test('keeps execution status, local receipt and dispatch observations separate',
   assert.deepEqual((await cells('accepted')).slice(1, 4), ['accepted', 'accepted', 'not_dispatched']);
   assert.deepEqual((await cells('independent')).slice(1, 4), ['running', 'succeeded', 'accepted']);
   assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('dd'), cell => cell.textContent)`), ['4','1','1','2','0']);
-  await click('select');
+  await clickControl('Execution status');
   await key('Home', 36);
   await key('ArrowDown', 40);
   await key('Enter', 13);
   assert.deepEqual(await visibleIds(), ['accepted']);
-  await click('select');
+  await clickControl('Execution status');
   await key('ArrowDown', 40);
   await key('Enter', 13);
   assert.deepEqual(await visibleIds(), ['independent']);
-  await click('select');
+  await clickControl('Execution status');
   await key('ArrowDown', 40);
   await key('Enter', 13);
   assert.deepEqual(await visibleIds(), ['interrupted', 'succeeded']);
@@ -327,12 +538,12 @@ test('filters with real search and keyboard status input, combines filters and c
   await search('REPORT');
   assert.deepEqual(await visibleIds(), ['fail']);
   await search('');
-  await click('select');
+  await clickControl('Execution status');
   await key('Home', 36);
   await key('ArrowDown', 40);
   await key('ArrowDown', 40);
   await key('Enter', 13);
-  assert.equal(await cdp.evaluate(`document.querySelector('select').value`), 'active');
+  assert.equal(await cdp.evaluate(`(${control('Execution status')}).value`), 'active');
   assert.deepEqual(await visibleIds(), ['run']);
   await search('summary');
   assert.deepEqual(await visibleIds(), []);
@@ -345,12 +556,12 @@ test('filters with real search and keyboard status input, combines filters and c
   await search('unknown');
   assert.deepEqual(await visibleIds(), ['unknown']);
   await click('button');
-  await click('select');
+  await clickControl('Execution status');
   await key('Home', 36);
   await key('ArrowDown', 40);
   await key('Enter', 13);
   await cdp.evaluate(`fixture.executions[0].status = 'running'; dashboard.setState(fixture)`);
-  assert.equal(await cdp.evaluate(`document.querySelector('select').value`), 'queued');
+  assert.equal(await cdp.evaluate(`(${control('Execution status')}).value`), 'queued');
   assert.deepEqual(await visibleIds(), [], 'An execution leaving the selected group disappears without resetting the filter.');
   assert.deepEqual(await cdp.evaluate('effects'), []);
 });
@@ -380,7 +591,7 @@ test('refresh preserves filters, focus, row identity and scroll while receipt an
   await cdp.evaluate(`window.many = {executions:Array.from({length:80}, (_,index) => ({
     id:'row'+index,status:'interrupted',receipt:{disposition:'unknown'},dispatch:'unknown',
   }))}; dashboard.setState(many);`);
-  await click('select');
+  await clickControl('Execution status');
   await key('Home', 36);
   for (let index = 0; index < 3; index++) await key('ArrowDown', 40);
   await key('Enter', 13);
@@ -400,7 +611,7 @@ test('refresh preserves filters, focus, row identity and scroll while receipt an
   assert.deepEqual(await cdp.evaluate(`[
     scrollBox.scrollTop === savedTop, savedTop > 0, scrollBox.scrollLeft === savedLeft, savedLeft > 0,
     savedRow === document.querySelector('[data-execution-id=row30]'),
-    savedFocus === document.activeElement, document.querySelector('input').value, document.querySelector('select').value,
+    savedFocus === document.activeElement, document.querySelector('input').value, (${control('Execution status')}).value,
     document.querySelector('tbody').lastChild.dataset.executionId,
   ]`), [true,true,true,true,true,true,'ROW','finished','row-arrival']);
   assert.deepEqual((await cells('row30')).slice(1, 4), ['interrupted', 'accepted', 'observed']);
@@ -415,11 +626,24 @@ test('ticks active elapsed time with a real browser interval and disposes owned 
   assert.equal(await cdp.evaluate('timers.size'), 1);
   await cdp.evaluate(`window.oldRoot = document.querySelector('.plaina-dashboard');
     window.oldSearch = oldRoot.querySelector('input');
+    window.oldResult = oldRoot.querySelector('[role=status]').textContent;
     window.callsBeforeDestroy = clockCalls;
     dashboard.destroy(); dashboard.destroy();
     oldSearch.value = 'stale'; oldSearch.dispatchEvent(new Event('input'));
     dashboard.setState(fixture);`);
   assert.deepEqual(await cdp.evaluate('[timers.size, oldRoot.isConnected, clockCalls === callsBeforeDestroy]'), [0,false,true]);
+  // Retained controls are live DOM again, but their disposed mount must stay inert.
+  await cdp.evaluate('document.querySelector("main").append(oldRoot)');
+  await selectOption('Exact execution status', 'failed');
+  await selectOption('Execution status', 'Finished');
+  await search('retained control');
+  await click('button');
+  assert.deepEqual(await cdp.evaluate(`[
+    clockCalls === callsBeforeDestroy, timers.size, oldSearch.value,
+    (${control('Execution status')}).value, (${control('Exact execution status')}).selectedOptions[0].textContent,
+    oldRoot.querySelector('[role=status]').textContent === oldResult,
+  ]`), [true,0,'retained control','finished','failed',true]);
+  assert.deepEqual(await cdp.evaluate('effects'), []);
 });
 
 test('renders hostile identity, status, receipt, dispatch and usage strings literally without effects', async () => {
@@ -433,6 +657,10 @@ test('renders hostile identity, status, receipt, dispatch and usage strings lite
   ]`), [hostile,hostile,hostile,hostile,'Unknown',`${hostile}: 7`,0,true]);
   await search('<img');
   assert.equal((await visibleIds()).length, 1);
+  await selectOption('Exact execution status', hostile);
+  assert.equal((await visibleIds()).length, 1);
+  assert.equal(await cdp.evaluate(`(${control('Exact execution status')}).selectedOptions[0].textContent`), hostile);
+  assert.equal(await cdp.evaluate(`document.querySelectorAll('main img, main script').length`), 0);
   assert.deepEqual(await cdp.evaluate('effects'), []);
 });
 

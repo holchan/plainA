@@ -5,8 +5,12 @@ const groups = {
   finished: new Set(['succeeded', 'completed', 'finished', 'failed', 'cancelled', 'canceled', 'interrupted']),
 };
 
+function normalizeStatus(status) {
+  return status.trim().toLowerCase();
+}
+
 function group(status) {
-  const value = status.trim().toLowerCase();
+  const value = normalizeStatus(status);
   return Object.keys(groups).find(key => groups[key].has(value)) || 'other';
 }
 
@@ -32,7 +36,7 @@ function snapshot(state) {
     return {
       id: execution.id,
       label: typeof execution.label === 'string' ? execution.label : execution.id,
-      status, group: group(status),
+      status, exactStatus: normalizeStatus(status), group: group(status),
       localReceipt: receipt === null ? 'No receipt recorded' : observation(disposition),
       dispatch: observation(execution.dispatch),
       startedAt: timestamp(execution.startedAt),
@@ -112,9 +116,12 @@ export function mountDashboard({ container, state, now = Date.now }) {
     filter.append(option);
   }
   filterLabel.append(filter);
+  const exactLabel = element('label', 'Exact execution status');
+  const exact = element('select');
+  exactLabel.append(exact);
   const clear = element('button', 'Clear filters');
   clear.type = 'button';
-  controls.append(searchLabel, filterLabel, clear);
+  controls.append(searchLabel, filterLabel, exactLabel, clear);
   const result = element('p');
   result.setAttribute('role', 'status');
   const scroll = element('div', undefined, 'plaina-dashboard-table');
@@ -138,6 +145,24 @@ export function mountDashboard({ container, state, now = Date.now }) {
   root.append(summary, controls, result, scroll, empty);
   const rows = new Map();
   const events = new document.defaultView.AbortController();
+
+  function updateExactOptions() {
+    const selected = exact.value;
+    const statuses = new Set(executions.map(execution => execution.exactStatus));
+    // Keep an absent selection available until the user chooses another filter.
+    if (selected) statuses.add(selected.slice('status:'.length));
+    const all = element('option', 'All execution statuses');
+    all.value = '';
+    const options = [all];
+    for (const status of [...statuses].sort()) {
+      const option = element('option', status === 'unknown' ? 'Unknown' : status);
+      // Prefix every literal status so even a supplied "all" cannot mean All.
+      option.value = `status:${status}`;
+      options.push(option);
+    }
+    exact.replaceChildren(...options);
+    exact.value = selected;
+  }
 
   function render() {
     const observedAt = now();
@@ -179,6 +204,7 @@ export function mountDashboard({ container, state, now = Date.now }) {
         ? execution.usage.map(([key, value]) => `${key}: ${value === null ? 'Unknown' : value}`).join('; ')
         : 'Unknown';
       row.node.hidden = (filter.value !== 'all' && filter.value !== execution.group)
+        || (exact.value !== '' && exact.value !== `status:${execution.exactStatus}`)
         || ![execution.id, execution.label, execution.status].some(value => value.toLowerCase().includes(query));
       if (!row.node.hidden) shown++;
       // Leave already ordered rows in place so refresh does not detach DOM/focus.
@@ -202,12 +228,15 @@ export function mountDashboard({ container, state, now = Date.now }) {
 
   search.addEventListener('input', render, { signal: events.signal });
   filter.addEventListener('change', render, { signal: events.signal });
+  exact.addEventListener('change', render, { signal: events.signal });
   clear.addEventListener('click', () => {
     search.value = '';
     filter.value = 'all';
+    exact.value = '';
     render();
     search.focus();
   }, { signal: events.signal });
+  updateExactOptions();
   render();
   container.append(root);
   // Only elapsed cells tick; snapshots and controls remain caller/instance owned.
@@ -220,6 +249,7 @@ export function mountDashboard({ container, state, now = Date.now }) {
     setState(nextState) {
       if (disposed) return;
       executions = snapshot(nextState);
+      updateExactOptions();
       render();
     },
     destroy() {
