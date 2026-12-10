@@ -1,11 +1,13 @@
 """Telemetry witnesses cross SQLite, host reopen and the real dashboard boundary."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from copy import deepcopy
 from importlib.resources import files
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from threading import Event
@@ -17,8 +19,242 @@ from plaina.api import ApiError
 from plaina.run_history import RunHistory
 from plaina.runtime import open_workspace
 from plaina.telemetry import Telemetry
-from test_run_history import durable_rows, node
-from test_runtime import submit
+from test_run_history import composition, durable_rows, node
+from test_runtime import add, definition, edit, page, port, repeat_graph, submit
+
+
+def repeat_refs(runtime, root):
+    """Read known accepted command identities, independently of page selection."""
+    history = RunHistory(runtime.workspace)
+    first = history.receipt(f"{root['object']}:body:0")["refs"]["execution"]
+    second = history.receipt(f"{root['object']}:body:1")["refs"]["execution"]
+    first_leaf = history.receipt(f"{first['object']}:step:0")["refs"]["execution"]
+    second_leaf = history.receipt(f"{second['object']}:step:1")["refs"]["execution"]
+    return first, first_leaf, second, second_leaf
+
+
+def assert_execution(row, snapshot, receipt, status, dispatch):
+    body = snapshot["body"]
+    assert row["id"] == row["execution_id"] == snapshot["ref"]["object"]
+    assert row["ref"] == snapshot["ref"]
+    assert row["revision"] == snapshot["revision"]
+    for key in ("command_id", "target", "definition", "parent", "status", "dispatch"):
+        assert row[key] == body[key]
+    assert row["status"] == status
+    assert row["dispatch"] == dispatch
+    assert row["error_code"] == (None if body["error"] is None else body["error"]["code"])
+    assert row["receipt"] == {"command_id": body["command_id"], "disposition": "accepted",
+        "refs": receipt["refs"], "cursor": receipt["cursor"], "error_code": None}
+    assert row["startedAt"] is row["finishedAt"] is row["usage"] is None
+    assert set(row["timings"].values()) == {None}
+
+
+def test_parent_selections_preserve_occurrences_repeat_slots_and_browser_delivery(tmp_path, monkeypatch):
+    sink = tmp_path / "body.txt"
+    with open_workspace(tmp_path / "workspace") as runtime:
+        output = repeat_graph(runtime, runtime.sources, sink)
+        root_a = submit(runtime, output, "root-a", {"seed": {"kind": "json", "value": {}}})["refs"]["execution"]
+        a0, al0, a1, al1 = repeat_refs(runtime, root_a)
+        root_b = submit(runtime, output, "root-b", {"seed": {"kind": "json", "value": {}}})["refs"]["execution"]
+        b0, bl0, b1, bl1 = repeat_refs(runtime, root_b)
+        refs = [root_a, a0, al0, a1, al1, root_b, b0, bl0, b1, bl1]
+        snapshots = {ref["object"]: runtime.inspect(ref) for ref in refs}
+        receipts = {ref["object"]: RunHistory(runtime.workspace).receipt(
+            snapshots[ref["object"]]["body"]["command_id"]) for ref in refs}
+        for root, first, leaf0, second, leaf1 in ((root_a, a0, al0, a1, al1), (root_b, b0, bl0, b1, bl1)):
+            for index, body, leaf in ((0, first, leaf0), (1, second, leaf1)):
+                assert snapshots[body["object"]]["body"]["parent"] == {
+                    "execution": root, "edge": "body", "iteration": index}
+                assert snapshots[leaf["object"]]["body"]["parent"] == {
+                    "execution": body, "edge": "step", "iteration": index}
+            assert snapshots[first["object"]]["body"]["target"] == snapshots[second["object"]]["body"]["target"]
+        target = snapshots[a0["object"]]["body"]["target"]["node"]
+        before = durable_rows(runtime.workspace.database)
+        effects = sink.read_bytes()
+        assert effects == (b"body" + os.linesep.encode()) * 4
+        labels = {a0["object"]: "<first & child>", a1["object"]: "<second & child>"}
+        telemetry = Telemetry(RunHistory(runtime.workspace))
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("Projection attempted source loading, execution or a write")
+
+        with monkeypatch.context() as guard:
+            guard.setattr(runtime, "invoke", forbidden)
+            guard.setattr(runtime, "_leaf", forbidden)
+            guard.setattr(runtime.sources, "read", forbidden)
+            guard.setattr(runtime.workspace, "write", forbidden)
+
+            def browse(expected, **selection):
+                selected = telemetry.snapshot(limit=1, labels=labels, **selection)
+                rows = list(selected["executions"])
+                through = selected["through"]
+                while selected["next_cursor"] is not None:
+                    cursor = selected["next_cursor"]
+                    assert cursor["version"] == (1 if selection.get("parent") is None else 2)
+                    selected = telemetry.snapshot(limit=1, cursor=cursor, labels=labels, **selection)
+                    assert selected["through"] == through
+                    rows.extend(selected["executions"])
+                assert [row["id"] for row in rows] == [ref["object"] for ref in expected]
+                for row in rows:
+                    ref = row["ref"]
+                    status = "failed" if ref in (root_a, root_b) else "succeeded"
+                    dispatch = "observed" if ref in (al0, al1, bl0, bl1) else "not_dispatched"
+                    assert_execution(row, snapshots[row["id"]], receipts[row["id"]], status, dispatch)
+                    assert row["label"] == labels.get(row["id"], row["id"])
+
+            browse([bl1, b1, bl0, b0, root_b, al1, a1, al0, a0, root_a])
+            browse([bl1, b1, bl0, b0, root_b, al1, a1, al0, a0, root_a], parent=None)
+            browse([root_b, root_a], parent="root")
+            browse([root_b, root_a], parent="root", target=output, status="failed")
+            browse([], parent="root", status="succeeded")
+            browse([a1, a0], parent=root_a)
+            browse([b1, b0], parent=root_b)
+            browse([al0], parent=a0)
+            browse([], parent=al0)
+            browse([a1, a0], parent=root_a, target=target, status="succeeded")
+            browse([], parent=root_a, target=target, status="failed")
+            browse([], parent=root_a, target=output)
+            selected = telemetry.snapshot(parent=root_a, labels=labels)
+            empty = telemetry.snapshot(parent=al0)
+            refreshed = telemetry.snapshot(parent=a0, labels={al0["object"]: "<leaf & observed>"})
+        assert durable_rows(runtime.workspace.database) == before
+        assert sink.read_bytes() == effects
+        fixture = "const selectedPages = " + json.dumps([selected, empty, refreshed]) + ";\n"
+        fixture += "const selectedIds = " + json.dumps([[a1["object"], a0["object"]], [], [al0["object"]]]) + ";\n"
+        fixture += r'''
+test('delivers direct children, empty children and explicit refresh without fetching or submitting', async () => {
+  const labels = [['<second & child>', '<first & child>'], [], ['<leaf & observed>']];
+  for (let index = 0; index < selectedPages.length; index++) {
+    await cdp.evaluate(`dashboard.setState(${JSON.stringify(selectedPages[index])})`);
+    assert.deepEqual(await visibleIds(), selectedIds[index]);
+    for (let row = 0; row < selectedIds[index].length; row++) {
+      const id = selectedIds[index][row];
+      assert.deepEqual(await cells(id), [labels[index][row] + id, 'succeeded', 'accepted',
+        index === 2 ? 'observed' : 'not_dispatched', 'Unknown', 'Unknown']);
+    }
+  }
+  await search('<leaf');
+  assert.deepEqual(await visibleIds(), selectedIds[2]);
+  await search('absent');
+  assert.deepEqual(await visibleIds(), []);
+  await search('');
+  assert.deepEqual(await visibleIds(), selectedIds[2]);
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+});
+'''
+        run_dashboard_fixture(tmp_path, fixture)
+        assert durable_rows(runtime.workspace.database) == before
+        assert sink.read_bytes() == effects
+
+
+def test_parent_cursor_freezes_running_child_and_survives_refusal_and_reopen(tmp_path):
+    with open_workspace(tmp_path) as runtime:
+        leaf = definition(runtime, runtime.sources, '''
+from pathlib import Path
+
+def execute(context, inputs):
+    context.runtime.executions.append(context.execution)
+    with (Path(context.runtime.workspace.path) / "effects.txt").open("ab") as stream:
+        stream.write(b"effect\\n")
+    if len(context.runtime.executions) == 1:
+        context.runtime.entered.set()
+        if not context.runtime.finish.wait(10): raise RuntimeError("test deadline")
+    return {}
+''', [port("run", "in", action=True)], "explicit", ["local_commit"])
+        wrapper = composition(runtime, [("first", leaf), ("second", leaf)], effects=["local_commit"])
+        output = edit(runtime, page(runtime), [add("wrapper", wrapper)])["refs"]["wrapper"]
+        runtime.executions, runtime.entered, runtime.finish = [], Event(), Event()
+        telemetry = Telemetry(RunHistory(runtime.workspace))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(submit, runtime, output, "paused")
+            try:
+                assert runtime.entered.wait(10)
+                first = runtime.executions[0]
+                root = runtime.inspect(first)["body"]["parent"]["execution"]
+                second_node = runtime.inspect(output)["body"]["children"]["second"]
+                second = submit(runtime, second_node, f"{root['object']}:second:0",
+                    parent={"execution": root, "edge": "second", "iteration": 0})["refs"]["execution"]
+                running = runtime.inspect(first)
+                assert running["body"]["status"] == "running"
+                with closing(sqlite3.connect(runtime.workspace.database)) as connection:
+                    observed_sequence = connection.execute(
+                        "SELECT max(seq) FROM events WHERE object_id=?", (first["object"],)).fetchone()[0]
+                    boundary = connection.execute("SELECT max(seq) FROM events").fetchone()[0]
+                initial = telemetry.snapshot(limit=1, parent=root)
+                assert initial["through"] == f"{runtime.workspace.id}:{boundary}"
+                assert [row["id"] for row in initial["executions"]] == [second["object"]]
+                cursor = json.loads(json.dumps(initial["next_cursor"]))
+                assert cursor["version"] == 2 and cursor["parent"] == root
+                target = running["body"]["target"]["node"]
+                assert [row["id"] for row in telemetry.snapshot(
+                    parent=root, status="running", target=target)["executions"]] == [first["object"]]
+                runtime.finish.set()
+                assert future.result(timeout=10)["refs"]["execution"] == root
+                newer = submit(runtime, output, "new-root")["refs"]["execution"]
+            finally:
+                runtime.finish.set()
+        before = durable_rows(runtime.workspace.database)
+        effects = (tmp_path / "effects.txt").read_bytes()
+        assert effects == b"effect\n" * 4
+        continuation = telemetry.snapshot(cursor=cursor, parent=root)
+        assert continuation["through"] == initial["through"]
+        assert continuation["next_cursor"] is None
+        assert [row["id"] for row in initial["executions"] + continuation["executions"]] == [second["object"], first["object"]]
+        assert_execution(continuation["executions"][0], running,
+                         RunHistory(runtime.workspace).receipt(running["body"]["command_id"]), "running", "unknown")
+        row = continuation["executions"][0]
+        assert row["observed_sequence"] == observed_sequence <= cursor["through"]
+        fresh = telemetry.snapshot(parent=root)
+        assert [row["id"] for row in fresh["executions"]] == [second["object"], first["object"]]
+        assert fresh["executions"][1]["revision"] != running["revision"]
+        assert fresh["executions"][1]["status"] == "succeeded"
+        assert fresh["executions"][1]["dispatch"] == "observed"
+        assert telemetry.snapshot(parent=root, status="running", target=target)["executions"] == []
+        assert [row["id"] for row in telemetry.snapshot(parent="root")["executions"]] == [newer["object"], root["object"]]
+        for selection in (
+            {"parent": "root"}, {"parent": newer}, {"parent": root, "status": "succeeded"},
+            {"parent": root, "target": target}, {"parent": root, "cursor": {**cursor, "version": 1}},
+            {"parent": root, "cursor": {**cursor, "before": -1}},
+            {"parent": root, "cursor": {**cursor, "workspace": "foreign"}},
+            {"parent": root, "cursor": {**cursor, "extra": 1}},
+        ):
+            with pytest.raises(ApiError) as caught:
+                telemetry.snapshot(**{"cursor": cursor, **selection})
+            assert caught.value.error["code"] == "invalid_selection"
+            assert telemetry.snapshot(cursor=cursor, parent=root) == continuation
+        for parent in (output, runtime.workspace.ref("absent"), {**root, "workspace": "foreign"}):
+            with pytest.raises(ApiError) as caught:
+                telemetry.snapshot(parent=parent)
+            assert caught.value.error["code"] == "missing_reference"
+        # Mutating caller/result references cannot change a saved continuation.
+        request = {"parent": deepcopy(root), "cursor": deepcopy(cursor)}
+        untouched = deepcopy(request)
+        detached = telemetry.snapshot(**request)
+        assert request == untouched
+        detached["executions"][0]["parent"]["execution"].clear()
+        request["parent"].clear()
+        request["cursor"]["parent"].clear()
+        assert telemetry.snapshot(cursor=cursor, parent=root) == continuation
+        assert durable_rows(runtime.workspace.database) == before
+        assert (tmp_path / "effects.txt").read_bytes() == effects
+    with pytest.raises(ApiError) as caught:
+        telemetry.snapshot(parent=root, cursor=cursor)
+    assert caught.value.error["code"] == "interrupted"
+    with open_workspace(tmp_path) as runtime:
+        before = durable_rows(runtime.workspace.database)
+        telemetry = Telemetry(RunHistory(runtime.workspace))
+        assert telemetry.snapshot(parent=root, cursor=cursor) == continuation
+        assert durable_rows(runtime.workspace.database) == before
+        assert (tmp_path / "effects.txt").read_bytes() == effects
+        # Corrupt only this disposable owner's real schema: native SQLite errors
+        # must escape, rather than becoming successful empty selections.
+        with closing(sqlite3.connect(runtime.workspace.database)) as connection:
+            connection.execute("ALTER TABLE events RENAME TO unavailable_events")
+        broken = durable_rows(runtime.workspace.database)
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            telemetry.snapshot(parent=root)
+        assert durable_rows(runtime.workspace.database) == broken
+        assert (tmp_path / "effects.txt").read_bytes() == effects
 
 
 def test_bounded_pages_preserve_identity_filters_and_boundary_across_reopen(tmp_path):

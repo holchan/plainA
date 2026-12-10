@@ -76,9 +76,11 @@ class Telemetry:
             raise TypeError("Telemetry requires RunHistory")
         self.history = history
 
-    def snapshot(self, *, limit=100, cursor=None, status=None, target=None, labels=None):
+    def snapshot(self, *, limit=100, cursor=None, status=None, target=None, parent=None,
+                 labels=None):
         """Return {executions, next_cursor, through}, newest creation first.
 
+        Parent is None (all), 'root', or an execution Ref (direct children).
         Limit, cursor and exact filters follow RunHistory.page. Labels optionally
         map execution IDs to caller-owned display text, never historical names.
         No receipt, status or dispatch observation is interpreted as another.
@@ -87,7 +89,8 @@ class Telemetry:
             labels = {}
         if not isinstance(labels, Mapping):
             raise TypeError("Execution labels must be a mapping")
-        page = self.history.page(limit=limit, cursor=cursor, status=status, target=target)
+        page = self.history.page(limit=limit, cursor=cursor, status=status, target=target,
+                                 parent=parent)
         return {"executions": [_execution(record, labels) for record in page["records"]],
                 "next_cursor": deepcopy(page["next_cursor"]), "through": page["through"]}
 
@@ -99,6 +102,12 @@ _REQUEST = deepcopy(_JSON)
 _REQUEST["properties"]["value"] = {
     "type": "object", "additionalProperties": False,
     "properties": {"limit": {}, "cursor": {}, "status": {}, "target": {},
+                   "parent": {"oneOf": [
+                       {"type": "null"}, {"const": "root"},
+                       {"type": "object", "required": ["workspace", "object"],
+                        "additionalProperties": False,
+                        "properties": {"workspace": {"type": "string", "minLength": 1},
+                                       "object": {"type": "string", "minLength": 1}}}]},
                    "labels": {"type": ["object", "null"],
                               "additionalProperties": {"type": "string"}}}}
 

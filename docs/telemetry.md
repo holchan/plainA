@@ -26,7 +26,7 @@ unfinished executions; projection itself only observes the resulting records.
 
 ## Selection and snapshot contract
 
-`Telemetry(history).snapshot(limit=100, cursor=None, status=None, target=None,
+`Telemetry(history).snapshot(limit=100, cursor=None, status=None, target=None, parent=None,
 labels=None)` returns `{executions, next_cursor, through}`. It makes one
 `RunHistory.page` query. Returned objects are detached and JSON-compatible.
 
@@ -37,11 +37,19 @@ labels=None)` returns `{executions, next_cursor, through}`. It makes one
 - `status` is an exact canonical status; `target` is an exact instance Ref.
   Both follow RunHistory validation. This differs from the dashboard's local
   search and status grouping, which only filter the supplied page.
+- `parent` omitted or null includes roots and children. `"root"` selects only
+  executions whose captured parent is null. An execution Ref selects precisely
+  its direct children, excluding siblings, grandchildren and other occurrences
+  of the same composition. A leaf's child selection is empty. Parent, status
+  and target combine with AND; parent status does not determine child outcomes.
+  Selection uses captured records, never current topology or recursive totals.
 - Continuation cursors retain the workspace, filters and committed event
-  boundary. Pass them unchanged with the same status/target. New executions and
+  boundary. Pass them unchanged with the same parent/status/target. New executions and
   later completions cannot enter or change an existing traversal. A fresh query
   without a cursor observes current history. Page size and display labels may
   change during continuation.
+- Unrestricted calls retain version-1 cursors. Parent-filtered calls use
+  RunHistory's existing version-2 cursor; telemetry adds no cursor format.
 - `through` retains RunHistory's `workspace-id:sequence` correlation boundary.
   It is an event position, not a timestamp or a throughput measurement.
 
@@ -121,7 +129,7 @@ The node has empty state and defaults, `behavior="read"`, and only the
 | `request` | required value input | `{"kind":"json","value":{...}}` |
 | `value` | value output | `{"kind":"json","value":{"executions":[],"next_cursor":null,"through":"workspace:sequence"}}` |
 
-The request object permits only `limit`, `cursor`, `status`, `target` and
+The request object permits only `limit`, `cursor`, `status`, `target`, `parent` and
 `labels`, with the direct API's defaults above. `{}` requests the default current
 page. `labels` is null or an object of string labels. The Runtime passes each
 value input in an Observation, so the retained entrypoint receives:
@@ -148,6 +156,41 @@ The output uses the same generic tagged JSON schema as those consumers. A
 request source wired to `request` must declare the same tagged object schema
 as that port, following Runtime's conservative schema compatibility rule.
 
+Browse roots, then explicitly select one occurrence's children:
+
+```python
+roots = telemetry.snapshot(parent="root", limit=25)
+if roots["executions"]:
+    occurrence = roots["executions"][0]["ref"]  # Choose an observed root.
+    children = telemetry.snapshot(parent=occurrence, status="succeeded", limit=1)
+    if children["next_cursor"] is not None:
+        rest = telemetry.snapshot(parent=occurrence, status="succeeded",
+                                  cursor=children["next_cursor"])
+    # An exact target instance further narrows the direct-child selection.
+    if children["executions"]:
+        child_instance = children["executions"][0]["target"]["node"]
+        selected = telemetry.snapshot(parent=occurrence, status="succeeded",
+                                      target=child_instance)
+
+    # An ordinary request producer emits the same selectors in tagged JSON.
+    root_request = {"kind": "json", "value": {"parent": "root", "limit": 25}}
+    child_request = {"kind": "json", "value": {
+        "parent": occurrence, "status": "succeeded"}}
+    # Edit the producer's request state, then evaluate or explicitly run the query.
+```
+
+Malformed parent shapes fail before history access. Valid-shaped missing,
+foreign and non-execution references retain RunHistory's visible reference
+errors. Changed, malformed or foreign continuations fail; correct the request
+and reuse the original unchanged cursor to resume its historical boundary.
+
+Existing persisted declarations keep their original request schema and reject
+`parent` until explicitly adopted. Publish a new `telemetry_definition(code)`
+with the retained candidate source/artifact pins, then use the existing
+revision-checked `graph.edit` `adopt` edit for that child. For a wired request
+producer, adopt a matching output schema through the same graph edit. There is
+no automatic migration. Instance identity and historical outputs survive adoption.
+
 Each read detaches and bounds its request before delegating exactly once to
 `Telemetry(RunHistory(context.runtime.workspace)).snapshot`. It borrows the
 already open workspace. It never reopens it, refreshes sources, submits work,
@@ -162,7 +205,7 @@ without truncation or an empty-page substitute. The direct Python API retains
 its existing row bound and compatibility.
 
 The caller owns continuation: preserve the cursor **object** unchanged, along
-with its status/target filters. It remains bound to its original event boundary
+with its parent/status/target filters. It remains bound to its original event boundary
 across workspace reopen; a fresh request without a cursor observes new work.
 Current evaluation is an unsaved observation. Only explicit `run` submission
 retains the result as an execution output. Later work and changed request inputs
