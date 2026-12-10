@@ -102,19 +102,137 @@ file can change immediately after confirmation. Changes made and reverted betwee
 polls, or deletion/recreation with identical bytes between polls, are not events
 this content observer can recover. No filesystem-wide ordering is promised.
 
+## Explicit node
+
+`file_watch_definition(code)` exposes the observer through an ordinary Python
+node. Capture the complete UTF-8 source of `plaina.file_watch` in FileStore and
+supply its capture reference, SHA-256 and host artifact identity in the ordinary
+Code record. The helper returns a detached definition and sets its entrypoint to
+`execute`. Runtime validates and retains the source; the captured module runs
+its own `poll`, without delegating to a separately installed observer revision.
+See [runtime](runtime.md) for source and artifact admission.
+
+The node declares empty instance state and defaults, `behavior="explicit"`,
+`effects=["local_read"]`, and a `run` action accepting one null occurrence.
+All value ports use the generic envelope `{"kind": "json", "value": payload}`.
+
+| Input | Required payload |
+| --- | --- |
+| `paths` | Array of absolute text paths, unique after platform normalization. |
+| `previous` | Array of complete `{"path": normalized_absolute_path, "revision": digest_or_null}` records; use `[]` deliberately for a first observation. |
+| `max_paths` | Integer within 1..256, bounding both selection and baseline counts. |
+| `max_bytes` | Integer within 0..16,777,216, bounding each file's raw bytes. |
+
+Supply every input through ordinary resolved value bindings, instance settings
+or submitted inputs. There are no implicit input defaults. In particular,
+relative paths are refused at this node boundary so a saved request cannot
+change meaning with the host working directory. Direct `poll` continues to
+accept relative paths.
+
+The `result` output is tagged JSON whose payload is
+`{"observations": [...], "state": [...]}`. It preserves every Observation field
+and each FileState's `path` and `revision` described above, in selection order.
+The complete request and baseline are validated before any selected path is
+inspected. Malformed payloads produce the sanitized public `invalid_selection`
+error; missing ports and invalid value envelopes are rejected by Runtime.
+An individual unreadable, oversized or nonregular selection remains an `error`
+observation, retaining its prior confirmed state while other paths continue.
+
+For an open `runtime` with an existing composition reference `owner`, this
+example publishes the actual module and explicitly reuses its saved baseline.
+It uses the installed host's artifact identity; source-checkout tests do not
+establish installed-artifact conformance.
+
+```python
+from hashlib import sha256
+from pathlib import Path
+from uuid import uuid4
+import plaina.file_watch as file_watch
+
+def accepted(operation, **arguments):
+    receipt = runtime.invoke({"id": uuid4().hex, "op": operation, "args": arguments})
+    if receipt["error"] is not None:
+        raise RuntimeError(receipt["error"])
+    return receipt["refs"]
+
+source_path = Path(file_watch.__file__).absolute()
+source = source_path.read_bytes()
+file = accepted("file.reference", owner=owner, path=str(source_path))["file"]
+capture = accepted("source.capture", file=file)["capture"]
+artifact = runtime.describe()["artifact_sha256"]
+if artifact is None:
+    raise RuntimeError("Publish this example using an installed host artifact")
+body = file_watch.file_watch_definition({
+    "source": capture, "sha256": sha256(source).hexdigest(),
+    "artifact_sha256": artifact, "entrypoint": "execute",
+})
+definition = accepted("definition.put", body=body)["definition"]
+pinned = {"ref": definition, "revision": runtime.inspect(definition)["revision"]}
+settings = {name: {"kind": "json", "value": value} for name, value in {
+    "paths": [str(Path("inputs/notes.txt").absolute())],
+    "previous": [], "max_paths": 16, "max_bytes": 1_048_576,
+}.items()}
+node = accepted("graph.edit", composition=owner,
+    expected_revision=runtime.inspect(owner)["body"]["graph_revision"], edits=[{
+        "kind": "add", "child": {"key": "observe", "definition": pinned,
+                                  "settings": settings},
+    }])["observe"]
+
+def observe(previous):
+    execution = accepted("execution.submit", target={"node": node, "port": "run"},
+        expected_definition=pinned["revision"], parent=None,
+        inputs={"previous": {"kind": "json", "value": previous}})["execution"]
+    result = runtime.read({"kind": "execution_output", "execution": execution,
+                           "port": "result"})
+    if "error" in result:
+        raise RuntimeError(result["error"])
+    return result["value"]["value"]
+
+first = observe([])
+# Later, after a deliberate user action or external edit:
+second = observe(first["state"])
+baseline = second["state"]  # Caller-owned data for another explicit submission.
+```
+
+Construction, placement and current-value evaluation never poll; evaluation
+returns `activation_required`. Each new explicit submission observes once.
+Runtime persists the supplied inputs and returned result. Reading that saved
+result, reopening the workspace or replaying the same command identity does not
+poll again, even if source bytes have since changed. A new command identity
+creates a new occurrence and observes current bytes. Obtaining an observation
+does not activate a connected effectful consumer.
+
+The returned baseline remains caller-owned data, separate from the node's empty
+state cell. The adapter never advances a hidden checkpoint, claims a trigger,
+delivers work or starts a watcher. It adds no timer, scheduler, durable queue or
+FileStore refresh. Runtime's ordinary input/output retention budgets still apply;
+the polling limits do not reserve graph-wide result storage.
+
 ## Verification
 
-From a checkout using a development environment with this package available:
+From a checkout with its `src` directory on `PYTHONPATH`, using the configured
+development interpreter (or `python` in an equivalent environment):
 
 ```powershell
-python -B -m pytest tests/test_file_watch.py tests/test_package.py -q -p no:cacheprovider
+$env:PYTHONPATH = (Join-Path (Get-Location) 'src')
+python -B -m pytest tests/test_file_watch.py tests/test_definitions.py tests/test_runtime.py -q -p no:cacheprovider
 ```
+
+The runtime regressions require a real installed wheel's artifact metadata.
+With a shared dependency environment, build/install the candidate wheel into a
+dedicated temporary target as described in [development](development.md), and
+append that target after checkout `src` on `PYTHONPATH`. Do not install the
+project into the shared dependency cache.
 
 The file tests use real temporary files for same-length edits, deletion and
 recreation, binary/chunked reads, size bounds and duplicate observations. Controlled
 hooks around actual OS reads/close create edit, replacement, deletion and growth
 races without sleeps. An access refusal is injected at `os.open`; permissions are
 platform-specific. A subprocess rejects writes and background/process startup
-during import and polling. Package tests rebuild and import all shipped modules
-in a fresh installed environment outside the checkout. See
-[development](development.md) for isolated wheel setup with a shared interpreter.
+during import and polling. Node tests publish the actual retained module through
+FileStore and Runtime, use real SQLite persistence and reopen, and count actual
+poll/stat/open boundaries for explicit activation, preview, replay and recovery.
+They verify complete-byte digests, ordered results, caller-supplied baselines and
+downstream inactivity. These checkout tests do not prove wheel isolation; see
+[development](development.md) for package checks and isolated wheel setup with a
+shared interpreter.
