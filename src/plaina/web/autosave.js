@@ -22,7 +22,9 @@ function copyState(state) {
 }
 
 function parseEditorState(text) {
-  if (text.length > 65_536 || new TextEncoder().encode(text).length > 65_536) {
+  // Bound scanning separately from compact state: indentation and escaped names
+  // can expand a valid 64 KiB state, including the editor's own pretty printing.
+  if (text.length > 1_048_576 || new TextEncoder().encode(text).length > 1_048_576) {
     throw new TypeError('Presentation exceeds JSON limits.');
   }
   // Scan strings and container boundaries before JSON.parse discards earlier

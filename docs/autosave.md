@@ -61,7 +61,11 @@ the buffer. ViewStateStore remains authoritative for the presentation schema and
 full envelope limits. The textarea also accepts invalid JSON while it is edited,
 but such text cannot be published. Editing does not validate target existence.
 
-At the textarea boundary, raw JSON is limited to 65,536 UTF-8 bytes and scanned
+At the textarea boundary, raw JSON has a separate 1 MiB (1,048,576 UTF-8 bytes)
+scan budget, allowing indentation and escaped spellings without charging them
+against the existing 65,536-byte compact-state limit. Saved states remain editable
+in the component's own pretty formatting, even when that text exceeds 65,536 bytes.
+ViewStateStore still owns the full persisted-envelope limit. Text is scanned
 before parsing can discard duplicate members. Each object's decoded property
 names must be unique, even when duplicate values are equal. For example, `x`
 and `\u0078` name the same property. This rule applies to root and nested objects;
@@ -180,6 +184,8 @@ late acknowledgement. Before/after SQL dumps and execution counts prove that
 presentation actions leave seeded workspace records unchanged; independent
 binary sentinel readback also checks that effect bytes remain unchanged. Duplicate
 draft checks cover exact retained input, explicit and debounced correction, failed
-storage retries, independent views and retained editors after destruction. The fixture HTTP
-transport is test-owned; it is not a production host, a browser application or a
-power-loss durability guarantee.
+storage retries, independent views and retained editors after destruction. Near-limit
+saved documents exercise edits in the component's own formatting through explicit
+Save and debounce, with scratch request files avoiding Windows command-line limits.
+The fixture HTTP transport is test-owned; it is not a production host, a browser
+application or a power-loss durability guarantee.
