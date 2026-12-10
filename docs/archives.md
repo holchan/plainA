@@ -169,21 +169,128 @@ receipt does not also update another node's references or state.
 
 ## Use archive read nodes
 
-`archive_definition(code, "list" | "text")` declares stateless read leaves with
+`archive_definition(code, "list" | "text" | "export")` declares stateless read leaves with
 `local_read`. `code` binds the module's retained source capture and SHA256,
-`execute_list` or `execute_text` entrypoint, and installed wheel artifact SHA256.
+`execute_list`, `execute_text` or `execute_export` entrypoint, and installed wheel artifact SHA256.
 The example shows how to capture the installed module and create the definition.
 
-Both operations take a Capture Value containing base64 ZIP text. The text leaf
+List and text take a Capture Value containing base64 ZIP text. The text leaf
 also takes a Text Value naming one member. Outputs are ordinary JSON listings or
 Text Values with capture and definition sources. Editing, connecting, inspecting
 and reopening do not publish Files. Evaluation reads retained bytes and does not
 refresh an external File or submit an execution.
 
-ZIP export and File publication are Python library calls; there is no publishing
-archive node or arbitrary binary File transport. Read leaves report unsupported
+Read leaves report unsupported
 formats/transport as `unsupported_operation`, damaged or unsafe ZIPs as
 `invalid_command`, and preserve size, UTF-8 and selection error categories.
 These operations do not provide streaming, interruption/resume, external writes
 or cross-owner transactions. Resource limits do not provide a hostile-code
 sandbox or a latency guarantee.
+
+## Compose an export with text consumers
+
+The export leaf has a `run` input action, one required `selections` value input
+and one `value` output. It has empty state, read behavior and only `local_read`.
+Its entrypoint is `execute_export`; list/text declarations and entrypoints are
+unchanged. The input is a tagged JSON array, not a list of current File refs:
+
+```python
+selections = {"kind": "json", "value": [
+    {"name": "研究/notes.txt", "capture": notes_capture},
+    {"name": "selected.txt", "capture": selected_capture},
+    {"name": "copy.txt", "capture": notes_capture},
+]}
+# Each capture is a public Ref: {"workspace": "...", "object": "..."}.
+```
+
+Each array element contains exactly `name` and `capture`. The complete envelope,
+entry count and Ref shapes validate before retained reads; all portable ZIP
+paths and collisions also validate before reads. Missing or foreign captures
+reject without a successful output. Names retain their spelling and requested
+order. Repeating a capture under distinct names is valid. An empty array returns
+a valid empty ZIP. A capture's saved code-point selection applies automatically;
+no new selection field is accepted. UTF-8, Unicode and CRLF remain exact.
+
+The output is `{"kind": "text", "value": "UEs..."}`: canonical base64 ASCII of
+the complete stored ZIP, with fixed timestamps. Connect it to an ordinary Text
+Value consumer and then an explicit text sink. For example, given an open
+`runtime`, composition `owner`, the export `code` pins described above, and
+published `consumer_definition` and `sink_definition` refs with revisions:
+
+```python
+from plaina.archives import archive_definition
+
+def invoke(command_id, operation, args):
+    receipt = runtime.invoke({"id": command_id, "op": operation, "args": args})
+    if receipt["disposition"] != "accepted":
+        raise RuntimeError(receipt["error"])
+    return receipt
+
+definition = invoke("export-definition", "definition.put", {
+    "body": archive_definition(code, "export")})["refs"]["definition"]
+export_definition = {"ref": definition, "revision": runtime.inspect(definition)["revision"]}
+
+def wire(source, target):
+    return {"kind": "connect", "binding": {
+        "source": {"child": source, "port": "value"},
+        "target": {"child": target, "port": "input"}, "order": 0, "read": "current"}}
+
+# Consumer: Text Value input 'input', output 'value', pure behavior.
+# Sink: Text Value input 'input', 'run' action, explicit local_commit behavior.
+# Its authored implementation writes UTF-8 text to its configured destination.
+placed = invoke("place-export", "graph.edit", {
+    "composition": owner,
+    "expected_revision": runtime.inspect(owner)["body"]["graph_revision"],
+    "edits": [
+        {"kind": "add", "child": {"key": "export", "definition": export_definition,
+                                  "settings": {"selections": selections}}},
+        {"kind": "add", "child": {"key": "text", "definition": consumer_definition,
+                                  "settings": {}}},
+        {"kind": "add", "child": {"key": "sink", "definition": sink_definition,
+                                  "settings": {}}},
+        wire("export", "text"), wire("text", "sink"),
+    ]})["refs"]
+
+# This current observation creates no execution or sink effect.
+available = runtime.evaluate({"node": placed["text"], "port": "value"})
+if "error" in available:
+    raise RuntimeError(available["error"])
+
+# Only this explicit command runs the sink. Replaying this identical command ID
+# and arguments retrieves the receipt without another write.
+receipt = invoke("save-export-text", "execution.submit", {
+    "target": {"node": placed["sink"], "port": "run"},
+    "expected_definition": runtime.inspect(placed["sink"])["body"]["definition"]["revision"],
+    "inputs": {}, "parent": None})
+```
+
+An explicit submission to the export node's own `run` action saves its output
+and sources as execution evidence without writing a sink. Current evaluation
+does not save an execution, read a current File, refresh a capture, create a File,
+publish, or submit downstream work. Changing or deleting external originals
+does not change the retained bytes. To edit a wired request, publish a revised
+ordinary JSON producer and adopt it through `graph.edit`; fresh work uses that
+request while old saved output and sources survive reopening. Reopening sends
+nothing. Editing an already placed definition's defaults does not change its
+instance settings.
+
+Export Observations carry the consumed capture records in first-use order with
+their original refs, containing-byte SHA256 digests and saved selections. The
+runtime deduplicates identical sources, so repeated members retain one shared
+source record. Definition provenance is added normally. Explicit execution saves
+output Observations and also retains text inputs as derived captures; these do
+not replace original lineage.
+
+All raw ZIP limits above apply before encoding. Base64 uses
+`4 * ceil(zip_bytes / 3)` ASCII bytes: the 1 MiB transport ceiling alone permits
+at most 786,432 raw ZIP bytes. Runtime's existing 1 MiB serialized observation
+budget includes envelopes and provenance, reducing this maximum further.
+Current evaluation also counts all resolved node outputs cumulatively: an
+export that fits alone can exceed the budget when passed through another text
+consumer. Explicit execution has its own retained-byte accounting. Oversized
+requests fail with `size_limit`; there is no truncation or partial successful
+ZIP output. Correct or reduce the request and explicitly submit new work.
+
+There is no archive publication node, binary File transport or new import
+recovery policy. File publication remains the separate Python `publish_text`
+helper or an explicitly authored sink, with its own effect boundary.

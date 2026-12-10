@@ -21,6 +21,7 @@ from plaina.archives import (Archive, ArchiveError, Limits, PublicationError, ar
                              publish_text, read_archive, select_members)
 from plaina.runtime import open_workspace
 import plaina.archives as archive_module
+from test_runtime import EMPTY_STATE, TEXT, add, binding, edit, port, put, saved, submit
 
 
 def zipped(entries, *, compression=zipfile.ZIP_STORED):
@@ -688,3 +689,330 @@ def test_read_leaf_reports_actionable_transport_error(workspace):
             "member": {"value": {"kind": "text", "value": "a"}}})
     assert caught.value.error["code"] == "unsupported_operation"
     assert "base64" in caught.value.error["message"]
+
+
+def export_code(runtime, owner):
+    """Bind actual candidate module bytes through public File capture commands."""
+    artifact = runtime.describe()["artifact_sha256"]
+    assert artifact is not None, "Export tests require the installed candidate wheel"
+    path = Path(archive_module.__file__).resolve()
+    source = path.read_bytes()
+    assert source == (Path(__file__).resolve().parents[1] / "src/plaina/archives.py").read_bytes()
+    file = accepted(runtime, "export-code-file", "file.reference", {
+        "owner": owner, "path": str(path)})["refs"]["file"]
+    capture = accepted(runtime, "export-code-capture", "source.capture", {"file": file})["refs"]["capture"]
+    return {"source": capture, "sha256": sha256(source).hexdigest(),
+            "entrypoint": "execute_export", "artifact_sha256": artifact}
+
+
+def retained_leaf(runtime, owner, source, ports, command_id, *, entrypoint="execute", explicit=False):
+    capture = captured(runtime, owner, source, command_id)
+    return put(runtime, {"ports": ports, "defaults": {}, "state": EMPTY_STATE,
+        "execution": {"behavior": "explicit" if explicit else "pure",
+                      "effects": ["local_commit"] if explicit else []},
+        "implementation": {"kind": "python", "code": {"source": capture,
+            "sha256": sha256(source.encode("utf-8")).hexdigest(), "entrypoint": entrypoint,
+            "artifact_sha256": runtime.describe()["artifact_sha256"]}}})
+
+
+def request_leaf(runtime, owner, selections, schema, command_id):
+    return retained_leaf(runtime, owner,
+        'def execute(context, inputs):\n    return {"value": ' +
+        repr({"kind": "json", "value": selections}) + '}\n',
+        [port("value", schema=schema)], command_id)
+
+
+def export_pipeline(runtime, owner, selections, sink):
+    body = archive_definition(export_code(runtime, owner), "export")
+    assert body["state"] == EMPTY_STATE
+    assert body["execution"] == {"behavior": "read", "effects": ["local_read"]}
+    assert [(p["id"], p["direction"], p["mode"], p["cardinality"]) for p in body["ports"]] == [
+        ("run", "in", "action", "one"), ("selections", "in", "value", "one"),
+        ("value", "out", "value", "one")]
+    assert body["ports"][2]["type"] == TEXT
+    schema = body["ports"][1]["type"]
+    exporter = put(runtime, body)
+    assert runtime.inspect(exporter["ref"])["body"] == body
+    request = request_leaf(runtime, owner, selections, schema, "request-code")
+    source = '''from pathlib import Path
+
+def consume(context, inputs):
+    return {"value": inputs["input"]}
+
+def write(context, inputs):
+    settings = context.runtime.inspect(context.instance)["body"]["settings"]
+    Path(settings["sink"]).write_bytes(inputs["input"]["value"]["value"].encode("ascii"))
+    with Path(settings["sink"] + ".effects").open("ab") as stream:
+        stream.write(b"x")
+    return {"value": inputs["input"]}
+'''
+    consumer = retained_leaf(runtime, owner, source,
+        [port("input", "in"), port("value")], "consumer-code", entrypoint="consume")
+    writer = retained_leaf(runtime, owner, source,
+        [port("run", "in", action=True), port("input", "in"), port("value")],
+        "sink-code", entrypoint="write", explicit=True)
+    refs = edit(runtime, owner, [add("request", request), add("export", exporter),
+        add("consumer", consumer), add("sink", writer, {"sink": str(sink)})])["refs"]
+    edit(runtime, owner, [binding(("request", "value"), ("export", "selections")),
+        binding(("export", "value"), ("consumer", "input")),
+        binding(("consumer", "value"), ("sink", "input"))])
+    return refs, schema
+
+
+def change_request(runtime, owner, selections, schema, command_id):
+    definition = request_leaf(runtime, owner, selections, schema, command_id)
+    edit(runtime, owner, [{"kind": "adopt", "child": "request", "definition": definition}])
+
+
+def assert_zip_text(text, expected):
+    """Independent transport, ordering, metadata, content and checksum oracle."""
+    if isinstance(text, bytes):
+        text = text.decode("ascii")
+    data = base64.b64decode(text, validate=True)
+    assert base64.b64encode(data).decode("ascii") == text
+    with zipfile.ZipFile(BytesIO(data)) as archive:
+        assert archive.namelist() == [name for name, _ in expected]
+        assert archive.testzip() is None
+        for info, (name, body) in zip(archive.infolist(), expected):
+            assert info.filename == name
+            assert archive.read(info) == body
+            assert info.CRC == zlib.crc32(body)
+            assert info.file_size == len(body)
+            assert info.date_time == (1980, 1, 1, 0, 0, 0)
+            assert info.compress_type == zipfile.ZIP_STORED
+    return data
+
+
+def execution_records(root):
+    with closing(sqlite3.connect(root / ".plaina/workspace.sqlite3")) as db:
+        return (db.execute("SELECT * FROM objects WHERE kind='execution' ORDER BY id").fetchall(),
+                db.execute("SELECT * FROM executions ORDER BY id").fetchall())
+
+
+def test_export_node_composes_retained_selections_to_text_sink_and_preserves_saved_work(workspace, tmp_path):
+    runtime, owner = workspace
+    root = runtime.workspace.path
+    original = "a\U0001f600e\u0301\r\n\u03b2eta\n".encode("utf-8")
+    path = tmp_path / "original.txt"
+    path.write_bytes(original)
+    file = accepted(runtime, "original", "file.reference", {"owner": owner, "path": str(path)})["refs"]["file"]
+    whole = accepted(runtime, "whole", "source.capture", {"file": file})["refs"]["capture"]
+    selected = accepted(runtime, "selected", "source.capture", {
+        "file": file, "selection": {"start": 1, "end": 4}})["refs"]["capture"]
+    empty = captured(runtime, owner, "", "empty")
+    path.write_bytes(b"changed external original")
+    path.unlink()
+    selections = [{"name": "\u7814\u7a76/whole.txt", "capture": whole},
+                  {"name": "empty.txt", "capture": empty},
+                  {"name": "\u7247\u6bb5.txt", "capture": selected},
+                  {"name": "again.txt", "capture": whole}]
+    expected = [("\u7814\u7a76/whole.txt", original), ("empty.txt", b""),
+                ("\u7247\u6bb5.txt", "\U0001f600e\u0301".encode("utf-8")), ("again.txt", original)]
+    sink = tmp_path / "export.zip.b64"
+    sink.write_bytes(b"sink sentinel\r\n")
+    before = execution_records(root)
+    refs, schema = export_pipeline(runtime, owner, selections, sink)
+    assert execution_records(root) == before == ([], [])
+    records = database_records(root)
+    result = runtime.evaluate({"node": refs["consumer"], "port": "value"})
+    assert "error" not in result, result
+    assert_zip_text(result["value"]["value"], expected)
+    # Runtime Observations preserve first-use order and deduplicate repeated sources.
+    sources = [source for source in result["sources"] if source["kind"] == "capture"]
+    assert [source["ref"] for source in sources] == [whole, empty, selected]
+    for source, capture, digest in zip(sources, [whole, empty, selected],
+                                     [sha256(original).hexdigest(), sha256(b"").hexdigest(),
+                                      sha256(original).hexdigest()]):
+        assert source == {"kind": "capture", "ref": capture, "revision": digest,
+                          "sha256": digest, "encoding": "utf-8",
+                          **({"selection": {"start": 1, "end": 4}} if capture == selected else {})}
+    assert database_records(root) == records
+    assert sink.read_bytes() == b"sink sentinel\r\n"
+    assert not Path(str(sink) + ".effects").exists()
+    # A read node also supports an explicit run to retain its output as evidence.
+    archive_receipt = submit(runtime, refs["export"], "save-export")
+    old = saved(runtime, archive_receipt)
+    assert old["value"] == result["value"]
+    assert old["sources"] == [s for s in result["sources"]
+                              if s != {"kind": "definition", **runtime.inspect(refs["consumer"])["body"]["definition"]}]
+    assert sink.read_bytes() == b"sink sentinel\r\n"
+    receipt = submit(runtime, refs["sink"], "write-export")
+    assert saved(runtime, receipt)["value"] == result["value"]
+    assert sink.read_bytes() == result["value"]["value"].encode("ascii")
+    assert_zip_text(sink.read_bytes(), expected)
+    assert Path(str(sink) + ".effects").read_bytes() == b"x"
+    sink_saved = saved(runtime, receipt)
+    before = execution_records(root)
+    change_request(runtime, owner, [{"name": "only.txt", "capture": selected}], schema, "new-request")
+    assert execution_records(root) == before
+    assert sink.read_bytes() == result["value"]["value"].encode("ascii")
+    runtime.close()
+    with open_workspace(root) as reopened:
+        assert saved(reopened, archive_receipt) == old
+        assert saved(reopened, receipt) == sink_saved
+        current = reopened.evaluate({"node": refs["consumer"], "port": "value"})
+        assert_zip_text(current["value"]["value"], [("only.txt", "\U0001f600e\u0301".encode("utf-8"))])
+        assert [s["ref"] for s in current["sources"] if s["kind"] == "capture"] == [selected]
+        fresh = submit(reopened, refs["export"], "save-new-export")
+        assert saved(reopened, fresh)["value"] == current["value"]
+        assert saved(reopened, archive_receipt) == old
+        assert submit(reopened, refs["sink"], "write-export") == receipt
+        assert saved(reopened, receipt) == sink_saved
+        assert sink.read_bytes() == result["value"]["value"].encode("ascii")
+        assert Path(str(sink) + ".effects").read_bytes() == b"x"
+
+
+@pytest.mark.parametrize("damage,code", [
+    ("later_path", "invalid_command"), ("collision", "invalid_command"),
+    ("foreign", "missing_reference"), ("missing", "capture_missing"),
+])
+def test_export_node_rejects_invalid_later_selection_without_sink_or_publication(workspace, tmp_path, damage, code):
+    runtime, owner = workspace
+    root = runtime.workspace.path
+    capture = captured(runtime, owner, "retained\r\n", "retained")
+    later = {"name": "later.txt", "capture": capture}
+    if damage == "later_path":
+        later["name"] = "../escape.txt"
+    elif damage == "collision":
+        later["name"] = "FIRST.TXT"
+    elif damage == "foreign":
+        later["capture"] = {**capture, "workspace": "another-workspace"}
+    else:
+        later["capture"] = {**capture, "object": "missing-capture"}
+    sink = tmp_path / "sink.b64"
+    sink.write_bytes(b"sentinel")
+    refs, schema = export_pipeline(runtime, owner, [{"name": "first.txt", "capture": capture}, later], sink)
+    before = database_records(root)
+    result = runtime.evaluate({"node": refs["consumer"], "port": "value"})
+    assert set(result) == {"error"}
+    assert result["error"]["code"] == code
+    assert database_records(root) == before
+    rejected = runtime.invoke({"id": "write-invalid", "op": "execution.submit", "args": {
+        "target": {"node": refs["sink"], "port": "run"},
+        "expected_definition": runtime.inspect(refs["sink"])["body"]["definition"]["revision"],
+        "inputs": {}, "parent": None}})
+    assert rejected["disposition"] == "rejected"
+    assert rejected["error"]["code"] == code
+    assert execution_records(root) == ([], [])
+    assert sink.read_bytes() == b"sentinel"
+    assert not Path(str(sink) + ".effects").exists()
+    assert database_records(root)["source_files"] == before["source_files"]
+    assert database_records(root)["source_pending"] == before["source_pending"]
+    change_request(runtime, owner, [], schema, "corrected-request")
+    receipt = submit(runtime, refs["sink"], "write-corrected")
+    assert_zip_text(saved(runtime, receipt)["value"]["value"], [])
+    assert_zip_text(sink.read_bytes(), [])
+    assert Path(str(sink) + ".effects").read_bytes() == b"x"
+
+
+@pytest.mark.parametrize("damage", ["not_array", "extra_field", "missing_name", "missing_capture",
+                                    "bad_ref", "extra_ref_field", "wrong_tag", "too_many",
+                                    "later_path", "collision"])
+def test_export_preflights_complete_request_before_any_retained_read(workspace, damage):
+    from types import SimpleNamespace
+    from plaina.api import ApiError
+    from plaina.archives import execute_export
+
+    runtime, owner = workspace
+    capture = captured(runtime, owner, "valid first")
+    later = {"name": "later.txt", "capture": capture}
+    selections = [{"name": "first.txt", "capture": capture}, later]
+    request = {"kind": "json", "value": selections}
+    if damage == "not_array":
+        request["value"] = {}
+    elif damage == "extra_field":
+        later["selection"] = {"start": 0, "end": 1}
+    elif damage == "missing_name":
+        del later["name"]
+    elif damage == "missing_capture":
+        del later["capture"]
+    elif damage == "bad_ref":
+        later["capture"] = {"workspace": capture["workspace"], "object": 7}
+    elif damage == "extra_ref_field":
+        later["capture"] = {**capture, "selection": {"start": 0, "end": 1}}
+    elif damage == "wrong_tag":
+        request["kind"] = "text"
+    elif damage == "later_path":
+        later["name"] = "../escape"
+    elif damage == "collision":
+        later["name"] = "FIRST.TXT"
+    else:
+        request["value"] = [{"name": f"{i}.txt", "capture": capture} for i in range(129)]
+
+    class ReadCounter:
+        def __init__(self):
+            self.reads = []
+
+        def read(self, request):
+            self.reads.append(request)
+            return runtime.read(request)
+
+    counted = ReadCounter()
+    before = database_records(runtime.workspace.path)
+    with pytest.raises(ApiError) as caught:
+        execute_export(SimpleNamespace(runtime=counted), {"selections": {"value": request, "sources": []}})
+    assert caught.value.error["code"] == ("invalid_command" if damage in {"later_path", "collision"}
+                                          else "invalid_selection")
+    assert counted.reads == []
+    assert database_records(runtime.workspace.path) == before
+
+
+@pytest.mark.parametrize("size", [790_000, 400_000, 600_000])
+def test_export_raw_base64_and_cumulative_observation_budgets_fail_without_sink_effect(workspace, tmp_path, size):
+    runtime, owner = workspace
+    root = runtime.workspace.path
+    path = tmp_path / "large.txt"
+    path.write_bytes(b"x" * size)
+    file = accepted(runtime, "large-file", "file.reference", {"owner": owner, "path": str(path)})["refs"]["file"]
+    capture = accepted(runtime, "large-capture", "source.capture", {"file": file})["refs"]["capture"]
+    path.unlink()
+    # Independent raw ZIP size establishes which budget, rather than source size,
+    # prevents this graph's result. Stored ZIP payload has no compressibility trick.
+    names = ["large.txt", "again.txt"] if size == 600_000 else ["large.txt"]
+    raw = zipped([(name, b"x" * size) for name in names])
+    if size == 600_000:
+        assert len(raw) > Limits().archive_bytes
+    else:
+        assert len(raw) < Limits().archive_bytes
+        if size == 790_000:
+            assert len(base64.b64encode(raw)) > 1_048_576
+        else:
+            assert len(base64.b64encode(raw)) < 1_048_576 < 2 * len(base64.b64encode(raw))
+    sink = tmp_path / "large.zip.b64"
+    sink.write_bytes(b"sentinel")
+    refs, schema = export_pipeline(runtime, owner, [{"name": name, "capture": capture} for name in names], sink)
+    before = database_records(root)
+    if size == 400_000:
+        # One output fits; resolving export plus its ordinary consumer does not.
+        single = runtime.evaluate({"node": refs["export"], "port": "value"})
+        assert_zip_text(single["value"]["value"], [("large.txt", b"x" * size)])
+    result = runtime.evaluate({"node": refs["consumer"], "port": "value"})
+    assert set(result) == {"error"}
+    assert result["error"]["code"] == "size_limit"
+    assert database_records(root) == before
+    rejected = runtime.invoke({"id": "write-large", "op": "execution.submit", "args": {
+        "target": {"node": refs["sink"], "port": "run"},
+        "expected_definition": runtime.inspect(refs["sink"])["body"]["definition"]["revision"],
+        "inputs": {}, "parent": None}})
+    assert rejected["disposition"] == "rejected"
+    assert rejected["error"]["code"] == "size_limit"
+    assert execution_records(root) == ([], [])
+    assert sink.read_bytes() == b"sentinel"
+    assert not Path(str(sink) + ".effects").exists()
+    assert database_records(root)["source_files"] == before["source_files"]
+    if size == 790_000:
+        failed = submit(runtime, refs["export"], "save-oversized-export")
+        execution = runtime.inspect(failed["refs"]["execution"])["body"]
+        assert execution["status"] == "failed"
+        assert execution["outputs"] is None
+        assert execution["error"]["code"] == "size_limit"
+        assert saved(runtime, failed)["error"]["code"] == "execution_unsuccessful"
+        assert sink.read_bytes() == b"sentinel"
+        assert not Path(str(sink) + ".effects").exists()
+        assert database_records(root)["source_files"] == before["source_files"]
+    smaller = captured(runtime, owner, "reduced\r\n", "smaller")
+    change_request(runtime, owner, [{"name": "small.txt", "capture": smaller}], schema, "smaller-request")
+    receipt = submit(runtime, refs["sink"], "write-small")
+    assert_zip_text(saved(runtime, receipt)["value"]["value"], [("small.txt", b"reduced\r\n")])
+    assert_zip_text(sink.read_bytes(), [("small.txt", b"reduced\r\n")])
+    assert Path(str(sink) + ".effects").read_bytes() == b"x"
