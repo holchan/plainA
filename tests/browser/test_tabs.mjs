@@ -215,6 +215,8 @@ const reopen = '#first [data-action="reopen"]';
 const selected = () => cdp.evaluate(`document.querySelector('#first [aria-selected="true"]')?.dataset.id ?? null`);
 const focused = () => cdp.evaluate(`[document.activeElement.dataset.action, document.activeElement.dataset.id]`);
 const latest = () => cdp.evaluate('changes.at(-1)');
+const order = (mount = '#first') => cdp.evaluate(`Array.from(
+  document.querySelectorAll(${JSON.stringify(`${mount} [role="tab"]`)}), el => el.dataset.id)`);
 
 test('mount renders accessible literal titles without taking focus or changing caller state', async () => {
   assert.equal(await cdp.evaluate('changes.length'), 0);
@@ -330,6 +332,168 @@ test('Home focuses an already active first tab after a host update without publi
   assert.equal(await cdp.evaluate('changes.length'), 1);
 });
 
+test('Ctrl+Shift arrows move one position without wrapping, preserving selection and detached snapshots', async () => {
+  await click(tab('notes'));
+  await key('ArrowLeft', 10);
+  assert.equal(await cdp.evaluate('changes.length'), 0);
+  assert.deepEqual(await order(), ['notes','flow','results']);
+  await key('ArrowRight', 10);
+  assert.deepEqual(await order(), ['flow','notes','results']);
+  assert.deepEqual(await latest(), {tabs:[
+    {id:'flow',title:'Flow'}, {id:'notes',title:'Notes',resource:{path:'notes.txt'}},
+    {id:'results',title:'Results'},
+  ], activeId:'notes',layout:{label:'Workspace'}});
+  assert.deepEqual(await focused(), ['activate','notes']);
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  await cdp.evaluate(`changes[0].tabs[1].resource.path = 'callback mutation';
+    changes[0].layout.label = 'callback mutation'; changes[0].tabs.reverse();`);
+  await key('ArrowRight', 10);
+  assert.deepEqual(await order(), ['flow','results','notes']);
+  const atEnd = await latest();
+  assert.equal(atEnd.tabs[2].resource.path, 'notes.txt');
+  assert.deepEqual(atEnd.layout, {label:'Workspace'});
+  await key('ArrowRight', 10);
+  assert.equal(await cdp.evaluate('changes.length'), 2);
+  assert.deepEqual(await latest(), atEnd);
+  assert.deepEqual(await focused(), ['activate','notes']);
+  await key('ArrowLeft', 10);
+  assert.deepEqual(await order(), ['flow','notes','results']);
+  await key('ArrowLeft', 10);
+  assert.deepEqual(await latest(), await cdp.evaluate('original'));
+  assert.equal(await cdp.evaluate('changes.length'), 4);
+  assert.equal(await selected(), 'notes');
+  assert.deepEqual(await cdp.evaluate('initial'), await cdp.evaluate('original'));
+  assert.equal(await cdp.evaluate(`document.querySelector('#content').textContent`), 'External draft');
+});
+
+test('reordering an inactive focused header survives authoritative and rejected host replacements', async () => {
+  await click(close('results'));
+  await cdp.evaluate(`view.setState({...original, tabs:[original.tabs[1], original.tabs[0]], activeId:'flow'});`);
+  assert.deepEqual(await focused(), ['activate','notes']);
+  await key('ArrowLeft', 10);
+  assert.deepEqual(await order(), ['notes','flow']);
+  assert.equal(await selected(), 'flow');
+  assert.deepEqual(await focused(), ['activate','notes']);
+  assert.equal(await cdp.evaluate('changes.length'), 2);
+  assert.deepEqual(await cdp.evaluate(`(() => {
+    const header = document.activeElement;
+    try { view.setState({...original, tabs:[original.tabs[0],original.tabs[0]]}); }
+    catch (error) { return [error instanceof TypeError, document.activeElement === header]; }
+    return [false,false];
+  })()`), [true,true]);
+  assert.deepEqual(await order(), ['notes','flow']);
+  assert.equal(await cdp.evaluate('changes.length'), 2);
+  await key('ArrowRight', 10);
+  assert.deepEqual(await order(), ['flow','notes']);
+  assert.equal(await selected(), 'flow');
+  await click(reopen);
+  assert.deepEqual(await order(), ['flow','notes','results']);
+  assert.equal(await cdp.evaluate('changes.length'), 4);
+});
+
+test('closing a moved header records its current index and reopening clamps it after a host replacement', async () => {
+  await click(tab('notes'));
+  await key('ArrowRight', 10);
+  await key('ArrowRight', 10);
+  await key('Delete');
+  assert.deepEqual(await order(), ['flow','results']);
+  await click(reopen);
+  assert.deepEqual(await order(), ['flow','results','notes']);
+  assert.deepEqual((await latest()).tabs[2], {id:'notes',title:'Notes',resource:{path:'notes.txt'}});
+  assert.deepEqual(await focused(), ['activate','notes']);
+  await key('Delete');
+  await cdp.evaluate(`view.setState({...original, tabs:[original.tabs[1]], activeId:'flow'});`);
+  await click(reopen);
+  assert.deepEqual(await order(), ['flow','notes']);
+  assert.equal(await selected(), 'notes');
+  assert.deepEqual((await latest()).tabs[1], {id:'notes',title:'Notes',resource:{path:'notes.txt'}});
+  assert.equal(await cdp.evaluate('changes.length'), 6);
+});
+
+test('a synchronous host accepts or overrides reordered snapshots silently while focus follows the stable ID', async () => {
+  await cdp.evaluate(`view.destroy(); window.override = false;
+    view = mountTabs({container:document.querySelector('#first'),state:initial,
+      onChange: next => {changes.push(next); view.setState(override ? {...original, activeId:'results'} : next);}});`);
+  await click(tab('notes'));
+  await key('ArrowRight', 10);
+  assert.deepEqual(await order(), ['flow','notes','results']);
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  assert.deepEqual(await focused(), ['activate','notes']);
+  await cdp.evaluate('override = true');
+  await key('ArrowRight', 10);
+  assert.deepEqual((await latest()).tabs.map(item => item.id), ['flow','results','notes']);
+  assert.deepEqual(await order(), ['notes','flow','results']);
+  assert.equal(await selected(), 'results');
+  assert.deepEqual(await focused(), ['activate','notes']);
+  assert.equal(await cdp.evaluate('changes.length'), 2);
+  await key('ArrowLeft', 10);
+  assert.equal(await cdp.evaluate('changes.length'), 2);
+});
+
+test('unsupported modifiers and keys, close buttons and unrelated typing controls do not reorder tabs', async () => {
+  await click(tab('notes'));
+  // CDP modifiers: Alt=1, Control=2, Meta=4, Shift=8.
+  for (const modifiers of [1,2,4,3,6,9,11,12,14,15]) {
+    await key('ArrowRight', modifiers);
+    await key('ArrowLeft', modifiers);
+  }
+  for (const value of ['Home','End','Delete']) await key(value, 10);
+  await click(close('flow'));
+  await click(reopen);
+  await key('Tab'); // The active header's close button.
+  assert.deepEqual(await focused(), ['close','flow']);
+  await key('ArrowLeft', 10);
+  await key('ArrowRight', 10);
+  await cdp.evaluate(`document.querySelector('#content').innerHTML =
+    '<input id="draft" value="Unsent draft"><textarea id="text">Other draft</textarea><div id="editable" contenteditable="true">Editable draft</div>';`);
+  for (const selector of ['#draft','#text','#editable',reopen,'#after']) {
+    await click(selector);
+    await key('ArrowRight', 10);
+    await key('ArrowLeft', 10);
+  }
+  await click('#draft');
+  await cdp.call('Input.insertText', {text:' typed'});
+  assert.match(await cdp.evaluate(`document.querySelector('#draft').value`), / typed/);
+  assert.deepEqual(await order(), ['notes','flow','results']);
+  assert.equal(await cdp.evaluate('changes.length'), 2);
+});
+
+test('reorder keeps the moved focused header visible in an overflowing strip in both directions', async () => {
+  await cdp.evaluate(`document.querySelector('#first').style.width = '500px';
+    view.setState({tabs:Array.from({length:8}, (_,i) => ({id:'view'+i,title:'Workspace '+i})), activeId:'view0'});`);
+  await click(tab('view0'));
+  const geometry = () => cdp.evaluate(`(() => {
+    const list = document.querySelector('#first [role="tablist"]');
+    const viewport = list.getBoundingClientRect();
+    const header = document.activeElement.getBoundingClientRect();
+    return {left:header.left, right:header.right, viewportLeft:viewport.left,
+      viewportRight:viewport.left + list.clientWidth, scroll:list.scrollLeft,
+      scrollWidth:list.scrollWidth, width:list.clientWidth};
+  })()`);
+  const start = await geometry();
+  assert.ok(start.scrollWidth > start.width, 'Fixture must overflow');
+  for (let i = 0; i < 7; i++) {
+    await key('ArrowRight', 10);
+    assert.deepEqual(await focused(), ['activate','view0']);
+    const box = await geometry();
+    assert.ok(box.left >= box.viewportLeft - 1 && box.right <= box.viewportRight + 1,
+      `Moved header must be visible: ${JSON.stringify(box)}`);
+  }
+  const end = await geometry();
+  assert.ok(end.scroll > start.scroll, 'Moving right must scroll the overflowing strip');
+  assert.deepEqual(await order(), ['view1','view2','view3','view4','view5','view6','view7','view0']);
+  for (let i = 0; i < 7; i++) {
+    await key('ArrowLeft', 10);
+    assert.deepEqual(await focused(), ['activate','view0']);
+    const box = await geometry();
+    assert.ok(box.left >= box.viewportLeft - 1 && box.right <= box.viewportRight + 1,
+      `Moved header must be visible: ${JSON.stringify(box)}`);
+  }
+  assert.ok((await geometry()).scroll < end.scroll, 'Moving left must scroll back');
+  assert.equal(await selected(), 'view0');
+  assert.equal(await cdp.evaluate('changes.length'), 14);
+});
+
 test('setState is silent, preserves internal focus, validates atomically and removes duplicate reopen identities', async () => {
   await click(close('flow'));
   await click(close('notes'));
@@ -427,6 +591,12 @@ test('JSON metadata round-trips without losing values across mount, setState and
     view.setState(jsonState);
     jsonState.metadata.nested[2].path = 'host mutation';`);
   assert.equal(await cdp.evaluate('changes.length'), 0);
+  await click(tab('notes'));
+  await key('ArrowRight', 10);
+  assert.deepEqual((await latest()).metadata, expected);
+  assert.deepEqual((await latest()).tabs[1].metadata, {path:'notes.txt'});
+  await key('ArrowLeft', 10);
+  assert.equal(await cdp.evaluate('JSON.stringify(changes.at(-1)) === expectedJSON'), true);
   await click(close('notes'));
   await click(reopen);
   assert.deepEqual((await latest()).metadata, expected);
@@ -437,13 +607,24 @@ test('JSON metadata round-trips without losing values across mount, setState and
 test('multiple mounts isolate history, callbacks and cleanup while keeping host content', async () => {
   await cdp.evaluate(`window.otherChanges = [];
     window.other = mountTabs({container:document.querySelector('#second'),state:initial,onChange: next => otherChanges.push(next)});`);
+  await click(tab('notes'));
+  await key('ArrowRight', 10);
+  assert.deepEqual(await order(), ['flow','notes','results']);
+  assert.deepEqual(await order('#second'), ['notes','flow','results']);
   await click(close('flow'));
   assert.equal(await cdp.evaluate(`document.querySelector('#second [data-action="reopen"]').disabled`), true);
   assert.equal(await cdp.evaluate('otherChanges.length'), 0);
   await cdp.evaluate(`window.detached = document.querySelector('#first .plaina-tabs'); view.destroy(); view.destroy();
     view.setState({tabs:[],activeId:null});
-    detached.querySelector('[data-action="close"]').click();`);
-  assert.equal(await cdp.evaluate('changes.length'), 1);
+    document.querySelector('#first').append(detached);`);
+  // Reattach the destroyed DOM to exercise real input against aborted listeners.
+  await click(tab('notes'));
+  await key('ArrowRight', 10);
+  await key('Delete');
+  await click(close('notes'));
+  assert.deepEqual(await order(), ['notes','results']);
+  assert.equal(await cdp.evaluate('changes.length'), 2);
+  await cdp.evaluate('detached.remove()');
   assert.equal(await cdp.evaluate(`document.querySelector('#content').textContent`), 'External draft');
   assert.equal(await cdp.evaluate(`document.querySelector('#first .plaina-tabs')`), null);
   await click('#second [data-action="close"][data-id="notes"]');
