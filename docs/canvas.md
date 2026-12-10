@@ -1,0 +1,94 @@
+# Graph canvas
+
+`plaina/web/canvas.js` exports `mountCanvas({container, state, onChange,
+onRun})`. The module is DOM-only: it does not fetch, persist, execute nodes, or
+create a shared singleton. Load `canvas.css` with it and give `container` a
+height.
+
+## State and lifecycle
+
+The state is plain JSON:
+
+```js
+{
+  nodes: [
+    {
+      id: 'source', label: 'Source', x: 80, y: 120,
+      ports: [{id: 'out', label: 'Value', direction: 'out'}]
+    },
+    {
+      id: 'sink', label: 'Sink', x: 420, y: 120,
+      ports: [{id: 'in', label: 'Input', direction: 'in'}]
+    }
+  ],
+  edges: [{
+    id: 'wire', source: {node: 'source', port: 'out'},
+    target: {node: 'sink', port: 'in'}
+  }]
+}
+```
+
+Each node ID is unique, and port IDs are unique within their node. Positions are
+finite canvas coordinates. An edge must point from an `out` port to an `in` port; invalid initial state or
+`setState` input throws a `TypeError` and leaves the current view intact.
+
+Mounting returns `{setState(nextState), destroy()}`. The component copies state
+at the boundary, so later edits to the caller's object or to an `onChange`
+snapshot cannot change the mounted graph. `setState` replaces the graph and
+cancels an in-progress gesture. `destroy` removes the DOM and listeners and is
+safe to call more than once. Wire geometry refreshes when a hidden container is
+shown and when viewport or node layout changes. Each mount owns its resize
+observer and disconnects it on destroy.
+
+`onChange(nextState)` receives a fresh graph snapshot after a completed node
+drag, accepted connection, or deletion. Panning, zooming, mounting, cancelled
+gestures, and invalid updates do not call it. The host owns persistence and can
+accept or reject the proposed edit by supplying a later state through
+`setState`.
+
+## Interaction
+
+- Drag a node with the primary pointer. Pointer capture keeps coordinates stable
+  when the pointer leaves the viewport, including while zoomed. Press Escape to
+  cancel the current node or pan gesture.
+- Drag from either port to the opposite direction. The view normalizes the
+  orientation to output-to-input, previews the wire, rejects same-direction and
+  duplicate connections, and reports accepted wires through `onChange`.
+  Keyboard users can focus a port and press Enter, focus the other port, and
+  press Enter again.
+- Click a node or connection to select it. Delete/Backspace or the toolbar's
+  Delete selection button removes the selection; deleting a node also removes
+  its incident connections.
+- Drag empty space to pan. The wheel zooms around the pointer; the toolbar has
+  zoom in, zoom out, and reset controls. These view changes are local and do
+  not alter graph coordinates or call `onChange`.
+- Tab can reveal distant nodes through native viewport scrolling. Wires, pointer
+  coordinates, and wheel zoom account for that scroll as well as pan and zoom.
+  Starting a pan, node drag, or wheel zoom folds the native scroll offset into
+  the local view without moving the visible scene. Dragging follows each pointer
+  delta and wheel zoom holds the point under the pointer even when moving or
+  shrinking distant content reduces the scrollable area. This also works while
+  zoomed. Escape restores the position from the start of a node or pan gesture.
+- Run calls `onRun([selectedNodeId])` for a selected node, or
+  `onRun(allNodeIds)` with no node selected. It is the only execution callback;
+  editing and view changes never run the graph.
+
+Visible labels and status messages use `textContent`. Nodes, ports, connections,
+the canvas workspace, Run, zoom controls, and deletion have accessible names or
+keyboard paths. The component does not implement focus-visible styling for
+every host theme; consumers may extend the supplied CSS.
+
+The canvas is a generic editor. It does not define node semantics, evaluate
+edges, save workspaces, or guarantee that an `onRun` request was accepted or
+completed. Hosts remain responsible for those boundaries and for reporting
+durability and execution results.
+
+Run the real browser checks from the repository root with:
+
+```text
+node --test tests/browser/test_canvas.mjs
+```
+
+The check uses an ephemeral loopback server and a real headless Chromium
+boundary. If Chromium is not installed, set `PLAINA_BROWSER` to its executable;
+a missing browser is a missing prerequisite for this acceptance check.
