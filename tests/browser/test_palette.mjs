@@ -77,6 +77,11 @@ async function until(check, message) {
   throw new Error(message);
 }
 
+function hasExited(child) {
+  // Node reports signal termination separately and leaves exitCode null.
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
 async function executable() {
   if (process.env.PLAINA_BROWSER) {
     await access(process.env.PLAINA_BROWSER);
@@ -153,13 +158,20 @@ after(async () => {
       await cdp.call('Browser.close').catch(error => {
         if (!/connection closed/i.test(error.message)) throw error;
       });
-      await until(() => browser.exitCode !== null, 'Headless browser did not exit.');
+      await until(() => hasExited(browser), 'Headless browser did not exit.');
       await browserExited;
-    } else if (browser && browser.exitCode === null) {
+    } else if (browser && !hasExited(browser)) {
       browser.kill();
       await browserExited;
     }
   } finally {
+    // A failed graceful shutdown must still release the owned process before
+    // removing its profile. The original shutdown error continues to fail the hook.
+    if (browser && !hasExited(browser)) {
+      browser.kill();
+      await until(() => hasExited(browser), 'Owned headless browser did not stop.');
+      await browserExited;
+    }
     if (server) await new Promise(resolve => server.close(resolve));
     if (profile) {
       assert.equal(dirname(profile), scratchRoot, 'Only remove the owned temporary browser profile.');
@@ -169,6 +181,36 @@ after(async () => {
   assert.deepEqual(browserErrors, [], 'No uncaught browser exceptions');
   assert.deepEqual(unexpectedRequests, [], 'Palette interactions request only the fixture and declared assets');
 });
+
+for (const termination of ['normal', 'signal']) {
+  test(`shutdown recognizes a real child exiting by ${termination}`, async () => {
+    const child = spawn(process.execPath, ['-e',
+      "process.stdin.resume(); process.stdin.on('end', () => process.exit(0));"], {
+      windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    const exited = once(child, 'exit');
+    try {
+      await once(child, 'spawn');
+      assert.equal(hasExited(child), false, 'A live child must not satisfy shutdown');
+      if (termination === 'signal') {
+        assert.equal(child.kill('SIGTERM'), true);
+      } else {
+        // Closing stdin lets the child choose an ordinary exit, independently of
+        // the signal path. Its handler is installed before EOF is delivered.
+        child.stdin.end();
+      }
+      await until(() => child.exitCode !== null || child.signalCode !== null,
+        'Native child did not exit.');
+      await exited;
+      assert.equal(hasExited(child), true, 'An observed exit must satisfy shutdown');
+      assert.equal(child.exitCode, termination === 'normal' ? 0 : null);
+      assert.equal(child.signalCode, termination === 'signal' ? 'SIGTERM' : null);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await exited;
+    }
+  });
+}
 
 beforeEach(async () => {
   await cdp.call('Page.navigate', { url: `${origin}/` });

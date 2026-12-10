@@ -77,6 +77,7 @@ class Runtime:
                 "artifact_sha256": _installed_artifact(),
                 "operations": list(_LOCAL_OPS + (_FILE_OPS if self.sources is not None else ())),
                 "capabilities": {"repeat": True, "child_slots": True,
+                    "graph_edits": ["add", "connect", "disconnect", "route", "unroute", "adopt"],
                     "immutable_files": self.sources is not None,
                     **dict.fromkeys(("delete_retained_artifacts", "clear_draft", "streams", "steer",
                         "effects", "durable_work", "work_wake", "interrupt_and_resume",
@@ -420,8 +421,18 @@ class Runtime:
                 graph["children"].append(child)
             elif kind == "connect":
                 graph["bindings"].append(edit["binding"])
+            elif kind == "disconnect":
+                if edit["binding"] not in graph["bindings"]:
+                    raise ApiError("missing_reference", "Cannot disconnect a missing binding", [ref])
+                graph["bindings"].remove(edit["binding"])
             elif kind == "route":
                 graph["actions"].append(edit["route"])
+            elif kind == "unroute":
+                route = next((route for route in graph["actions"]
+                              if route["edge"] == edit["edge"]), None)
+                if route is None:
+                    raise ApiError("missing_reference", "Cannot remove a missing action edge", [ref])
+                graph["actions"].remove(route)
             else:
                 if edit["child"] not in by_key:
                     raise ApiError("missing_reference", "Cannot adopt a missing child")
