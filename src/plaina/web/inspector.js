@@ -36,10 +36,26 @@ function equalJSON(a, b) {
 
 function hasDuplicateInputNames(text) {
   const scopes = [];
-  // Consume whole strings, including escapes, so their punctuation is never structure.
+  // Advance through each quoted span once, even if unfinished. Retrying a whole-
+  // string regex at escaped quotes makes ordinary incomplete drafts quadratic.
   // JSON.parse remains the syntax authority; this scan only observes object names.
-  for (const [token] of text.matchAll(/"(?:[^"\\]|\\[\s\S])*"|[{}\[\],]/g)) {
-    if (token === '{') {
+  for (let offset = 0; offset < text.length; offset++) {
+    const token = text[offset];
+    if (token === '"') {
+      const start = offset;
+      for (offset++; offset < text.length; offset++) {
+        if (text[offset] === '\\') offset++;
+        else if (text[offset] === '"') break;
+      }
+      if (offset >= text.length) return false; // JSON.parse rejects the unfinished string.
+      const scope = scopes.at(-1);
+      if (scope?.needsName) {
+        const name = JSON.parse(text.slice(start, offset + 1));
+        if (scope.names.has(name)) return true;
+        scope.names.add(name);
+        scope.needsName = false;
+      }
+    } else if (token === '{') {
       scopes.push({names: new Set(), needsName: true});
     } else if (token === '[') {
       scopes.push(null);
@@ -49,11 +65,6 @@ function hasDuplicateInputNames(text) {
       const scope = scopes.at(-1);
       if (scope && token === ',') {
         scope.needsName = true;
-      } else if (scope?.needsName && token.startsWith('"')) {
-        const name = JSON.parse(token);
-        if (scope.names.has(name)) return true;
-        scope.names.add(name);
-        scope.needsName = false;
       }
     }
   }

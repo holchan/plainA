@@ -236,6 +236,49 @@ async function draftState() {
 
 const duplicateError = 'Duplicate property names are not allowed in the same JSON object. Rename or remove repeated names, or use Reset draft.';
 
+test('escape-heavy unfinished strings retain native editing without blocking validation', async t => {
+  const requests = [...networkRequests];
+  // Capture and bubble observers bracket the real component input listener, excluding
+  // CDP transport, text insertion and layout time from the synchronous validation cost.
+  await cdp.evaluate(`window.validationTimes = []; window.inputStarted = 0;
+    document.addEventListener('input', event => {
+      if (event.target === inputs) inputStarted = performance.now();
+    }, true);
+    document.addEventListener('input', event => {
+      if (event.target === inputs) validationTimes.push(performance.now() - inputStarted);
+    });`);
+  await edit(labelSelector, 'Unfinished draft');
+  const invalidError = 'Invalid JSON. Use double-quoted keys and values, without trailing commas.';
+  for (const pairs of [16_000, 32_000, 32_000]) {
+    const raw = '{"text":"' + String.raw`\"`.repeat(pairs);
+    await edit(inputsSelector, raw);
+    assert.deepEqual(await draftState(), {label: 'Unfinished draft', inputs: raw,
+      invalid: 'true', error: invalidError, status: '', calls: 0, runs: 0});
+    await cdp.evaluate('view.setState(JSON.parse(original))');
+    assert.equal(await cdp.evaluate('inputs.value'), raw);
+  }
+  const durations = await cdp.evaluate('validationTimes');
+  t.diagnostic(`Chromium synchronous input validation (ms): ${durations.join(', ')}`);
+  assert.equal(durations.length, 3, 'Each CDP insertion must drive the native input listener.');
+  // A broad stall guard, not a latency SLA: the rejected regex candidate takes
+  // approximately two seconds per 64,009-character unfinished draft.
+  assert.ok(durations.every(ms => ms < 1_000), `Input validation blocked: ${durations.join(', ')} ms`);
+  await key('Tab');
+  await key('Enter');
+  assert.equal(await cdp.evaluate('document.activeElement === inputs && changes.length === 0'), true);
+  // Complete the same escape-heavy string using native input at the retained cursor.
+  await cdp.call('Input.insertText', {text: '"}'});
+  assert.equal(await cdp.evaluate(`inputs.getAttribute('aria-invalid')`), 'false');
+  await click('button[type="submit"]');
+  assert.deepEqual(await cdp.evaluate('changes'), [{id: 'text-1', label: 'Unfinished draft',
+    inputs: {text: '"'.repeat(32_000)}, x: 25, ports: [{id: 'text', direction: 'in'}]}]);
+  await click(resetSelector);
+  assert.deepEqual(await draftState(), {label: 'Summarize notes', inputs: acceptedInputsText,
+    invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+  assert.equal(await cdp.evaluate('JSON.stringify(host) === original && Object.isFrozen(host.node.inputs)'), true);
+  assert.deepEqual(networkRequests, requests, 'Unfinished-string recovery performs no network operation.');
+});
+
 test('duplicate decoded names retain exact drafts and refuse pointer and keyboard Apply without effects', async () => {
   // Literal source documents are essential: constructing objects first would erase duplicates.
   const documents = [

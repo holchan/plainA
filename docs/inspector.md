@@ -113,7 +113,8 @@ Chrome/Edge locations. Set `PLAINA_INSPECTOR_ASSETS` to an explicit `plaina/web`
 directory to exercise installed assets; missing files fail without source fallback.
 
 Checks cover valid proposals, invalid JSON, duplicate decoded names and overflowing
-numbers, caller immutability, unchanged and echoed update stability, changed selection and empty
+numbers, synchronous validation stalls on escape-heavy unfinished strings, caller
+immutability, unchanged and echoed update stability, changed selection and empty
 selection, reset after invalid edits, host updates and callback failure, literal
 malicious text, separate instances and detached-control teardown. Host selection
 wiring, durable workspace writes, definition validation,
