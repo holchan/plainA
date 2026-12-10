@@ -393,15 +393,40 @@ def execute_list(context, inputs):
     return _execute(context, inputs, "list")
 
 
+def execute_export(context, inputs):
+    """Read retained text captures and return a complete canonical base64 ZIP."""
+    return _execute(context, inputs, "export")
+
+
+def _export_input_type():
+    return {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
+            "properties": {"kind": {"const": "json"}, "value": {
+                "type": "array", "maxItems": Limits().entries, "items": {
+                    "type": "object", "required": ["name", "capture"], "additionalProperties": False,
+                    "properties": {"name": {"type": "string", "minLength": 1}, "capture": {
+                        "type": "object", "required": ["workspace", "object"], "additionalProperties": False,
+                        "properties": {"workspace": {"type": "string", "minLength": 1},
+                                       "object": {"type": "string", "minLength": 1}}}}}}}}
+
+
 def _execute(context, inputs, operation):
-    from plaina.api import ApiError
+    from plaina.api import ApiError, validate_schema
 
     try:
-        archive = read_archive(context.runtime, inputs["archive"]["value"]["value"])
-        if operation == "text":
-            value = {"kind": "text", "value": decode_text(archive, inputs["member"]["value"]["value"])}
+        if operation == "export":
+            request = inputs["selections"]["value"]
+            # Validate every selection and Ref before export_archive reads any
+            # retained bytes. The helper preflights all paths and collisions.
+            validate_schema(_export_input_type(), request, "invalid_selection")
+            archive = export_archive(context.runtime, [(item["name"], item["capture"])
+                                                       for item in request["value"]])
+            value = {"kind": "text", "value": base64.b64encode(archive.data).decode("ascii")}
         else:
-            value = {"kind": "json", "value": list(list_members(archive))}
+            archive = read_archive(context.runtime, inputs["archive"]["value"]["value"])
+            if operation == "text":
+                value = {"kind": "text", "value": decode_text(archive, inputs["member"]["value"]["value"])}
+            else:
+                value = {"kind": "json", "value": list(list_members(archive))}
         return {"value": {"value": value, "sources": list(archive.sources)}}
     except ArchiveError as exc:
         code = exc.code
@@ -414,8 +439,8 @@ def _execute(context, inputs, operation):
 
 def archive_definition(code, operation="text"):
     """Declare an inspectable read leaf using caller-captured source/artifact pins."""
-    if operation not in {"text", "list"}:
-        raise ArchiveError("unsupported_operation", "Archive leaf supports text or list")
+    if operation not in {"text", "list", "export"}:
+        raise ArchiveError("unsupported_operation", "Archive leaf supports text, list or export")
     if code["entrypoint"] != "execute_" + operation:
         raise ArchiveError("invalid_declaration", "Code entrypoint differs from archive operation")
     ref_type = {"type": "object", "required": ["workspace", "object"], "additionalProperties": False,
@@ -429,11 +454,16 @@ def archive_definition(code, operation="text"):
     text_type = value_type("text", {"type": "string"})
     ports = [{"id": "archive", "direction": "in", "mode": "value", "cardinality": "one",
               "type": value_type("capture", ref_type)}]
+    if operation == "export":
+        ports = [{"id": "run", "direction": "in", "mode": "action", "cardinality": "one",
+                  "type": {"type": "null"}},
+                 {"id": "selections", "direction": "in", "mode": "value", "cardinality": "one",
+                  "type": _export_input_type()}]
     if operation == "text":
         ports.append({"id": "member", "direction": "in", "mode": "value", "cardinality": "one",
                       "type": text_type})
     ports.append({"id": "value", "direction": "out", "mode": "value", "cardinality": "one",
-                  "type": text_type if operation == "text" else value_type("json", {"type": "array"})})
+                  "type": value_type("json", {"type": "array"}) if operation == "list" else text_type})
     return {"ports": ports, "defaults": {}, "execution": {"behavior": "read", "effects": ["local_read"]},
             "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
             "implementation": {"kind": "python", "code": dict(code)}}
