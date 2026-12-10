@@ -130,8 +130,12 @@ the plan blindly. The helper stores no durable continuation or scheduling state.
 
 ## Use the planner as a node
 
-`definition(code)` declares the pure planner with one JSON `request` value input
-and JSON `plan` value output, no effects and empty declared state.
+`definition(code)` declares the pure planner with a `run` action input (one null
+occurrence), one JSON `request` value input and JSON `plan` value output, no
+effects and empty declared state. Current-value evaluation remains available.
+Only an explicit `execution.submit` targeting `run` retains an execution, its
+resolved request Observation, captured code/topology and plan output. Publication,
+placement, connection and evaluation create no executions or claims.
 `execute(context, inputs)` uses the leaf ABI and never accesses context.
 The input is an Observation whose JSON value contains `items`, `now`,
 `aging_seconds`, `max_items`, `action` and `batch_size`. Each item explicitly
@@ -146,6 +150,91 @@ entrypoint `execute`. Use existing `file.reference`/`source.capture`,
 `definition.put`, `graph.edit` and `evaluate` operations; the runtime validates
 bindings. Changing a declaration or planning inputs does not release work.
 
+Previously persisted declarations retain their original ports and topology. A
+value-only planner does not gain `run` when this factory changes. Publish a new
+declaration and deliberately place or adopt it through a revision-checked graph
+edit if explicit capture is wanted; no migration or automatic adoption occurs.
+
+### Capture, read and reopen
+
+Run this example once in a directory with no existing `queue-planning` workspace,
+using an installed wheel. It captures the actual installed source and saves one
+planning decision without invoking a claim adapter or downstream node:
+
+```python
+import hashlib
+from pathlib import Path
+
+from plaina import queue_policy
+from plaina.runtime import open_workspace
+
+
+def accepted(runtime, identity, operation, args):
+    receipt = runtime.invoke({"id": identity, "op": operation, "args": args})
+    assert receipt["error"] is None, receipt
+    return receipt
+
+
+with open_workspace("queue-planning") as runtime:
+    root = accepted(runtime, "page", "composition.create", {"name": "Queue plans"})["refs"]["composition"]
+    source = Path(queue_policy.__file__)
+    file = accepted(runtime, "source", "file.reference", {
+        "owner": root, "path": str(source)})["refs"]["file"]
+    capture = accepted(runtime, "capture", "source.capture", {"file": file})["refs"]["capture"]
+    body = queue_policy.definition({"source": capture,
+        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "artifact_sha256": runtime.describe()["artifact_sha256"]})
+    ref = accepted(runtime, "definition", "definition.put", {"body": body})["refs"]["definition"]
+    request = {"items": [
+        {"id": "ordinary", "priority": 0, "queued_at": 0, "sequence": 0, "eligible": True},
+        {"id": "urgent", "priority": 1, "queued_at": 30, "sequence": 1, "eligible": True}],
+        "now": 30, "aging_seconds": 30, "max_items": 10, "action": "batch", "batch_size": 2}
+    node = accepted(runtime, "place", "graph.edit", {"composition": root,
+        "expected_revision": runtime.inspect(root)["body"]["graph_revision"],
+        "edits": [{"kind": "add", "child": {"key": "planner",
+            "definition": {"ref": ref, "revision": runtime.inspect(ref)["revision"]},
+            "settings": {"request": {"kind": "json", "value": request}}}}]})["refs"]["planner"]
+    assert runtime.evaluate({"node": node, "port": "plan"})["value"]["value"] == ["ordinary", "urgent"]
+    command = {"id": "plan-1", "op": "execution.submit", "args": {
+        "target": {"node": node, "port": "run"},
+        "expected_definition": runtime.inspect(node)["body"]["definition"]["revision"],
+        "inputs": {}, "parent": None}}
+    receipt = runtime.invoke(command)
+    assert receipt["error"] is None, receipt
+    execution = receipt["refs"]["execution"]
+    assert runtime.inspect(execution)["body"]["status"] == "succeeded"
+    read = {"kind": "execution_output", "execution": execution, "port": "plan"}
+    original = runtime.read(read)
+    assert original["value"]["value"] == ["ordinary", "urgent"]
+
+with open_workspace("queue-planning") as runtime:
+    assert runtime.read(read) == original  # Saved output never recomputes.
+    assert runtime.invoke(command) == receipt  # Same command, no new execution.
+    assert runtime.inspect(execution)["body"]["inputs"]["request"]["value"]["value"] == request
+```
+
+For a later decision, resolve a corrected request and submit a new command ID.
+The public graph editor supports add/connect/adopt, not in-place settings
+replacement: for example, add an ordinary JSON decoder with corrected request
+text in its input setting and connect its object output to `request`, overriding
+the planner's fallback setting. Binding schemas must match structurally; narrow
+the decoder's generic JSON output to the planner's object envelope. Current
+evaluation observes that binding immediately; an explicit later occurrence saves
+the new request and its source observations. The earlier execution's request,
+plan, source binding and receipt remain unchanged after edits and reopening.
+
+A saved plan is historical selection evidence. It is not queue admission, a
+claim, a lease or permission to dispatch or retry an unknown release. Recheck the
+raw queue's current conditions at the actual claim boundary. Reading or replaying
+a planning command never releases its saved IDs.
+
+Duplicate IDs (including ineligible items), future enqueue times, invalid rational
+denominators and exceeded item/selection bounds fail visibly. A failed execution
+has an error and no plan output; an accepted submission receipt alone is not a
+successful plan. Correct the input and submit a distinct occurrence. There is no
+automatic retry or success-shaped empty fallback; an empty eligible snapshot is
+a valid empty plan.
+
 The planner declaration does not install a release graph. Connect the plan to
 the raw queue's explicit local-commit claim leaf to perform claims through nodes.
 An installed planner/queue graph is not provided by this module.
@@ -155,19 +244,25 @@ plan later; this creates no controller or unbounded drain.
 
 ## Run the focused checks
 
-From a source checkout containing the public `plaina.api` module, with Python
-3.13 and pytest:
+From a source checkout with Python 3.13 and pytest, first install the candidate
+wheel into an isolated target and put that directory on `PYTHONPATH` as described
+in [development](development.md). Then run:
 
 ```powershell
-python -m pytest tests/test_queue_policy.py -q -o pythonpath=src
+python -B -m pytest tests/test_queue_policy.py -q -p no:cacheprovider
 ```
 
-The tests use independent literal ordering expectations, bounded iterators and an
-injected claim port. They cover adjacent priorities above float precision, exact
+The tests use independent literal ordering expectations, bounded iterators, an
+injected claim port and a real temporary FileStore/Runtime. They cover explicit
+capture, ordinary JSON consumption without submission, unchanged scratch effects,
+corrected requests, reopen/replay, retained value-only declarations and source
+digest refusal, as well as adjacent priorities above float precision, exact
 age boundaries, rational scores, deterministic ties, invalid clocks, eligibility,
 finite plans, late arrivals, complete receipt validation, identity mismatches,
 rejection and lost acknowledgements. The claim ports are simulated; these tests
-do not exercise durable queue storage or browser actions.
+do not exercise durable queue storage or browser actions. Run the Runtime tests
+against an installed wheel in an isolated target directory on `PYTHONPATH` (see
+[development](development.md)); source-only checks do not supply artifact identity.
 
 To run the example from that checkout:
 
