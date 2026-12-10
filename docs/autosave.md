@@ -142,13 +142,15 @@ From the checkout with Python 3.13+, the declared development dependencies,
 Node.js 22+ and Chromium installed:
 
 ```powershell
-$env:PLAINA_AUTOSAVE_PYTHON = (Resolve-Path .venv/Scripts/python.exe).Path
 node --test tests/browser/test_autosave.mjs
 python -m pytest tests/test_view_state.py tests/test_serialization.py -q
 ```
 
-For a shared dependency environment, set `PLAINA_AUTOSAVE_PYTHON` to its supplied
-interpreter. The browser suite builds a wheel in a temporary source copy,
+The browser suite uses `python` from `PATH` on Windows and `python3` elsewhere;
+it does not require a checkout-local `.venv`. To select a virtual or shared
+dependency environment, set `PLAINA_AUTOSAVE_PYTHON` to its supplied interpreter.
+An explicit selection is authoritative; a missing interpreter or dependency fails
+the suite. The browser suite builds a wheel in a temporary source copy,
 installs it with `--target` into private scratch storage, compares the installed
 JS/CSS bytes, removes the build source, and serves only the installed assets.
 It never installs into the shared environment. Windows scratch stays under

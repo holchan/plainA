@@ -10,7 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const python = process.env.PLAINA_AUTOSAVE_PYTHON || join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+// Verification checkouts need no local environment; use the caller's interpreter.
+const python = process.env.PLAINA_AUTOSAVE_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
 const run = promisify(execFile);
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 let scratch, target, server, browser, profile, cdp, origin, browserExited;
