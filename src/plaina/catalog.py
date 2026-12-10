@@ -6,12 +6,26 @@ from plaina.api import (ApiError, check_schema, decode, detached, encode, plain,
 
 MAX_REQUEST_BYTES = 65536
 _QUERY_FIELDS = frozenset(("text", "implementation_kind", "behavior", "effect",
-                           "direction", "mode", "cardinality", "port_type", "offset", "limit"))
+                           "port_id", "direction", "mode", "cardinality", "port_type", "offset", "limit"))
+
+
+def _validate_port_id(port_id):
+    if port_id is None:
+        return
+    if type(port_id) is not str or not port_id:
+        raise ApiError("invalid_selection", "Port ID must be a nonempty string or None")
+    try:
+        encode(port_id)
+    except ApiError as error:
+        if error.error["code"] != "invalid_utf8":
+            raise
+        raise ApiError("invalid_selection", "Port ID must be strict Unicode") from None
 
 
 def _query_parameters(text="", *, implementation_kind=None, behavior=None, effect=None,
-                      direction=None, mode=None, cardinality=None, port_type=None,
+                      port_id=None, direction=None, mode=None, cardinality=None, port_type=None,
                       offset=0, limit=100):
+    _validate_port_id(port_id)
     if type(text) is not str:
         raise ApiError("invalid_selection", "Search text must be a string")
     for name, value in (("implementation_kind", implementation_kind),
@@ -71,7 +85,7 @@ class DefinitionCatalog:
                     "body": row["body"], "cursor": self.workspace.cursor(connection)}
 
     def query(self, text="", *, implementation_kind=None, behavior=None, effect=None,
-              direction=None, mode=None, cardinality=None, port_type=None,
+              port_id=None, direction=None, mode=None, cardinality=None, port_type=None,
               offset=0, limit=100):
         """Search declaration metadata, combining supplied filters with AND.
 
@@ -80,7 +94,7 @@ class DefinitionCatalog:
         """
         needle, encoded_type = _query_parameters(
             text, implementation_kind=implementation_kind, behavior=behavior, effect=effect,
-            direction=direction, mode=mode, cardinality=cardinality, port_type=port_type,
+            port_id=port_id, direction=direction, mode=mode, cardinality=cardinality, port_type=port_type,
             offset=offset, limit=limit)
         entries = []
         total = 0
@@ -95,8 +109,9 @@ class DefinitionCatalog:
                         or behavior is not None and behavior != execution["behavior"]
                         or effect is not None and effect not in execution["effects"]):
                     continue
-                if any(value is not None for value in (direction, mode, cardinality, port_type)):
-                    if not any((direction is None or port["direction"] == direction)
+                if any(value is not None for value in (port_id, direction, mode, cardinality, port_type)):
+                    if not any((port_id is None or port["id"] == port_id)
+                               and (direction is None or port["direction"] == direction)
                                and (mode is None or port["mode"] == mode)
                                and (cardinality is None or port["cardinality"] == cardinality)
                                and (encoded_type is None or encode(port["type"]) == encoded_type)
@@ -148,6 +163,12 @@ def execute_query(context, inputs):
     if type(inputs) is not dict or set(inputs) != {"request"}:
         raise ApiError("invalid_selection", "Catalog query requires one request input")
     observation = inputs["request"]
+    # Check the additive selector before the generic codec can reject its type
+    # or Unicode with a less specific error. All other observation checks remain.
+    if type(observation) is dict and type(observation.get("value")) is dict:
+        request = observation["value"].get("value")
+        if type(request) is dict and "port_id" in request:
+            _validate_port_id(request["port_id"])
     validate_record("Observation", observation, "invalid_selection")
     tagged = observation["value"]
     if len(encode(tagged)) > MAX_REQUEST_BYTES:

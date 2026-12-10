@@ -26,7 +26,7 @@ is a separate runtime operation with its documented recovery behavior.
 ## Query results
 
 `query(text="", *, implementation_kind=None, behavior=None, effect=None,
-direction=None, mode=None, cardinality=None, port_type=None, offset=0, limit=100)` returns:
+port_id=None, direction=None, mode=None, cardinality=None, port_type=None, offset=0, limit=100)` returns:
 
 | Field | Meaning |
 | --- | --- |
@@ -74,6 +74,20 @@ the exact declared shape. Omitting it or passing `None` leaves cardinality
 unrestricted. Other values, including booleans, containers and string subclasses,
 raise sanitized `invalid_selection` before workspace access.
 
+`port_id` selects a literal declared port ID, case-sensitively. For example,
+`catalog.query("run")` can find `run`, `Run`, `rerun` or an entrypoint containing
+that substring; `catalog.query(port_id="run")` requires a port declared exactly
+`run`. `catalog.query("publish", port_id="run", mode="action")` additionally
+requires matching search metadata and an action port named `run`. Unicode,
+punctuation and whitespace are preserved: `port_id="résumé/東京.*?"` has no
+pattern syntax, and `port_id=" run "` does not select `run`. Unicode is not
+normalized. Unknown valid IDs return an empty page. Omitted or `None` IDs leave
+names unrestricted. Only nonempty built-in strict-Unicode strings are accepted;
+empty strings, booleans, containers, string subclasses and invalid Unicode raise
+sanitized `invalid_selection` before workspace access. The existing codec byte
+limit applies to direct IDs (`size_limit`); node requests also have the complete
+request limit described below.
+
 Port filters must all match the **same port**. Inside the open-workspace block:
 
 ```python
@@ -85,7 +99,7 @@ single = catalog.query(direction="in", mode="value",
 
 The first query finds a declared many string input; the second finds a single
 string input. A definition with a single string input and a many JSON input does
-not match the first query. Direction, mode, cardinality and schema must agree on
+not match the first query. ID, direction, mode, cardinality and schema must agree on
 one port. Results still include every port's complete declaration. Neither Python
 implementation kind nor runtime values determine cardinality. Current publication
 validation rejects many outputs and requires single action occurrences; discovery
@@ -144,26 +158,28 @@ entrypoint to `execute_query`; it does not publish or place anything.
 For example, the request Value is:
 
 ```json
-{"kind":"json","value":{"behavior":"pure","direction":"in","mode":"value","cardinality":"many","limit":20}}
+{"kind":"json","value":{"port_id":"items","behavior":"pure","direction":"in","mode":"value","cardinality":"many","limit":20}}
 ```
 
 The retained entrypoint receives an Observation, so its Python ABI input is
 `{"request":{"value":<that Value>,"sources":[]}}`. Its output is
 `{"value":{"kind":"json","value":{"entries":[...],"total":3,"offset":0,"cursor":"..."}}}`.
-Only the ten documented query parameter names are admitted. An explicit
+Only the eleven documented query parameter names are admitted. An explicit
 `{"kind":"json","value":{}}` uses the direct API defaults. Null option values
 have the same meaning as `None` in the Python API; `text`, `offset` and `limit`
 still require their documented types. The complete tagged request is detached
 and limited to 65,536 canonical UTF-8 JSON bytes before accessing the workspace.
 The runtime's JSON depth and cumulative output byte budgets also apply.
 
-`cardinality` is an additive request field in newly published declarations.
+`port_id` and `cardinality` are additive request fields in newly published declarations.
 Previously persisted query declarations remain unchanged: they retain their
 original request schema and source capture. Publish a new declaration to admit
-the selector; no migration or new runtime command is needed. Empty requests and
-omitted or JSON `null` cardinality preserve the existing defaults. The same live
-pagination rules below apply to filtered queries; cardinality does not pin a
-snapshot or establish connection compatibility, implementation verification or
+the selectors, or explicitly adopt it on an existing instance through `graph.edit`;
+adoption preserves instance identity. An older declaration refuses fields absent
+from its retained schema until adoption. No automatic migration is performed.
+Empty requests and omitted or JSON `null` selectors preserve the existing defaults.
+The same live pagination rules below apply to filtered queries; neither selector pins a
+snapshot or establishes connection compatibility, implementation verification or
 delivery approval.
 
 This installed-package example retains and publishes both the query node and the
@@ -206,7 +222,7 @@ with open_workspace("workspace") as runtime:
         "edits": [
             {"kind": "add", "child": {"key": "query", "definition": query,
                 "settings": {"request": {"kind": "json", "value": {
-                    "implementation_kind": "python", "limit": 20}}}}},
+                    "implementation_kind": "python", "port_id": "run", "limit": 20}}}}},
             {"kind": "add", "child": {"key": "total", "definition": select,
                 "settings": {"path": {"kind": "json", "value": ["total"]}}}},
             {"kind": "connect", "binding": {

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plaina.api import ApiError, DefinitionRef
+from plaina.api import ApiError, DefinitionRef, MAX_BYTES
 from plaina import catalog as catalog_module, node_library
 from plaina.catalog import DefinitionCatalog, catalog_definition, execute_query
 from plaina.runtime import open_workspace
@@ -21,6 +21,32 @@ from test_runtime import (EMPTY_STATE, JSON, TEXT, add, binding, command, edit, 
 
 class StringSelection(str):
     pass
+
+
+@pytest.mark.parametrize("value,code", [
+    ("", "invalid_selection"), (True, "invalid_selection"), (False, "invalid_selection"),
+    (1, "invalid_selection"), (1.5, "invalid_selection"), ([], "invalid_selection"),
+    ({"private-marker": 1}, "invalid_selection"), (("run",), "invalid_selection"),
+    ({"run"}, "invalid_selection"), (b"run", "invalid_selection"),
+    (StringSelection("run"), "invalid_selection"),
+    ("private-marker\ud800", "invalid_selection"), ("\udfff", "invalid_selection"),
+    pytest.param("é" * (MAX_BYTES // 2), "size_limit", id="codec-size-bound"),
+])
+def test_invalid_port_id_is_sanitized_before_workspace_or_query_access(value, code, monkeypatch):
+    with pytest.raises(ApiError) as failure:
+        DefinitionCatalog(None).query(port_id=value)
+    assert failure.value.error["code"] == code
+    assert "private-marker" not in json.dumps(failure.value.error)
+
+    def forbidden_query(*args, **kwargs):
+        pytest.fail("Malformed port ID reached DefinitionCatalog.query")
+
+    monkeypatch.setattr(DefinitionCatalog, "query", forbidden_query)
+    with pytest.raises(ApiError) as failure:
+        execute_query(SimpleNamespace(), {"request": {"value": {
+            "kind": "json", "value": {"port_id": value}}, "sources": []}})
+    assert failure.value.error["code"] == code
+    assert "private-marker" not in json.dumps(failure.value.error)
 
 
 @pytest.mark.parametrize("value", [
@@ -42,6 +68,8 @@ def persist_leaf(runtime, owner, path, name="render_text", *, behavior="pure", e
               f"Path({str(path / 'imported')!r}).write_text('imported')\n"
               f"def {name}(context, inputs):\n"
               f"    Path({str(path / 'executed')!r}).write_text('executed')\n"
+              + (f"    Path({str(path / 'committed')!r}).write_text('committed')\n"
+                 if "local_commit" in effects else "") +
               f"    return {{'result': {{'kind': 'text', 'value': 'observed'}}}}\n")
     file = command(runtime, "file.create", {"owner": owner, "relative_path": name + ".py",
         "content": source, "encoding": "utf-8", "immutable": True})["refs"]["file"]
@@ -104,6 +132,7 @@ def test_persisted_definitions_are_inspectable_after_reopen_without_loading_code
         assert runtime.inspect(receipt["refs"]["execution"])["body"]["status"] == "succeeded"
         assert (tmp_path / "imported").read_text() == "imported"
         assert (tmp_path / "executed").read_text() == "executed"
+        assert (tmp_path / "committed").read_text() == "committed"
 
 
 def test_filters_preserve_effects_and_require_one_port_to_match_all_constraints(tmp_path):
@@ -284,6 +313,128 @@ def canonical_page(database, entries, *, total=None, offset=0):
 def assert_no_discovered_effects(path):
     assert not (path / "imported").exists()
     assert not (path / "executed").exists()
+    assert not (path / "committed").exists()
+
+
+def test_exact_port_ids_match_complete_published_entries_and_one_port_shape(tmp_path):
+    with open_workspace(tmp_path) as runtime:
+        root = page(runtime)
+        catalog = DefinitionCatalog(runtime.workspace)
+        entries = {}
+        declarations = {}
+        shapes = {
+            "action": [port("run", "in", action=True), port("result")],
+            "value": [port("run", "in", many=True), port("Run"), port("rerun"),
+                      port("résumé/東京.*?"), port(" run "), port("e\u0301")],
+            "split": [port("run"), port("items", "in", many=True)],
+            "rerun_metadata": [port("rerun"), port("Run")],
+        }
+        for key, ports in shapes.items():
+            behavior = "explicit" if key == "action" else "pure"
+            effects = ["local_commit"] if key == "action" else []
+            ref, body = persist_leaf(runtime, root, tmp_path, "exact_" + key,
+                declared_ports=ports, behavior=behavior, effects=effects)
+            declarations[key] = (ref, deepcopy(body))
+            entries[key] = {"definition": ref, "label": "exact_" + key,
+                "label_source": "python_entrypoint", "implementation_kind": "python",
+                "ports": deepcopy(ports), "execution": {"behavior": behavior, "effects": effects},
+                "capabilities": None}
+
+        # A real composition exposes literal names without executing its child.
+        ports = [port("run", "in", many=True), port("Run"), port("rerun"),
+                 port("résumé/東京.*?")]
+        body = {"ports": ports, "defaults": {}, "state": deepcopy(EMPTY_STATE),
+            "execution": {"behavior": "pure", "effects": []},
+            "implementation": {"kind": "composition", "children": [{"key": "child",
+                "definition": declarations["value"][0], "settings": {}}],
+                "bindings": [], "actions": [], "exposed": {
+                    name: [{"source": {"child": "child", "port": name},
+                            "read": "current", "gate": None}]
+                    for name in ("run", "Run", "rerun", "résumé/東京.*?")}}}
+        ref = put(runtime, body)
+        declarations["composition"] = (ref, deepcopy(body))
+        entries["composition"] = {"definition": ref, "label": "composition",
+            "label_source": "implementation_kind", "implementation_kind": "composition",
+            "ports": deepcopy(ports), "execution": {"behavior": "pure", "effects": []},
+            "capabilities": None}
+
+        # Expected membership is enumerated, never derived from a port predicate.
+        cases = [
+            ({"port_id": "run"}, ["action", "value", "split", "composition"]),
+            ({"port_id": "Run"}, ["value", "rerun_metadata", "composition"]),
+            ({"port_id": "rerun"}, ["value", "rerun_metadata", "composition"]),
+            ({"port_id": "résumé/東京.*?"}, ["value", "composition"]),
+            ({"port_id": " run "}, ["value"]),
+            ({"port_id": "e\u0301"}, ["value"]),
+            ({"port_id": "é"}, []),
+            ({"port_id": "RUN"}, []),
+            ({"port_id": "r.*"}, []),
+            ({"port_id": "résumé/東京"}, []),
+            ({"port_id": "missing"}, []),
+            ({"port_id": "run", "mode": "action"}, ["action"]),
+            ({"port_id": "run", "direction": "in", "mode": "value",
+              "cardinality": "many", "port_type": TEXT}, ["value", "composition"]),
+            ({"port_id": "Run", "direction": "in", "cardinality": "many"}, []),
+            ({"port_id": "run", "direction": "out", "mode": "value",
+              "cardinality": "one", "port_type": TEXT}, ["split"]),
+            ({"port_id": "run", "implementation_kind": "composition",
+              "behavior": "pure"}, ["composition"]),
+            ({"port_id": "run", "implementation_kind": "python", "behavior": "explicit",
+              "effect": "local_commit", "direction": "in", "mode": "action",
+              "cardinality": "one", "port_type": {"type": "null"}}, ["action"]),
+            ({"port_id": "run", "text": "rerun_metadata"}, []),
+            ({"port_id": "run", "text": "EXACT_VALUE"}, ["value"]),
+        ]
+        ordered = sorted([entries[key] for key in ("action", "value", "split", "composition")],
+                         key=lambda entry: entry["definition"]["ref"]["object"])
+        for offset in range(5):
+            cases.append(({"port_id": "run", "offset": offset, "limit": 1}, None))
+        for filters, keys in cases:
+            expected = (ordered[filters["offset"]:filters["offset"] + 1] if keys is None else
+                        sorted([entries[key] for key in keys],
+                               key=lambda entry: entry["definition"]["ref"]["object"]))
+            before = records(runtime.workspace.database)
+            assert catalog.query(**filters) == canonical_page(runtime.workspace.database, expected,
+                total=4 if keys is None else len(expected), offset=filters.get("offset", 0))
+            for ref, declaration in declarations.values():
+                assert catalog.inspect(ref)["body"] == declaration
+            assert records(runtime.workspace.database) == before
+            assert_no_discovered_effects(tmp_path)
+
+        # Retain this candidate's actual module and use the existing JSON consumer.
+        code = retained_module(runtime, root, catalog_module)
+        query_definition = put(runtime, catalog_definition(code))
+        consumer_definition = put(runtime, node_library.node_definition(
+            retained_module(runtime, root, node_library), "select"))
+        host = runtime, root, code, query_definition, consumer_definition
+        for index, (filters, keys) in enumerate(cases):
+            if keys is None or filters == {"port_id": "run"}:
+                continue  # Newly published query/consumer also declare run.
+            # Queries for action run must exclude the two read/pure infrastructure leaves.
+            if filters == {"port_id": "run", "mode": "action"}:
+                filters = {**filters, "behavior": "explicit"}
+            expected = sorted([entries[key] for key in keys],
+                              key=lambda entry: entry["definition"]["ref"]["object"])
+            node, consumer = place_query(host, {"kind": "json", "value": filters}, str(index))
+            before = records(runtime.workspace.database)
+            answer = canonical_page(runtime.workspace.database, expected)
+            assert runtime.evaluate({"node": node, "port": "value"})["value"]["value"] == answer
+            assert runtime.evaluate({"node": consumer, "port": "value"})["value"]["value"] == answer
+            assert records(runtime.workspace.database) == before
+            assert before["executions"] == []
+            assert_no_discovered_effects(tmp_path)
+
+        ordered = sorted([entries["value"], entries["composition"]],
+                         key=lambda entry: entry["definition"]["ref"]["object"])
+        for offset in range(3):
+            node, consumer = place_query(host, {"kind": "json", "value": {
+                "port_id": "résumé/東京.*?", "offset": offset, "limit": 1}}, "bounded-" + str(offset))
+            before = records(runtime.workspace.database)
+            expected = canonical_page(runtime.workspace.database, ordered[offset:offset + 1],
+                                      total=2, offset=offset)
+            assert runtime.evaluate({"node": consumer, "port": "value"})["value"]["value"] == expected
+            assert records(runtime.workspace.database) == before
+            assert_no_discovered_effects(tmp_path)
 
 
 def test_cardinality_filters_real_leaves_and_compositions_on_the_same_port(query_host, tmp_path):
@@ -467,16 +618,19 @@ def test_composed_catalog_reads_exact_records_filters_unicode_and_bounded_pages(
     assert_no_discovered_effects(tmp_path)
 
 
-def test_query_occurrence_keeps_original_result_across_live_changes_reopen_and_replay(query_host, tmp_path):
+def test_query_occurrence_keeps_original_result_across_live_changes_reopen_and_replay(query_host, tmp_path,
+                                                                                   monkeypatch):
     runtime, root, _, definition, _ = query_host
     first, _ = persist_leaf(runtime, root, tmp_path, "retained_match")
     expected = [expected_leaf(first, "retained_match", "pure", [])]
     persist_leaf(runtime, root, tmp_path, "retained_match_single", declared_ports=[
         port("items", "in"), port("run", "in", action=True), port("result")])
-    request = {"kind": "json", "value": {"text": "retained_match", "cardinality": "many",
+    request = {"kind": "json", "value": {"text": "retained_match", "port_id": "items", "cardinality": "many",
                "direction": "in", "mode": "value", "port_type": deepcopy(TEXT)}}
+    original_request = deepcopy(request)
     query, consumer = place_query(query_host, request)
     request["value"]["cardinality"] = "one"
+    request["value"]["port_id"] = "run"
     request["value"]["port_type"].clear()
     database = runtime.workspace.database
     assert records(database)["executions"] == []
@@ -492,6 +646,7 @@ def test_query_occurrence_keeps_original_result_across_live_changes_reopen_and_r
     terminal = runtime.inspect(receipt["refs"]["execution"])["body"]
     assert terminal["status"] == "succeeded", terminal
     assert terminal["dispatch"] == "not_dispatched"
+    assert terminal["inputs"]["request"]["value"] == original_request
     original = saved(runtime, receipt)
     assert original["value"]["value"]["entries"] == expected
     assert original["value"]["value"]["total"] == 1
@@ -517,8 +672,15 @@ def test_query_occurrence_keeps_original_result_across_live_changes_reopen_and_r
     runtime.close()
     with open_workspace(tmp_path) as reopened:
         assert records(database) == before
-        assert saved(reopened, receipt) == original
-        assert reopened.invoke(accepted) == receipt
+
+        def forbidden_leaf(*args, **kwargs):
+            pytest.fail("Reading saved output or replaying a command invoked a leaf")
+
+        with monkeypatch.context() as replay:
+            replay.setattr(reopened, "_leaf", forbidden_leaf)
+            assert saved(reopened, receipt) == original
+            assert reopened.inspect(receipt["refs"]["execution"])["body"] == terminal
+            assert reopened.invoke(accepted) == receipt
         assert reopened.evaluate({"node": consumer, "port": "value"})["value"]["value"] == canonical_page(database, expected)
         assert records(database) == before
         assert len(before["executions"]) == 1
@@ -585,13 +747,14 @@ def test_complete_request_validation_precedes_workspace_access(value, code):
 
 def test_leaf_detaches_request_before_observing_workspace(query_host):
     runtime, _, _, _, _ = query_host
-    request = {"text": "no matching definition", "port_type": {"type": "null"},
+    request = {"text": "no matching definition", "port_id": "run", "port_type": {"type": "null"},
                "cardinality": "many"}
 
     class WorkspaceBoundary:
         @property
         def workspace(self):
             request["text"] = ""
+            request["port_id"] = ""
             request["cardinality"] = "invalid"
             request["port_type"]["format"] = "unsupported"
             return runtime.workspace
@@ -620,10 +783,26 @@ def test_malformed_cardinality_never_reaches_query_boundary(query_host, monkeypa
     assert records(runtime.workspace.database) == before
 
 
-def test_failed_cardinality_occurrence_remains_evidence_after_correction(query_host, tmp_path):
+@pytest.mark.parametrize("field,corrected_value", [("cardinality", "many"), ("port_id", "missing")])
+def test_failed_selection_occurrence_remains_evidence_after_correction(query_host, tmp_path,
+                                                                     field, corrected_value, monkeypatch):
     runtime, _, _, definition, _ = query_host
-    request = {"kind": "json", "value": {"cardinality": "private-marker"}}
+    code = runtime.inspect(definition["ref"])["body"]["implementation"]["code"]
+    query_class = runtime._leaf(code).__globals__["DefinitionCatalog"]
+    original_query = query_class.query
+    calls = []
+
+    def observed_query(catalog, *args, **kwargs):
+        calls.append(deepcopy(kwargs))
+        return original_query(catalog, *args, **kwargs)
+
+    monkeypatch.setattr(query_class, "query", observed_query)
+    request = {"kind": "json", "value": {field: "private-marker" if field == "cardinality" else ""}}
     node, _ = place_query(query_host, request)
+    before = records(runtime.workspace.database)
+    assert runtime.evaluate({"node": node, "port": "value"})["error"]["code"] == "invalid_selection"
+    assert calls == []
+    assert records(runtime.workspace.database) == before
     accepted = {"id": "failed-selection", "op": "execution.submit", "args": {
         "target": {"node": node, "port": "run"}, "expected_definition": definition["revision"],
         "inputs": {}, "parent": None}}
@@ -632,12 +811,78 @@ def test_failed_cardinality_occurrence_remains_evidence_after_correction(query_h
     original = runtime.inspect(failed["refs"]["execution"])["body"]
     assert original["status"] == "failed"
     assert original["error"]["code"] == "invalid_selection"
+    assert calls == []
     corrected = submit(runtime, node, "fresh-selection", {
-        "request": {"kind": "json", "value": {"cardinality": "many"}}})
+        "request": {"kind": "json", "value": {field: corrected_value}}})
     assert saved(runtime, corrected)["value"]["value"]["total"] == 0
+    assert calls == [{field: corrected_value}]
     assert runtime.inspect(failed["refs"]["execution"])["body"] == original
     assert runtime.invoke(accepted) == failed
+    assert calls == [{field: corrected_value}]
     assert len(records(runtime.workspace.database)["executions"]) == 2
+    assert_no_discovered_effects(tmp_path)
+
+
+def test_legacy_query_refuses_port_id_until_explicit_adoption_preserving_identity(query_host, tmp_path):
+    runtime, root, code, current, _ = query_host
+    previous = catalog_definition(code)
+    del previous["ports"][1]["type"]["properties"]["value"]["properties"]["port_id"]
+    old = put(runtime, previous)
+    node = edit(runtime, root, [add("legacy", old, {"request": {
+        "kind": "json", "value": {}}})])["refs"]["legacy"]
+    assert runtime.inspect(old["ref"])["body"] == previous
+    before = records(runtime.workspace.database)
+    default = runtime.evaluate({"node": node, "port": "value"})
+    assert "error" not in default
+    assert DefinitionCatalog(runtime.workspace).query(port_id=None) == default["value"]["value"]
+    assert records(runtime.workspace.database) == before
+
+    inputs = {"request": {"kind": "json", "value": {"port_id": "missing"}}}
+    refused_command = {"id": "legacy-selector", "op": "execution.submit", "args": {
+        "target": {"node": node, "port": "run"}, "expected_definition": old["revision"],
+        "inputs": inputs, "parent": None}}
+    refused = runtime.invoke(refused_command)
+    assert refused["disposition"] == "rejected"
+    assert refused["error"]["code"] == "invalid_command"
+    assert records(runtime.workspace.database)["executions"] == []
+    assert runtime.inspect(node)["body"]["definition"] == old
+    # Editing retains an unsent draft; the old schema refuses it at the read boundary.
+    edit(runtime, root, [{"kind": "settings", "child": "legacy", "settings": inputs}])
+    before = records(runtime.workspace.database)
+    assert runtime.evaluate({"node": node, "port": "value"})["error"]["code"] == "invalid_result"
+    assert records(runtime.workspace.database) == before
+    assert before["executions"] == []
+    assert runtime.inspect(old["ref"])["body"] == previous
+    edit(runtime, root, [{"kind": "adopt", "child": "legacy", "definition": current},
+                         {"kind": "settings", "child": "legacy", "settings": inputs}])
+    assert runtime.inspect(root)["body"]["children"]["legacy"] == node
+    assert runtime.inspect(node)["body"]["definition"] == current
+    assert runtime.inspect(old["ref"])["body"] == previous
+    before = records(runtime.workspace.database)
+    assert runtime.evaluate({"node": node, "port": "value"})["value"]["value"] == canonical_page(
+        runtime.workspace.database, [])
+    assert records(runtime.workspace.database) == before
+    receipt = submit(runtime, node, "adopted-selector")
+    assert saved(runtime, receipt)["value"]["value"]["entries"] == []
+    assert runtime.invoke(refused_command) == refused
+    assert len(records(runtime.workspace.database)["executions"]) == 1
+    assert_no_discovered_effects(tmp_path)
+
+
+def test_exact_selector_preserves_native_storage_failures(query_host, tmp_path):
+    runtime, _, _, _, _ = query_host
+    database = runtime.workspace.database
+    before = records(database)
+    runtime.workspace.database = tmp_path / "absent-directory" / "workspace.sqlite3"
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="unable to open database"):
+            DefinitionCatalog(runtime.workspace).query(port_id="run")
+        with pytest.raises(sqlite3.OperationalError, match="unable to open database"):
+            execute_query(SimpleNamespace(runtime=runtime), {"request": {"value": {
+                "kind": "json", "value": {"port_id": "missing"}}, "sources": []}})
+    finally:
+        runtime.workspace.database = database
+    assert records(database) == before
     assert_no_discovered_effects(tmp_path)
 
 
@@ -678,22 +923,23 @@ def test_query_publication_rejects_incorrect_capture_and_artifact_pins(query_hos
         assert after[table] == before[table]
 
 
-def test_request_utf8_byte_boundary_and_missing_input(query_host):
+@pytest.mark.parametrize("field", ["text", "port_id"])
+def test_request_utf8_byte_boundary_and_missing_input(query_host, field):
     runtime, root, _, definition, _ = query_host
     node = edit(runtime, root, [add("missing", definition)])["refs"]["missing"]
     before = records(runtime.workspace.database)
     assert runtime.evaluate({"node": node, "port": "value"})["error"]["code"] == "missing_port"
     assert records(runtime.workspace.database) == before
-    base = {"kind": "json", "value": {"text": ""}}
+    base = {"kind": "json", "value": {field: ""}}
     overhead = len(json.dumps(base, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     payload_bytes = 65536 - overhead
-    base["value"]["text"] = "é" * (payload_bytes // 2) + "x" * (payload_bytes % 2)
+    base["value"][field] = "é" * (payload_bytes // 2) + "x" * (payload_bytes % 2)
     node, _ = place_query(query_host, base, "byte-bound")
     before = records(runtime.workspace.database)
     assert runtime.evaluate({"node": node, "port": "value"})["value"]["value"] == canonical_page(
         runtime.workspace.database, [])
     assert records(runtime.workspace.database) == before
-    base["value"]["text"] += "x"
+    base["value"][field] += "x"
     node, _ = place_query(query_host, base, "over-bound")
     before = records(runtime.workspace.database)
     assert runtime.evaluate({"node": node, "port": "value"})["error"]["code"] == "size_limit"
