@@ -117,10 +117,11 @@ class RunHistory:
             records = [self._record(connection, row) for row in rows[:limit]]
             next_cursor = None
             if len(rows) > limit:
-                next_cursor = {"version": 2, "workspace": self.workspace.id,
+                next_cursor = {"version": 1 if parent is None else 2, "workspace": self.workspace.id,
                                "through": through, "before": rows[limit - 1]["created_sequence"] - 1,
-                               "status": status, "target": None if target is None else dict(target),
-                               "parent": dict(parent) if type(parent) is dict else parent}
+                               "status": status, "target": None if target is None else dict(target)}
+                if parent is not None:
+                    next_cursor["parent"] = dict(parent) if type(parent) is dict else parent
             return {"records": records, "next_cursor": next_cursor,
                     "through": f"{self.workspace.id}:{through}"}
 

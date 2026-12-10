@@ -127,9 +127,12 @@ immutable acceptance facts published with execution acceptance.
 `next_cursor` is `null` at the end. Otherwise it is a JSON-compatible versioned
 dictionary tied to the workspace, event boundary and filters. Pass it back
 unchanged; it can survive host reopen while that history remains available.
-New cursors use version 2 and include the parent selection. Existing version-1
-cursors remain readable with their original status/target filters and all-parent
-meaning; use `parent=None` or omit it. Adding or changing any parent, status or
+Root and direct-child cursors use version 2 and include the parent selection.
+All-parent browsing (`parent=None` or omitted) continues to emit version-1 cursors
+without a parent field, including when status/target filters are used. Existing
+version-1 cursors remain readable with their original filters and all-parent
+meaning. Changing only a version-1 cursor's version to 2 is invalid: version 2
+requires the parent field. Adding or changing any parent, status or
 target filter on continuation raises `invalid_selection`. Start a fresh traversal
 to change filters or observe later runs and settled child revisions.
 It is a continuation position, not a permission token. `through` uses the

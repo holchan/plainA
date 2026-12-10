@@ -216,8 +216,12 @@ def test_root_and_direct_child_filters_use_captured_occurrences_and_repeat_slots
             records = list(result["records"])
             through = result["through"]
             while result["next_cursor"] is not None:
-                assert result["next_cursor"]["version"] == 2
-                assert result["next_cursor"]["parent"] == filters.get("parent")
+                if filters.get("parent") is None:
+                    assert result["next_cursor"]["version"] == 1
+                    assert "parent" not in result["next_cursor"]
+                else:
+                    assert result["next_cursor"]["version"] == 2
+                    assert result["next_cursor"]["parent"] == filters["parent"]
                 result = history.page(limit=1, cursor=json.loads(json.dumps(result["next_cursor"])), **filters)
                 assert result["through"] == through
                 assert len(result["records"]) <= 1
@@ -394,6 +398,31 @@ def test_reopen_preserves_records_cursors_and_queries_do_not_replay(tmp_path):
         assert durable_rows(runtime.workspace.database) == before
 
 
+@pytest.mark.parametrize("filters", [(), ("status",), ("target",), ("status", "target")])
+def test_all_parent_pages_preserve_version_one_cursor_contract(tmp_path, filters):
+    with open_workspace(tmp_path) as runtime:
+        output = node(runtime)
+        refs = [submit(runtime, output, f"run-{index}")["refs"]["execution"] for index in range(3)]
+        selection = {key: value for key, value in {"status": "succeeded", "target": output}.items()
+                     if key in filters}
+        history = RunHistory(runtime.workspace)
+        before = durable_rows(runtime.workspace.database)
+        first = history.page(limit=1, **selection)
+        assert first == history.page(limit=1, parent=None, **selection)
+        cursor = first["next_cursor"]
+        assert cursor["version"] == 1
+        assert set(cursor) == {"version", "workspace", "through", "before", "status", "target"}
+        with pytest.raises(ApiError) as caught:
+            history.page(cursor={**cursor, "version": 2}, **selection)
+        assert caught.value.error["code"] == "invalid_selection"
+        continued = history.page(limit=1, cursor=cursor, **selection)
+        assert [record["ref"] for record in continued["records"]] == [refs[1]]
+        assert continued["through"] == first["through"]
+        assert continued["next_cursor"]["version"] == 1
+        assert "parent" not in continued["next_cursor"]
+        assert durable_rows(runtime.workspace.database) == before
+
+
 def test_legacy_cursor_keeps_all_occurrences_and_original_status_target_filters(tmp_path):
     with open_workspace(tmp_path) as runtime:
         leaf = definition(runtime, runtime.sources, 'def execute(context, inputs): return {}',
@@ -455,6 +484,7 @@ def test_parent_selections_and_changed_cursors_fail_without_writes(tmp_path):
         child_cursor = history.page(limit=1, parent=roots[0], status="succeeded",
                                     target=body_target)["next_cursor"]
         assert root_cursor is not None and child_cursor is not None
+        assert root_cursor["version"] == child_cursor["version"] == 2
         cases.extend((args, "invalid_selection") for args in (
             {"cursor": root_cursor}, {"cursor": root_cursor, "parent": roots[0]},
             {"cursor": child_cursor, "parent": roots[1], "status": "succeeded", "target": body_target},
