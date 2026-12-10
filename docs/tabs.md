@@ -98,6 +98,21 @@ callbacks, focus handling and history.
   applies only to headers, requires Ctrl+Shift without Alt or Meta, and does not
   reorder tabs while typing in host controls.
 
+Header navigation, Delete and Ctrl+Shift arrow reordering honor a keydown already
+cancelled with `preventDefault()`, for example by a capturing host listener. They
+also ignore keys during this mount's composition lifecycle and events marked
+`isComposing`, legacy `keyCode` 229 or AltGraph. Refused keys leave order, selection,
+metadata, focus and closed-tab history unchanged, emit no `onChange`, and continue
+propagating without the component cancelling them. Ordinary pointer and native
+button activation retain their existing behavior.
+
+Composition tracking starts on `compositionstart` within the mount and clears on
+`compositionend` or when focus leaves the mount. Moving focus between its controls
+keeps the lifecycle active, including internal pointer activation and header
+replacement by `setState` that restores focus inside the mount. Each mount tracks
+its own lifecycle; the next eligible key works without remounting, and synchronous
+host `setState` acceptance or override still governs the resulting presentation.
+
 Reordering changes only the presentation order of open tabs. Each successful
 move emits exactly one detached `onChange` snapshot; the host still owns contents,
 drafts and persisted presentation. The host can synchronously accept the proposed
@@ -133,3 +148,10 @@ header/scroll geometry in a constrained-width strip. Set
 exact JS/CSS bytes instead; missing resources fail without a checkout fallback.
 These are component checks, not a complete workspace host or assistive-technology
 conformance check.
+Cancellation checks use a capturing host listener and real Chromium CDP keys after
+Tab focuses a header. Composition lifecycle events and per-event `isComposing`,
+keyCode 229 and AltGraph signals are injected; these checks establish component
+guards and recovery, not hardware IME or keyboard-layout conformance.
+Regression checks also retain the lifecycle across unchanged host replacements
+and internal header clicks, then verify recovery on composition end or focus
+departure with the original closed-tab metadata intact.
