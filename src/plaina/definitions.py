@@ -208,7 +208,7 @@ def load_leaf(code, source):
             _MODULES[key] = module
             sys.modules[name] = module
         entrypoint = code["entrypoint"]
-        if entrypoint in ("plaina.text:text", "plaina.text:join"):
+        if entrypoint in ("plaina.text:text", "plaina.text:join", "plaina.text:template"):
             installed = importlib.import_module("plaina.text")
             if hashlib.sha256(Path(installed.__file__).read_bytes()).hexdigest() != code["sha256"]:
                 raise ApiError("integrity_error", "Installed text artifact differs from the declared source")
@@ -229,6 +229,13 @@ def _text_adapter(function, operation):
                 raise ApiError(**{k: observation["error"][k] for k in ("code", "message", "refs")})
             return {"value": {"value": {"kind": "text", "value": function(observation["value"]["value"]["text"])},
                               "sources": observation["sources"]}}
+        if operation == "template":
+            try:
+                value = function(inputs["pattern"]["value"]["value"],
+                                 inputs["values"]["value"]["value"])
+            except (TypeError, ValueError):
+                raise ApiError("invalid_result", "Template pattern or values are invalid") from None
+            return {"value": {"kind": "text", "value": value}}
         instance = context.runtime.inspect(context.instance)["body"]
         parts = [item["value"] for item in inputs["parts"]["value"]["value"]]
         return {"value": {"kind": "text", "value": function(parts, instance["settings"]["separator"])}}
@@ -236,8 +243,8 @@ def _text_adapter(function, operation):
 
 
 def text_definition(code, operation="text"):
-    """Declare the package author's text/join leaves through a narrow ABI adapter."""
-    if operation not in ("text", "join"):
+    """Declare the package author's text leaves through a narrow ABI adapter."""
+    if operation not in ("text", "join", "template"):
         raise ApiError("invalid_declaration", "Unsupported text leaf adapter")
     code = detached(code)
     code["entrypoint"] = "plaina.text:" + operation
@@ -253,8 +260,18 @@ def text_definition(code, operation="text"):
     if operation == "text":
         state["schema"].update(required=["text"], properties={"text": {"type": "string"}})
         state["initial"] = {"text": ""}
-    else:
+    elif operation == "join":
         result["ports"].insert(0, {"id": "parts", "direction": "in", "mode": "value",
                                    "cardinality": "many", "type": text_type})
         result["defaults"] = {"separator": ""}
+    else:
+        values_type = {"type": "object", "required": ["kind", "value"],
+                       "additionalProperties": False,
+                       "properties": {"kind": {"const": "json"}, "value": {
+                           "type": "object", "additionalProperties": {"type": "string"}}}}
+        result["ports"][:0] = [
+            {"id": "pattern", "direction": "in", "mode": "value",
+             "cardinality": "one", "type": text_type},
+            {"id": "values", "direction": "in", "mode": "value",
+             "cardinality": "one", "type": values_type}]
     return result
