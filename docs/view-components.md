@@ -57,10 +57,17 @@ do not move focus again.
 
 Click the triangle, hold Play for 450 ms, or press Arrow Down on either control to
 open options. Opening, choosing and dismissing options never submit. Choosing an
-option labels Play and returns focus there; a separate Play submits. Arrow keys,
+option labels Play and returns focus there; a separate Play submits. Arrow Up/Down,
 Home and End move between available options; Escape closes them and returns focus
-to the triangle. Unsupported actions remain disabled with a visible reason. No
-supported action silently replaces an unsupported selected action.
+to the triangle. These custom keydown commands (including Arrow Down on Play or
+the triangle) require no Shift, Control, Meta or Alt modifier. They respect host
+cancellation (`defaultPrevented`), an active editor composition lifecycle,
+`isComposing`, legacy key code 229 and AltGraph. A refused key leaves component
+focus, options and selection alone and adds no cancellation or propagation stop.
+This contract covers custom keydown handling; browser-native button activation
+still follows browser rules. Pointer controls remain available. Unsupported
+actions remain disabled with a visible reason. No supported action silently
+replaces an unsupported selected action.
 
 Host embedding example (the four operations and `actions` are supplied by the
 embedding application, not built-in plainA runtime APIs):
@@ -125,6 +132,19 @@ button supports pointer and keyboard activation, including inside a form without
 submitting it. It appears only while an edit is failed and is disabled during IME
 composition. Further editing also retries the host edit. Refresh will not
 overwrite failed unsent text, and each view retains its own failed buffer.
+
+Editor composition ends on `compositionend` or confirmed focus departure from
+the entire Text view, including when an outside control stops its `focusin` from
+bubbling. An external `focusout.relatedTarget` confirms departure; capture-phase
+focus observation also recovers after a blur with no destination. A null-target
+blur alone does not end composition. Moving between controls inside that view
+keeps the lifecycle active. If an editor misses `compositionend`, explicitly leave
+the view and return to recover eligible commands, refresh and controls without
+remounting. Clearing
+composition does not edit, clear or submit a draft, retry a failed edit or release
+a pending/unknown submission fence. Failed buffers still require explicit Retry
+or further editing; refresh continues to protect them. Composition state belongs
+to each mount independently.
 
 Retry calls the same synchronous `editDraft(text)` operation as ordinary editing,
 then validates `readDraft()`. Recovery requires observation of the exact text
@@ -236,9 +256,14 @@ It covers unchanged CRLF/CR/LF drafts, actual edits, terminal newline/space
 submissions and late receipts after failed edits. Retry checks use real pointer
 and keyboard activation with unchanged Unicode/multiline and empty buffers,
 repeated edit/read failures, independent views, enclosing forms, selection,
-scroll and native undo. Composition lifecycle events exercise the retry fence;
-they do not establish native OS IME conformance. The suite also checks explicit
-Play, held options, keyboard focus, revision-checked clearing and literal output.
+scroll and native undo. Capturing host cancellation and real modified CDP keys
+exercise options focus, expansion, selection and unchanged host operation counts.
+Injected composition lifecycle, `isComposing`, key code 229 and AltGraph signals
+exercise guards and departure recovery, including host-contained outside focus,
+null-target blur, independent views and pending or unknown receipts; these are not
+native OS IME conformance tests. The suite also checks explicit Play, held options,
+keyboard focus, revision-checked clearing and
+literal output.
 These callbacks do not establish an installed backend's support for draft
 clearing, terminal delivery or recipient admission. Persistence, real recipient
 acceptance, native steering/stop, mobile gestures, IME behavior, assistive
