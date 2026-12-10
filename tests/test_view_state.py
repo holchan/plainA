@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from contextlib import closing
+import errno
 import json
 import os
 from pathlib import Path
@@ -72,21 +73,30 @@ def test_absent_load_and_construction_create_nothing(tmp_path):
 
 
 @pytest.fixture
-def fifo_path(tmp_path):
-    if os.name != "posix":
-        pytest.skip("requires POSIX os.mkfifo on a real filesystem")
+def nonregular_path(tmp_path):
     path = tmp_path / "private-view.json"
-    os.mkfifo(path)
+    if os.name == "posix":
+        os.mkfifo(path)
+    else:
+        # Windows cannot create a POSIX FIFO; exercise its native open refusal.
+        path.mkdir()
     try:
         yield path
     finally:
-        path.unlink(missing_ok=True)
+        if path.exists():
+            if os.name == "posix":
+                path.unlink()
+            else:
+                path.rmdir()
 
 
-@pytest.mark.parametrize("operation", ["load", "save"])
-def test_fifo_refusal_without_writer_and_explicit_path_recovery(fifo_path, operation):
-    before = fifo_path.lstat()
-    assert stat.S_ISFIFO(before.st_mode)
+@pytest.mark.parametrize("operation", ["load", "save"],
+                         ids=[f"{'fifo' if os.name == 'posix' else 'directory'}-{operation}"
+                              for operation in ("load", "save")])
+def test_nonregular_path_refusal_and_explicit_path_recovery(nonregular_path, operation):
+    before = nonregular_path.lstat()
+    expected_type = stat.S_ISFIFO if os.name == "posix" else stat.S_ISDIR
+    assert expected_type(before.st_mode)
     proposed = state()
     # No process opens a FIFO writer. finish() only kills/reaps a hung regression.
     process = child("""
@@ -105,30 +115,45 @@ try:
     else:
         store.save(json.loads(sys.argv[3]), expected_revision=None)
 except ViewStateError as error:
-    if sys.argv[2] == 'save':
-        import fcntl
-        # A separate open description must acquire the lock before this child exits.
-        with store.path.with_name(store.path.name + '.lock').open('a+b') as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    print(json.dumps([error.code, error.reason, str(error), stages]))
+    result = [error.code, error.reason, str(error), stages]
+except PermissionError as error:
+    # Windows refuses opening a directory before a descriptor can be inspected.
+    if sys.platform != 'win32':
+        raise
+    result = [type(error).__name__, error.errno, stages]
 else:
-    raise AssertionError('FIFO was not refused')
-""", fifo_path, operation, json.dumps(proposed))
-    assert json.loads(finish(process)) == [
-        "corrupt", "not_regular_file", "corrupt: not_regular_file", [],
-    ]
-    after = fifo_path.lstat()
-    assert stat.S_ISFIFO(after.st_mode)
+    raise AssertionError('nonregular path was not refused')
+if sys.argv[2] == 'save':
+    # Acquire from a separate open description before this child exits, so process
+    # teardown cannot hide a lock leaked by the failed save.
+    with store.path.with_name(store.path.name + '.lock').open('a+b') as handle:
+        if sys.platform == 'win32':
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+print(json.dumps(result))
+""", nonregular_path, operation, json.dumps(proposed))
+    expected_error = (["corrupt", "not_regular_file", "corrupt: not_regular_file", []]
+                      if os.name == "posix" else ["PermissionError", errno.EACCES, []])
+    assert json.loads(finish(process)) == expected_error
+    after = nonregular_path.lstat()
+    assert expected_type(after.st_mode)
     assert (after.st_dev, after.st_ino) == (before.st_dev, before.st_ino)
-    lock = fifo_path.with_name(fifo_path.name + ".lock")
-    assert set(fifo_path.parent.iterdir()) == (
-        {fifo_path, lock} if operation == "save" else {fifo_path})
+    lock = nonregular_path.with_name(nonregular_path.name + ".lock")
+    assert set(nonregular_path.parent.iterdir()) == (
+        {nonregular_path, lock} if operation == "save" else {nonregular_path})
     if operation == "save":
         assert stat.S_ISREG(lock.lstat().st_mode)
 
-    # Only the test host removes the FIFO and explicitly selects a normal path.
-    fifo_path.unlink()
-    corrected = fifo_path.with_name("corrected-view.json")
+    # Only the test host removes its fixture and explicitly selects a normal path.
+    if os.name == "posix":
+        nonregular_path.unlink()
+    else:
+        nonregular_path.rmdir()
+    corrected = nonregular_path.with_name("corrected-view.json")
     saved = ViewStateStore(corrected).save(proposed, expected_revision=None)
     assert ViewStateStore(corrected).load() == saved
     assert json.loads(corrected.read_text("utf-8")) == {

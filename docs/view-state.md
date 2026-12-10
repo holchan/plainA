@@ -135,7 +135,11 @@ loopback sockets solely to synchronize the replace window; the store uses no
 network operations. POSIX FIFO tests use real `os.mkfifo` objects with no writer,
 fresh child interpreters for load/save, a parent watchdog only for hung-test
 cleanup, native type/identity and lock checks, and independent JSON readback after
-explicit path correction. These cases skip on Windows; FIFO qualification requires
-running the command on a real POSIX filesystem with checkout `src` on `PYTHONPATH`.
+explicit path correction. On Windows the same load/save recovery cases use a real
+directory and require its native `PermissionError`, unchanged directory identity,
+no stage, and release of the sibling writer lock. No case skips: fixture names in
+the collected test IDs distinguish `fifo` from `directory`. Windows directory
+coverage does not qualify the FIFO claim. FIFO qualification requires running the
+command on a real POSIX filesystem with checkout `src` on `PYTHONPATH`.
 These tests establish the local Python persistence boundary,
 not a browser restoration or physical power-loss guarantee.
