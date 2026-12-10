@@ -417,6 +417,118 @@ def test_leaf_rejects_inexact_or_invalid_json_clocks(number):
         execute(None, {"request": {"value": {"kind": "json", "value": data}, "sources": []}})
 
 
+REQUEST_SHAPE_ERROR = (
+    "Request must be a built-in dict with exactly items, now, aging_seconds, "
+    "max_items, action and batch_size")
+ITEM_SHAPE_ERROR = (
+    "Each item must be a built-in dict with exactly id, priority, queued_at, sequence and eligible")
+RATIONAL_SHAPE_ERROR = (
+    "Rational objects must be built-in dicts with exactly numerator and denominator")
+
+
+class DictSubclass(dict):
+    pass
+
+
+class ListSubclass(list):
+    pass
+
+
+def assert_request_refused(data, message):
+    inputs = {"request": {"value": {"kind": "json", "value": data}, "sources": [
+        {"kind": "state", "ref": {"workspace": "w", "object": "s"}, "revision": "s1"}]}}
+    original = deepcopy(inputs)
+    with pytest.raises(ValueError) as caught:
+        execute(None, inputs)
+    assert str(caught.value) == message
+    assert inputs == original
+
+
+@pytest.mark.parametrize("items", [
+    pytest.param({}, id="empty-object"), pytest.param("", id="empty-string"),
+    None, 0, True, 1.5, "private-row-value", (), DictSubclass(), ListSubclass(),
+])
+def test_leaf_refuses_non_list_items_without_changing_observations(items):
+    data = request()
+    data["items"] = items
+    assert_request_refused(data, "items must be a built-in list")
+
+
+@pytest.mark.parametrize("data", [None, [], "private-request-value", 1, DictSubclass(request())])
+def test_leaf_requires_a_builtin_request_object(data):
+    assert_request_refused(data, REQUEST_SHAPE_ERROR)
+
+
+@pytest.mark.parametrize("field", ["items", "now", "aging_seconds", "max_items", "action", "batch_size"])
+def test_leaf_refuses_missing_request_fields(field):
+    data = request()
+    del data[field]
+    assert_request_refused(data, REQUEST_SHAPE_ERROR)
+
+
+def test_leaf_refuses_extra_request_fields_without_disclosing_them():
+    data = {**request(), "private-request-field": "private-request-value"}
+    assert_request_refused(data, REQUEST_SHAPE_ERROR)
+
+
+@pytest.mark.parametrize("row", [None, [], "private-row-value", 1, {}, DictSubclass(request()["items"][0])])
+def test_leaf_requires_builtin_item_objects(row):
+    data = request()
+    data["items"] = [row]
+    assert_request_refused(data, ITEM_SHAPE_ERROR)
+
+
+@pytest.mark.parametrize("field", ["id", "priority", "queued_at", "sequence", "eligible"])
+def test_leaf_refuses_missing_item_fields(field):
+    data = request()
+    del data["items"][0][field]
+    assert_request_refused(data, ITEM_SHAPE_ERROR)
+
+
+@pytest.mark.parametrize("action", ["next", "batch", "drain"])
+@pytest.mark.parametrize("eligible", [True, False])
+@pytest.mark.parametrize(("changes", "message"), [
+    ({"private-item-field": "private-item-value"}, ITEM_SHAPE_ERROR),
+    ({"sequence": "private-sequence-value"}, "sequence must be a nonnegative integer"),
+])
+def test_leaf_validates_later_rows_before_selection(action, eligible, changes, message):
+    data = request()
+    data.update(action=action, batch_size=1)
+    # This low priority row is beyond either selected prefix, even when eligible.
+    data["items"].append({"id": "later", "priority": -100, "queued_at": 0,
+                          "sequence": 2, "eligible": eligible, **changes})
+    assert_request_refused(data, message)
+
+
+@pytest.mark.parametrize("field", ["now", "aging_seconds", "priority", "queued_at"])
+@pytest.mark.parametrize("number", [
+    {}, {"numerator": 1}, {"denominator": 3},
+    {"numerator": 1, "denominator": 3, "private-rational-field": "private-value"},
+    DictSubclass(numerator=1, denominator=3),
+])
+def test_leaf_refuses_malformed_rational_objects(field, number):
+    data = request()
+    target = data["items"][-1] if field in ("priority", "queued_at") else data
+    target[field] = number
+    assert_request_refused(data, RATIONAL_SHAPE_ERROR)
+
+
+@pytest.mark.parametrize("action", ["next", "batch", "drain"])
+@pytest.mark.parametrize("empty", ["no-items", "all-ineligible"])
+def test_leaf_returns_literal_empty_plan_for_valid_empty_requests(action, empty):
+    data = request()
+    data["action"] = action
+    if empty == "no-items":
+        data["items"] = []
+    else:
+        for row in data["items"]:
+            row["eligible"] = False
+    inputs = {"request": {"value": {"kind": "json", "value": data}, "sources": []}}
+    original = deepcopy(inputs)
+    assert execute(None, inputs) == {"plan": {"value": {"kind": "json", "value": []}, "sources": []}}
+    assert inputs == original
+
+
 def test_declaration_exposes_a_pure_leaf_and_detaches_binding():
     code = {"source": {"workspace": "w", "object": "capture"}, "sha256": "a" * 64,
             "entrypoint": "unused", "artifact_sha256": "b" * 64}
@@ -454,6 +566,16 @@ def execution_records(runtime):
     with closing(sqlite3.connect(runtime.workspace.database)) as db:
         return {key: json.loads(body) for key, body in db.execute(
             "SELECT id, body FROM objects WHERE kind='execution' ORDER BY id")}
+
+
+def sqlite_rows(runtime):
+    """Observe every persisted table, including receipts, events and FileStore."""
+    with closing(sqlite3.connect(runtime.workspace.database)) as db:
+        tables = [name for (name,) in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+        return {name: db.execute(
+            'SELECT * FROM "' + name.replace('"', '""') + '" ORDER BY rowid').fetchall()
+            for name in tables}
 
 
 def rational_request(action="drain", empty=False):
@@ -659,6 +781,110 @@ def test_invalid_explicit_request_has_no_plan_or_effect_and_can_be_corrected(tmp
         assert runtime.inspect(receipt["refs"]["execution"])["body"] == failed
         assert len(execution_records(runtime)) == 2
         assert sentinel.read_bytes() == b"untouched\n"
+
+
+@pytest.mark.parametrize("malformed", ["empty-object", "empty-string", "later-ineligible-row"])
+def test_malformed_request_failure_survives_correction_reopen_and_replay(tmp_path, malformed):
+    data = rational_request("next")
+    if malformed == "empty-object":
+        data["items"] = {}
+    elif malformed == "empty-string":
+        data["items"] = ""
+    else:
+        # A valid first selection must not hide a malformed later, ineligible row.
+        data["items"].append({"id": "private-later-value", "priority": -100,
+                              "queued_at": 0, "sequence": 5, "eligible": False,
+                              "private-extra-field": "private-extra-value"})
+    supplied = deepcopy(data)
+    sentinel = tmp_path / "effect.txt"
+    sentinel.write_bytes(b"untouched\n")
+    workspace = tmp_path / "workspace"
+    with open_workspace(workspace) as runtime:
+        root, nodes, planner, codec, body = planner_graph(runtime, data, sentinel)
+        before_evaluation = sqlite_rows(runtime)
+        for _ in range(3):
+            for node, port in ((nodes["planner"], "plan"), (nodes["consumer"], "value")):
+                failure = runtime.evaluate({"node": node, "port": port})
+                validate_record("Failure", failure)
+                assert failure == {"error": {
+                    "code": "invalid_result",
+                    "message": "Trusted Python evaluation did not return a result",
+                    "refs": [], "evidence": []}}
+            assert execution_records(runtime) == {}
+            assert sqlite_rows(runtime) == before_evaluation
+            assert sentinel.read_bytes() == b"untouched\n"
+
+        failed_command = capture_command(runtime, nodes["planner"], "malformed-plan")
+        failed_receipt = runtime.invoke(failed_command)
+        validate_record("Receipt", failed_receipt)
+        assert failed_receipt["disposition"] == "accepted"
+        assert failed_receipt["error"] is None
+        records = execution_records(runtime)
+        assert len(records) == 1
+        failed = records[failed_receipt["refs"]["execution"]["object"]]
+        validate_record("Execution", failed)
+        assert failed["status"] == "failed"
+        assert failed["dispatch"] == "not_dispatched"
+        assert failed["outputs"] is None
+        assert failed["error"] == {
+            "code": "interrupted", "message": "Trusted Python leaf did not return a result",
+            "refs": [failed_receipt["refs"]["execution"]], "evidence": []}
+        assert failed["inputs"] == {"request": {
+            "value": {"kind": "json", "value": supplied}, "sources": []}}
+        failed_read = saved(runtime, failed_receipt, "plan")
+        assert failed_read["error"]["code"] == "execution_unsuccessful"
+        assert sentinel.read_bytes() == b"untouched\n"
+
+        corrected = rational_request("drain")
+        decoder = connect_request(runtime, root, corrected, codec, body)
+        expected = {"value": {"kind": "json", "value": ["first", "a", "z", "low"]},
+                    "sources": [{"kind": "definition", **decoder}, {"kind": "definition", **planner}]}
+        before_corrected_evaluation = sqlite_rows(runtime)
+        assert runtime.evaluate({"node": nodes["planner"], "port": "plan"}) == expected
+        assert runtime.evaluate({"node": nodes["consumer"], "port": "value"})["value"] == {
+            "kind": "text", "value": '["first","a","z","low"]'}
+        assert sqlite_rows(runtime) == before_corrected_evaluation
+        corrected_command = capture_command(runtime, nodes["planner"], "corrected-plan")
+        corrected_receipt = runtime.invoke(corrected_command)
+        assert corrected_receipt["disposition"] == "accepted"
+        assert corrected_receipt["error"] is None
+        records = execution_records(runtime)
+        assert len(records) == 2
+        succeeded = records[corrected_receipt["refs"]["execution"]["object"]]
+        validate_record("Execution", succeeded)
+        assert succeeded["status"] == "succeeded"
+        assert succeeded["dispatch"] == "not_dispatched"
+        assert succeeded["error"] is None
+        assert succeeded["inputs"] == {"request": {
+            "value": {"kind": "json", "value": corrected},
+            "sources": [{"kind": "definition", **decoder}]}}
+        assert succeeded["outputs"] == {"plan": expected}
+        assert saved(runtime, corrected_receipt, "plan") == expected
+        assert records[failed_receipt["refs"]["execution"]["object"]] == failed
+        assert saved(runtime, failed_receipt, "plan") == failed_read
+        # Caller edits cannot rewrite either occurrence's consumed input.
+        data.clear()
+        corrected["items"].clear()
+        assert execution_records(runtime) == records
+        before_replay = sqlite_rows(runtime)
+        for original, receipt in ((failed_command, failed_receipt), (corrected_command, corrected_receipt)):
+            assert runtime.invoke(original) == receipt
+        assert sqlite_rows(runtime) == before_replay
+        assert sentinel.read_bytes() == b"untouched\n"
+
+    with open_workspace(workspace) as runtime:
+        assert execution_records(runtime) == records
+        assert runtime.inspect(failed_receipt["refs"]["execution"])["body"] == failed
+        assert runtime.inspect(corrected_receipt["refs"]["execution"])["body"] == succeeded
+        assert saved(runtime, failed_receipt, "plan") == failed_read
+        assert saved(runtime, corrected_receipt, "plan") == expected
+        reopened = sqlite_rows(runtime)
+        for _ in range(2):
+            for original, receipt in ((failed_command, failed_receipt), (corrected_command, corrected_receipt)):
+                assert runtime.invoke(original) == receipt
+            assert sqlite_rows(runtime) == reopened
+            assert execution_records(runtime) == records
+            assert sentinel.read_bytes() == b"untouched\n"
 
 
 def test_old_value_only_declaration_keeps_topology_after_new_publication_and_reopen(tmp_path):
