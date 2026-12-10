@@ -15,11 +15,13 @@ import json
 
 from plaina import events
 from plaina.api import decode, encode
+from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
 
 MAX_TRIGGERS = 256
 MAX_EVENTS = events.MAX_BATCH
 MAX_CLAIMS = 1024
+_STATE_LIMITS = Limits(max_bytes=1_048_576, max_depth=3, max_values=70_000)
 
 
 def _text(value, name):
@@ -178,6 +180,61 @@ class State:
             raise ValueError("trigger must be a trigger definition")
         key = _scope_id(trigger.scope, trigger.id)
         return replace(self, cancelled=self.cancelled - {key})
+
+
+def encode_state(state: State) -> bytes:
+    """Encode a version 1 checkpoint without I/O or delivery.
+
+    Budgets are 1 MiB of UTF-8 JSON, 3 container levels and 70,000 values
+    (including keys). Set fields use Unicode lexicographic order; interval
+    progress retains its tuple order. Oversize state is refused, never evicted.
+    """
+    if type(state) is not State:
+        raise SerializationError("invalid_trigger_state")
+    # Reuse the same validation as an explicitly constructed caller snapshot.
+    State(state.claimed, state.cancelled, state.interval_through)
+    return encode_json({
+        "version": 1,
+        "claimed": sorted(state.claimed),
+        "cancelled": [list(key) for key in sorted(state.cancelled)],
+        "interval_through": [list(row) for row in state.interval_through],
+    }, limits=_STATE_LIMITS)
+
+
+def decode_state(data: bytes) -> State:
+    """Validate a complete version 1 checkpoint and return a new State.
+
+    Only bytes are accepted. Refusals raise payload-free SerializationError
+    (a ValueError); no existing state is changed and no work is submitted.
+    """
+    if type(data) is not bytes:
+        raise SerializationError("unsupported_type")
+    value = decode_json(data, limits=_STATE_LIMITS)
+    if type(value) is not dict or value.keys() != {
+            "version", "claimed", "cancelled", "interval_through"}:
+        raise SerializationError("invalid_trigger_state")
+    if type(value["version"]) is not int:
+        raise SerializationError("invalid_trigger_state")
+    if value["version"] != 1:
+        raise SerializationError("unsupported_trigger_state_version")
+    claimed, cancelled, progress = (value[name] for name in
+                                    ("claimed", "cancelled", "interval_through"))
+    if (type(claimed) is not list or type(cancelled) is not list
+            or type(progress) is not list
+            or any(type(identity) is not str for identity in claimed)
+            or any(type(row) is not list or len(row) != 2
+                   or any(type(part) is not str for part in row) for row in cancelled)
+            or any(type(row) is not list or len(row) != 3 for row in progress)):
+        raise SerializationError("invalid_trigger_state")
+    claimed_ids = frozenset(claimed)
+    cancelled_keys = frozenset(tuple(row) for row in cancelled)
+    if len(claimed_ids) != len(claimed) or len(cancelled_keys) != len(cancelled):
+        raise SerializationError("invalid_trigger_state")
+    try:
+        # State rejects duplicate progress keys instead of merging their slots.
+        return State(claimed_ids, cancelled_keys, tuple(tuple(row) for row in progress))
+    except ValueError:
+        raise SerializationError("invalid_trigger_state") from None
 
 
 @dataclass(frozen=True)
@@ -364,4 +421,4 @@ def selected_event(trigger_id: str, selector: dict, *, scope: str = "default") -
 
 
 __all__ = ["Interval", "Manual", "Occurrence", "Plan", "SelectedEvent", "State",
-           "claim", "due", "interval", "manual", "selected_event"]
+           "claim", "decode_state", "due", "encode_state", "interval", "manual", "selected_event"]
