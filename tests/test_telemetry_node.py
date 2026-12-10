@@ -1,10 +1,13 @@
 """Retained telemetry leaves compose against real installed Runtime/FileStore."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from copy import deepcopy
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from threading import Event
@@ -20,8 +23,9 @@ from plaina.sources import FileStore
 import plaina.telemetry as telemetry
 from test_run_history import durable_rows, node
 from test_runtime import (
-    EMPTY_STATE, add, binding, command, definition, edit, page, port, put, saved, submit,
+    EMPTY_STATE, add, binding, command, definition, edit, page, port, put, repeat_graph, saved, submit,
 )
+from test_telemetry import repeat_refs
 
 
 def tagged(value):
@@ -189,7 +193,7 @@ def execute(context, inputs):
     return {"value": {"kind": "text", "value": "done"}}
 ''', effects=["local_commit"])
         first = submit(runtime, producer, "first")
-        refs, _, _ = graph(runtime)
+        refs, _, _ = graph(runtime, {"parent": "root"})
         receipt = submit(runtime, refs["query"], "capture-query")
         original = saved(runtime, receipt)
         rows = original["value"]["value"]["executions"]
@@ -218,7 +222,182 @@ def execute(context, inputs):
         assert (tmp_path / "effects.txt").read_bytes() == effects == b"effect\neffect\n"
 
 
-@pytest.mark.parametrize("selection", [None, [], "query", {"parent": None}, {"extra": 1},
+def test_selected_child_request_is_consumed_retained_and_replayed_without_query(tmp_path, monkeypatch):
+    sink = tmp_path / "sink.bin"
+    sink.write_bytes(b"unsent sentinel")
+    effects_file = tmp_path / "body.txt"
+    with open_workspace(tmp_path / "workspace") as runtime:
+        refs, _, _ = graph(runtime, {"parent": "root"})
+        owner = runtime.inspect(refs["query"])["body"]["owner"]
+        sink_definition = definition(runtime, runtime.sources, '''
+from pathlib import Path
+
+def execute(context, inputs):
+    settings = context.runtime.inspect(context.instance)["body"]["settings"]
+    Path(settings["sink"]).write_bytes(inputs["input"]["value"]["value"].encode())
+    return {}
+''', [port("run", "in", action=True), port("input", "in")], "explicit", ["local_commit"])
+        edit(runtime, owner, [add("sink", sink_definition, {"sink": str(sink)}),
+                              binding(("encode", "value"), ("sink", "input"))])
+        producer = repeat_graph(runtime, runtime.sources, effects_file)
+        queries = counter(monkeypatch)
+        for parent in (None, "root"):
+            set_request(runtime, refs, {"parent": parent})
+            before = durable_rows(runtime.workspace.database)
+            result = runtime.evaluate({"node": refs["encode"], "port": "value"})
+            assert json.loads(result["value"]["value"]) == []
+            assert durable_rows(runtime.workspace.database) == before
+        with closing(sqlite3.connect(runtime.workspace.database)) as connection:
+            assert connection.execute("SELECT count(*) FROM objects WHERE kind='execution'").fetchone()[0] == 0
+        assert sink.read_bytes() == b"unsent sentinel"
+        assert not effects_file.exists()
+        first = submit(runtime, producer, "first", {"seed": tagged({})})["refs"]["execution"]
+        first_body, first_leaf, second_body, _ = repeat_refs(runtime, first)
+        request = {"parent": first, "limit": 1, "status": "succeeded",
+            "target": runtime.inspect(first_body)["body"]["target"]["node"],
+            "labels": {second_body["object"]: "<saved child>"}}
+        set_request(runtime, refs, request)
+        state = runtime.read({"kind": "state_current", "instance": refs["request"]})
+        before = durable_rows(runtime.workspace.database)
+        selected = observe(runtime, refs)
+        encoded = runtime.evaluate({"node": refs["encode"], "port": "value"})
+        assert json.loads(encoded["value"]["value"]) == selected["executions"]
+        assert [row["id"] for row in selected["executions"]] == [second_body["object"]]
+        assert durable_rows(runtime.workspace.database) == before
+        accepted_command = {"id": "capture-children", "op": "execution.submit", "args": {
+            "target": {"node": refs["query"], "port": "run"}, "inputs": {}, "parent": None,
+            "expected_definition": runtime.inspect(refs["query"])["body"]["definition"]["revision"]}}
+        query_count = len(queries)
+        receipt = runtime.invoke(accepted_command)
+        assert receipt["error"] is None
+        assert len(queries) == query_count + 1
+        original = saved(runtime, receipt)
+        retained = original["value"]["value"]
+        assert retained["executions"] == selected["executions"]
+        assert retained["next_cursor"]["version"] == 2
+        assert retained["next_cursor"]["parent"] == first
+        body = runtime.inspect(receipt["refs"]["execution"])["body"]
+        consumed = body["inputs"]["request"]
+        assert consumed["value"] == tagged(request)
+        assert {"kind": "state", "ref": refs["request"], "revision": state["sources"][0]["revision"]} in consumed["sources"]
+        producer_definition = runtime.inspect(refs["request"])["body"]["definition"]
+        assert {"kind": "definition", **producer_definition} in consumed["sources"]
+        child_receipt = RunHistory(runtime.workspace).receipt(runtime.inspect(second_body)["body"]["command_id"])
+        assert_record(runtime, retained["executions"][0], child_receipt, "succeeded", "not_dispatched")
+        # Both a later producer occurrence and a different selection are fresh
+        # observations. Neither can rewrite the consumed request or saved page.
+        later = submit(runtime, producer, "later", {"seed": tagged({})})["refs"]["execution"]
+        set_request(runtime, refs, {"parent": later})
+        later_first, _, later_second, _ = repeat_refs(runtime, later)
+        assert [row["id"] for row in observe(runtime, refs)["executions"]] == [later_second["object"], later_first["object"]]
+        assert saved(runtime, receipt) == original
+        assert runtime.inspect(receipt["refs"]["execution"])["body"]["inputs"]["request"] == consumed
+        assert effects_file.read_bytes() == (b"body" + os.linesep.encode()) * 4
+        assert sink.read_bytes() == b"unsent sentinel"
+    with open_workspace(tmp_path / "workspace") as runtime:
+        before = durable_rows(runtime.workspace.database)
+        query_count = len(queries)
+        assert saved(runtime, receipt) == original
+        assert runtime.invoke(accepted_command) == receipt
+        assert len(queries) == query_count
+        assert durable_rows(runtime.workspace.database) == before
+        cursor = deepcopy(retained["next_cursor"])
+        selection = {"parent": first, "target": request["target"], "status": "succeeded", "cursor": cursor}
+        for invalid in ({**selection, "parent": later}, {**selection, "parent": "root"},
+                        {**selection, "status": None}, {**selection, "target": None},
+                        {**selection, "cursor": {**cursor, "workspace": "foreign"}},
+                        {**selection, "cursor": {**cursor, "parent": []}},
+                        {**selection, "cursor": {**cursor, "version": 1}}):
+            set_request(runtime, refs, invalid)
+            before = durable_rows(runtime.workspace.database)
+            rejected = runtime.evaluate({"node": refs["query"], "port": "value"})
+            assert rejected["error"]["code"] == "invalid_selection"
+            assert durable_rows(runtime.workspace.database) == before
+        set_request(runtime, refs, selection)
+        before = durable_rows(runtime.workspace.database)
+        continued = observe(runtime, refs)
+        assert continued["through"] == retained["through"]
+        assert [row["id"] for row in continued["executions"]] == [first_body["object"]]
+        assert continued["next_cursor"] is None
+        assert durable_rows(runtime.workspace.database) == before
+        set_request(runtime, refs, {"parent": first_leaf})
+        before = durable_rows(runtime.workspace.database)
+        assert observe(runtime, refs)["executions"] == []
+        assert durable_rows(runtime.workspace.database) == before
+        assert saved(runtime, receipt) == original
+        assert sink.read_bytes() == b"unsent sentinel"
+        assert effects_file.read_bytes() == (b"body" + os.linesep.encode()) * 4
+
+
+def test_legacy_request_declaration_requires_explicit_revision_checked_adoption(tmp_path, monkeypatch):
+    with open_workspace(tmp_path) as runtime:
+        owner = page(runtime)
+        code = captured_code(runtime, telemetry)
+        legacy = telemetry.telemetry_definition(code)
+        del legacy["ports"][1]["type"]["properties"]["value"]["properties"]["parent"]
+        legacy_definition = put(runtime, legacy)
+        query = edit(runtime, owner, [add("query", legacy_definition, {"request": tagged({})})])["refs"]["query"]
+        receipt = submit(runtime, query, "legacy-observation")
+        original = saved(runtime, receipt)
+        replacement = put(runtime, telemetry.telemetry_definition(code))
+        assert runtime.inspect(query)["body"]["definition"] == legacy_definition
+    with open_workspace(tmp_path) as runtime:
+        queries = counter(monkeypatch)
+        assert runtime.inspect(query)["body"]["definition"] == legacy_definition
+        assert runtime.inspect(legacy_definition["ref"])["body"] == legacy
+        request = {"id": "legacy-parent", "op": "execution.submit", "args": {
+            "target": {"node": query, "port": "run"}, "inputs": {"request": tagged({"parent": "root"})},
+            "parent": None, "expected_definition": legacy_definition["revision"]}}
+        rejected = runtime.invoke(request)
+        assert rejected["disposition"] == "rejected"
+        assert queries == []
+        stale = runtime.inspect(owner)["body"]["graph_revision"]
+        edit(runtime, owner, [add("unrelated", legacy_definition, {"request": tagged({})})])
+        refused = runtime.invoke({"id": "stale-adoption", "op": "graph.edit", "args": {
+            "composition": owner, "expected_revision": stale,
+            "edits": [{"kind": "adopt", "child": "query", "definition": replacement}]}})
+        assert refused["error"]["code"] == "conflict"
+        assert runtime.inspect(query)["body"]["definition"] == legacy_definition
+        edit(runtime, owner, [{"kind": "adopt", "child": "query", "definition": replacement}])
+        assert runtime.inspect(owner)["body"]["children"]["query"] == query
+        assert runtime.inspect(query)["body"]["definition"] == replacement
+        assert runtime.inspect(legacy_definition["ref"])["body"] == legacy
+        request["id"] = "adopted-parent"
+        request["args"]["expected_definition"] = replacement["revision"]
+        accepted = runtime.invoke(request)
+        assert accepted["error"] is None
+        assert len(queries) == 1
+        rows = saved(runtime, accepted)["value"]["value"]["executions"]
+        assert [row["id"] for row in rows] == [accepted["refs"]["execution"]["object"], receipt["refs"]["execution"]["object"]]
+        assert rows[0]["status"] == "running" and rows[0]["receipt"]["disposition"] == "accepted"
+        assert saved(runtime, receipt) == original
+
+
+def test_valid_parent_shapes_delegate_once_and_keep_native_reference_errors(tmp_path, monkeypatch):
+    with open_workspace(tmp_path) as runtime:
+        producer = node(runtime)
+        execution = submit(runtime, producer, "root")["refs"]["execution"]
+        queries = counter(monkeypatch)
+        before = durable_rows(runtime.workspace.database)
+        context = SimpleNamespace(runtime=runtime)
+        for parent, expected in ((None, [execution["object"]]), ("root", [execution["object"]]), (execution, [])):
+            result = telemetry.execute_snapshot(context, {"request": {"value": tagged({"parent": parent}), "sources": []}})
+            assert [row["id"] for row in result["value"]["value"]["executions"]] == expected
+        assert len(queries) == 3
+        for parent in (producer, runtime.workspace.ref("missing"), {**execution, "workspace": "foreign"}):
+            count = len(queries)
+            with pytest.raises(ApiError) as caught:
+                telemetry.execute_snapshot(context, {"request": {"value": tagged({"parent": parent}), "sources": []}})
+            assert caught.value.error["code"] == "missing_reference"
+            assert len(queries) == count + 1
+        assert durable_rows(runtime.workspace.database) == before
+
+
+@pytest.mark.parametrize("selection", [None, [], "query", {"parent": {}}, {"extra": 1},
+    {"parent": []}, {"parent": True}, {"parent": "children"}, {"parent": {"workspace": "w"}},
+    {"parent": {"workspace": "", "object": "e"}},
+    {"parent": {"workspace": "w", "object": 3}},
+    {"parent": {"workspace": "w", "object": "e", "extra": 1}},
                                      {"labels": []}, {"labels": {"id": 3}}])
 def test_malformed_request_shapes_make_no_history_query(tmp_path, monkeypatch, selection):
     with open_workspace(tmp_path) as runtime:
@@ -249,9 +428,9 @@ def test_request_is_detached_before_one_snapshot_delegation(tmp_path, monkeypatc
         producer = node(runtime)
         for index in range(2):
             submit(runtime, producer, f"run-{index}")
-        refs, _, _ = graph(runtime, {"limit": 1, "target": producer})
+        refs, _, _ = graph(runtime, {"limit": 1, "target": producer, "parent": "root"})
         cursor = observe(runtime, refs)["next_cursor"]
-        request = {"limit": 1, "target": producer, "cursor": cursor, "labels": {}}
+        request = {"limit": 1, "target": producer, "parent": "root", "cursor": cursor, "labels": {}}
         original = deepcopy(request)
         snapshots = []
         snapshot = telemetry.Telemetry.snapshot
@@ -341,7 +520,7 @@ with open_workspace(sys.argv[1]) as runtime: runtime.invoke(json.loads(sys.argv[
         assert (tmp_path / "effects.txt").read_bytes() == effects == b"effect\n"
         for invalid in ({"limit": 0}, {"limit": True}, {"status": "complete"},
                         {"target": {}}, {"target": {**producer, "workspace": "foreign"}},
-                        {"cursor": {}}, {"cursor": "encoded-cursor"}, {"parent": None}):
+                        {"cursor": {}}, {"cursor": "encoded-cursor"}, {"parent": {}}):
             set_request(runtime, refs, invalid)
             before = durable_rows(runtime.workspace.database)
             rejected = runtime.evaluate({"node": refs["query"], "port": "value"})
