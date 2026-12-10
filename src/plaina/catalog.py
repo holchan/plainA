@@ -1,6 +1,35 @@
 """Read-only projections of canonical workspace definitions; never load leaves."""
 
-from .api import ApiError, check_schema, decode, detached, encode, plain, validate_record
+from plaina.api import (ApiError, check_schema, decode, detached, encode, plain,
+                        validate_record, validate_schema)
+
+
+MAX_REQUEST_BYTES = 65536
+_QUERY_FIELDS = frozenset(("text", "implementation_kind", "behavior", "effect",
+                           "direction", "mode", "port_type", "offset", "limit"))
+
+
+def _query_parameters(text="", *, implementation_kind=None, behavior=None, effect=None,
+                      direction=None, mode=None, port_type=None, offset=0, limit=100):
+    if type(text) is not str:
+        raise ApiError("invalid_selection", "Search text must be a string")
+    for name, value in (("implementation_kind", implementation_kind),
+                        ("behavior", behavior), ("effect", effect)):
+        if value is not None and (type(value) is not str or not value):
+            raise ApiError("invalid_selection", f"{name} must be a nonempty string or None")
+    if direction is not None and direction not in ("in", "out"):
+        raise ApiError("invalid_selection", "Direction must be in, out or None")
+    if mode is not None and mode not in ("value", "action"):
+        raise ApiError("invalid_selection", "Mode must be value, action or None")
+    if (type(offset) is not int or offset < 0
+            or type(limit) is not int or not 1 <= limit <= 1000):
+        raise ApiError("invalid_selection", "Offset must be nonnegative; limit must be 1..1000")
+    if port_type is not None:
+        port_type = detached(plain(port_type))
+        if type(port_type) is not dict:
+            raise ApiError("invalid_selection", "Port type must be a schema object or None")
+        check_schema(port_type)
+    return text.casefold(), None if port_type is None else encode(port_type)
 
 
 def _entry(ref, revision, body):
@@ -44,26 +73,9 @@ class DefinitionCatalog:
         Port filters must match the same port. Schema equality is a declaration
         filter, not a claim of connectability or execution availability.
         """
-        if type(text) is not str:
-            raise ApiError("invalid_selection", "Search text must be a string")
-        for name, value in (("implementation_kind", implementation_kind),
-                            ("behavior", behavior), ("effect", effect)):
-            if value is not None and (type(value) is not str or not value):
-                raise ApiError("invalid_selection", f"{name} must be a nonempty string or None")
-        if direction is not None and direction not in ("in", "out"):
-            raise ApiError("invalid_selection", "Direction must be in, out or None")
-        if mode is not None and mode not in ("value", "action"):
-            raise ApiError("invalid_selection", "Mode must be value, action or None")
-        if (type(offset) is not int or offset < 0
-                or type(limit) is not int or not 1 <= limit <= 1000):
-            raise ApiError("invalid_selection", "Offset must be nonnegative; limit must be 1..1000")
-        if port_type is not None:
-            port_type = detached(plain(port_type))
-            if type(port_type) is not dict:
-                raise ApiError("invalid_selection", "Port type must be a schema object or None")
-            check_schema(port_type)
-        encoded_type = None if port_type is None else encode(port_type)
-        needle = text.casefold()
+        needle, encoded_type = _query_parameters(
+            text, implementation_kind=implementation_kind, behavior=behavior, effect=effect,
+            direction=direction, mode=mode, port_type=port_type, offset=offset, limit=limit)
         entries = []
         total = 0
         with self.workspace.read() as connection:
@@ -92,3 +104,56 @@ class DefinitionCatalog:
                     entries.append(entry)
                 total += 1
         return {"entries": entries, "total": total, "offset": offset, "cursor": cursor}
+
+
+def catalog_definition(code):
+    """Declare a stateless read leaf backed by a retained copy of this module.
+
+    Runtime publication verifies the source capture, digest and installed artifact.
+    The required request has no implicit default; an explicit empty object uses
+    the ordinary query defaults.
+    """
+    code = detached(code)
+    code["entrypoint"] = "execute_query"
+    validate_record("Code", code, "invalid_declaration")
+    json_type = {"type": "object", "required": ["kind", "value"],
+                 "additionalProperties": False,
+                 "properties": {"kind": {"const": "json"}, "value": {}}}
+    request_type = detached(json_type)
+    request_type["properties"]["value"] = {
+        "type": "object", "additionalProperties": False,
+        "properties": {name: {} for name in sorted(_QUERY_FIELDS)}}
+    return {"ports": [
+        {"id": "run", "direction": "in", "mode": "action",
+         "cardinality": "one", "type": {"type": "null"}},
+        {"id": "request", "direction": "in", "mode": "value",
+         "cardinality": "one", "type": request_type},
+        {"id": "value", "direction": "out", "mode": "value",
+         "cardinality": "one", "type": json_type}],
+        "defaults": {},
+        "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
+        "execution": {"behavior": "read", "effects": ["local_read"]},
+        "implementation": {"kind": "python", "code": code}}
+
+
+def execute_query(context, inputs):
+    """Validate and detach the entire request before observing the workspace."""
+    if type(inputs) is not dict or set(inputs) != {"request"}:
+        raise ApiError("invalid_selection", "Catalog query requires one request input")
+    observation = inputs["request"]
+    validate_record("Observation", observation, "invalid_selection")
+    tagged = observation["value"]
+    if len(encode(tagged)) > MAX_REQUEST_BYTES:
+        raise ApiError("size_limit", "Catalog query request exceeds 64 KiB")
+    tagged = detached(tagged)
+    validate_schema({"type": "object", "required": ["kind", "value"],
+                     "additionalProperties": False,
+                     "properties": {"kind": {"const": "json"},
+                                    "value": {"type": "object"}}},
+                    tagged, "invalid_selection")
+    request = tagged["value"]
+    if set(request) - _QUERY_FIELDS:
+        raise ApiError("invalid_selection", "Unknown catalog query parameter")
+    _query_parameters(**request)
+    result = DefinitionCatalog(context.runtime.workspace).query(**request)
+    return {"value": {"kind": "json", "value": result}}
