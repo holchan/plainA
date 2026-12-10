@@ -114,6 +114,49 @@ captured the committed priority; a stale revision is not evidence of a failed
 edit. Reprioritizing executes no work or callbacks. It provides no cancellation,
 payload editing, retry permission or scheduler integration.
 
+## Withdraw work before the first claim
+
+`cancel(item_id, *, expected_revision)` withdraws an identified `queued` item
+only while its `attempts` list is empty. It can select any eligible identity,
+including one behind the policy head:
+
+```python
+snapshot = queue.snapshot()
+revision = queue.cancel("export-1", expected_revision=snapshot.revision)
+```
+
+Use this before claiming `export-1`. One writer transaction changes its state to
+`cancelled` and returns the committed queue revision. Its exact retained work
+record, payload, priority, enqueue time, insertion sequence and empty attempts
+remain intact. Other items, persisted limits and the next admission sequence do
+not change. Cancelled items survive reopening, remain inspectable in `snapshot()`
+and are never eligible for claims or retry reconciliation. Their identity stays
+reserved against duplicate enqueue, and they retain their item and work-byte
+capacity charges. Cancellation does not delete work or reclaim capacity.
+
+Repeating cancellation of an already cancelled, never-attempted item with the
+current revision returns that revision without writing. Identity and revision
+are still validated: a missing ID raises `missing_item`, malformed IDs or
+revisions raise `invalid_identity` or `invalid_revision`, and a stale revision
+raises `stale_revision`, even on repeat calls. Leased, completed, failed, unknown
+and explicitly retry-queued attempted items raise `item_not_editable`. Any prior
+attempt permanently crosses this cancellation boundary. Cancelled items also
+reject priority edits.
+
+Cancellation and claiming share the writer lock and revision check. When both
+target the policy head with one starting revision, only one change can commit;
+the loser receives `stale_revision`. Inspect a fresh snapshot before correcting
+that request. If the item is leased, keep its token and attempt evidence and use
+the normal lease/outcome/reconciliation operations. If it is cancelled, no claim
+is needed. A conflict or lost acknowledgement does not itself authorize retry or
+establish any effect outcome. Counter exhaustion or a storage refusal rolls back
+the entire cancellation, including its state change and revision.
+
+Queue withdrawal executes no callback and creates no dispatch attempt. It does
+not stop an executing callback, interrupt attempted work or prove that an external
+effect is absent. Hosts must manage those boundaries separately; this method
+does not change the scheduler adapter.
+
 ## Lease, settlement and recovery
 
 Each attempt records a unique bearer `token`, `claimant`, `claimed_at`,
@@ -124,12 +167,15 @@ fence obsolete queue updates; they are not external idempotency guarantees.
 | Current state | Explicit operation | Result |
 | --- | --- | --- |
 | `queued` | `claim` | New `leased` attempt |
+| `queued`, no attempts | `cancel` | Retained `cancelled` record, no attempt |
+| `cancelled`, no attempts | `cancel` with current revision | Unchanged no-op |
 | Unexpired `leased` | `renew` with current token | Extended lease |
 | Unexpired `leased` | `settle` with current token and evidence | `completed`, `failed` or `unknown` |
 | Expired `leased` | `settle(..., outcome="unknown")` with current token | `unknown` |
 | Expired `leased` or `unknown` | `reconcile` with evidence | `completed`, `failed` or explicit permission to retry |
 | Directly settled `failed` | `reconcile(..., resolution="retry")` with evidence | `queued` |
 | `completed` | Inspection | Retained terminal record; never retried |
+| `cancelled` | Inspection | Retained withdrawn record; never claimed |
 
 `renew(item_id, expected_revision=..., token=..., now=..., lease_seconds=...)`
 sets expiry to `now + lease_seconds`. It must extend the current expiry and arrive
@@ -190,7 +236,8 @@ JSON encoding of `{"id":...,"payload":...,"priority":...,"queued_at":...}` in
 that field order. Integral rationals encode as integers; other rationals use
 `{"numerator":...,"denominator":...}`. Count both existing records and the entire
 new batch, or replace the selected record's cost when reprioritizing. Terminal
-items retain their identity and budget until the caller retires the whole store.
+items, including cancelled items, retain their identity and budget until the
+caller retires the whole store.
 There is no per-item deletion API; the finite retention
 budget provides explicit backpressure.
 
@@ -207,16 +254,35 @@ budgets, stale revisions or a storage refusal publish no prefix or consumed
 sequence numbers. Enqueue consumes at most `max_items + 1` iterable elements before
 rejecting an oversized batch. Claim batches also publish atomically.
 
-The file uses SQLite format version 1 with an application identifier, short local
+The queue uses application format version 2 in SQLite with an application identifier, short local
 transactions, `BEGIN IMMEDIATE` for writers and `synchronous=FULL`. A returned
 revision means SQLite committed the records. Separate handles, threads and
 processes use SQLite locking; lock contention waits at most five seconds before a
 visible `busy` error. Close a handle after its calls finish. Process death releases
 SQLite locks; the committed lease and evidence remain. Unsupported or foreign
-databases are refused without migration or replacement, leaving their file bytes
-unchanged. Initialization checks every non-internal schema object, including
+databases are refused without replacement, leaving their file bytes unchanged.
+Initialization checks every non-internal schema object, including
 views. Only SQLite's literal `sqlite_` name prefix is excluded; `sqliteBackup`
 is a foreign object. Do not pass a workspace database as the queue path.
+
+### Upgrade from queue format 1
+
+Close all old clients before opening an existing format-1 store with this version.
+There is no mixed-version live-owner compatibility claim. Format 1's item-state
+constraint and old readers cannot represent `cancelled`; new stores use format 2.
+
+Opening a supported format-1 queue validates its application identity and stored
+limits and requires exactly the `meta` and `items` tables, apart from SQLite's
+internal objects. Extra tables, views, indexes or triggers cause
+`unsupported_format` before migration, preserving the file bytes, schema and
+records. The upgrade then rebuilds the items constraint and publishes format 2
+in one SQLite writer transaction. It copies record and attempts BLOBs byte-for-byte,
+preserving identities, sequences, existing states, original attempts and
+reconciliation evidence, revision, counters, limits and application identity.
+It dispatches or replays no work. A migration failure rolls back schema, version
+and rows together; inspect the error and resolve the storage problem before an
+explicit reopen. Mismatched or invalid limits are refused before migration.
+Reopening a supported format-2 store leaves its schema and records unchanged.
 
 Durability depends on SQLite, the local filesystem and storage honoring sync and
 locking. Network filesystems, machine/storage failure, tampered stores and live
@@ -238,11 +304,17 @@ codes include `invalid_record`, `invalid_identity`, `invalid_revision`,
 From the checkout with Python 3.13+ and pytest:
 
 ```powershell
-python -B -m pytest tests/test_durable_queue.py tests/test_queue_policy.py -q -o pythonpath=src -p no:cacheprovider --basetemp C:/tmp/plaina-queue-tests
+$env:PYTHONPATH = (Join-Path (Get-Location) 'src')
+python -B -m pytest tests/test_durable_queue.py -q -p no:cacheprovider
 ```
 
-Use a dedicated temporary directory for `--basetemp`; pytest replaces it. The
-tests use real temporary SQLite files, separate concurrent handles, a native
+Also run `tests/test_queue_policy.py` and `tests/test_scheduler.py` as consumer
+regressions. The queue-policy suite includes installed-artifact assertions:
+source-only imports do not satisfy those prerequisites. Follow the temporary
+wheel installation instructions in [development](development.md) and run all
+three suites against that installation, retaining the source-run result separately.
+
+The tests use real temporary SQLite files, separate concurrent handles, a native
 transaction refusal and a child that calls `os._exit` after writing an independent
 effect file. They verify reopen identity/order/lease/evidence, atomic rejection,
 bounded admission, lease fencing and explicit reconciliation. They establish
@@ -251,3 +323,7 @@ Priority-edit tests also compare canonical rows through independent SQLite
 connections, exercise exact rational/Unicode byte boundaries and race a claim
 against an edit using two handles and a barrier. They retain attempted inputs and
 evidence through settlement, recovery, reopening and explicit retry reconciliation.
+Cancellation tests compare exact retained rows, verify capacity retention and
+claim exclusion, and cover ordered and competing claim/cancel calls. Independently
+authored format-1 stores and a delegating SQLite connection with a late injected
+failure exercise byte-preserving migration and complete transactional rollback.
