@@ -72,6 +72,23 @@ local filesystem supporting these limits are required. Reserved device names,
 including superscript COM/LPT aliases, trailing dots/spaces and invalid punctuation
 are refused. Shorten or change the name, then submit again.
 
+`plaina.sources.validate_owned_relative_path(value)` exposes the same pure name
+validation used by create/rename and archive publication preflight. It returns the
+original string unchanged or raises `SourceError`: `invalid_command` for invalid
+syntax or an overlong native component, `size_limit` for more than 1024 characters,
+and `invalid_utf8` for unpaired surrogates. It does not construct a FileStore, open
+a workspace, inspect the filesystem or invoke a runtime command. Device checks
+include `CON .txt`, `CONIN$`, `CONOUT$` and COM/LPT superscript 1/2/3 aliases with
+extensions, regardless of case or component position. Valid names retain their
+spelling without normalization or truncation.
+
+Pure validation does not establish destination availability, access rights,
+containment against filesystem links, or root-dependent absolute-path limits.
+FileStore still checks the real destination at publication; filesystem races and
+later failures retain the existing publication/reconciliation boundary. An archive
+validates all selected destination names before dispatch but creates each File
+separately; see [archive publication failures](archives.md#publication-failures-and-retries).
+
 Runtime owns owner existence/authority checks, its object namespace, global command
 identity/fingerprints, receipts, change hints, Snapshot cursors and all state CAS.
 Validate an owner before calling `handle`; this module verifies only Ref shape and

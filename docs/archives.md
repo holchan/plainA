@@ -128,15 +128,30 @@ dot components, absolute/drive/UNC paths, backslashes, control/NUL characters,
 Windows reserved characters/devices and trailing dots/spaces reject. Symlinks
 and special files reject. Exact duplicates, case collisions, NFC-equivalent
 names and conflicts between files, directories and implicit parents reject.
-Original spelling is preserved for selection and publication.
+Device aliases include `CON .txt`, `CONIN$`, `CONOUT$` and COM/LPT superscript
+1/2/3 aliases with extensions, in any case and any component. Original spelling
+is preserved for selection and publication; names are never normalized or truncated.
 
 ## Publication failures and retries
 
 `publish_text` validates the complete archive, all selections, selected UTF-8
-and target names before the first `file.create`. It then creates separate
-immutable Files under `prefix`, returning ordered `{member, receipt}` records.
-Destination collisions or later File errors can leave a partial import. There
-is no all-archive transaction, rollback, automatic retry or batch recovery journal.
+and target names before the first `file.create`. It applies the pure
+`plaina.sources.validate_owned_relative_path(value)` interface used by FileStore
+create/rename to the prefix and every combined selected destination. In addition
+to ZIP's character-count and depth limits, each destination component must fit
+255 UTF-16 code units on Windows (two per supplementary character), or 255
+filesystem-encoded bytes elsewhere. The owned relative path limit is 1024 Unicode
+characters. These checks need no FileStore, workspace or filesystem inspection.
+Deterministic name refusals raise `ArchiveError` with code `unsafe_path`, issue
+zero runtime commands and create no receipts or File journals. Correct the name
+and explicitly import again; the unused command ID can be reused.
+
+After preflight, publication creates separate immutable Files under `prefix`,
+returning ordered `{member, receipt}` records.
+Preflight does not check destination occupancy, access rights, filesystem races
+or root-dependent absolute-path limits. Failures at those later boundaries can
+leave a partial import with earlier accepted Files and receipts intact. There is
+no all-archive transaction, rollback, automatic retry or batch recovery journal.
 
 `ArchiveError.code` identifies format, transport, path, selection and resource
 refusals. On a File rejection, `PublicationError.receipts` includes prior accepted
