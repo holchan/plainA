@@ -274,4 +274,6 @@ def text_definition(code, operation="text"):
              "cardinality": "one", "type": text_type},
             {"id": "values", "direction": "in", "mode": "value",
              "cardinality": "one", "type": values_type}]
+    result["ports"].append({"id": "run", "direction": "in", "mode": "action",
+                            "cardinality": "one", "type": {"type": "null"}})
     return result
