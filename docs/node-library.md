@@ -3,7 +3,7 @@
 `plaina.node_library.node_definition(code, operation)` builds ordinary immutable
 Runtime definition bodies. Publish them with `definition.put`, place them with
 `graph.edit`, and connect their value ports. There is no separate registry or
-executor. All eight operations are pure, have empty instance state, declare no
+executor. All nine operations are pure, have empty instance state, declare no
 effects, and make no network, model or process calls. Construction and editing
 do not activate work.
 
@@ -23,6 +23,7 @@ JSON spelling/whitespace are not preserved by a decode/encode graph.
 | `encode_text` | `input`: one text | JSON array of integer UTF-8 octets (0–255). |
 | `decode_text` | `input`: one JSON octet array | Text: strict UTF-8, without replacement or trimming. |
 | `select` | `input`: one JSON; `path`: one JSON array of strings/nonnegative integers | JSON: select nested object keys/array indices. Empty path returns the entire input. |
+| `object` | `key`: one text; `input`: one JSON | JSON object containing exactly one member: the literal key mapped to the input payload. |
 | `collect` | `items`: many JSON | JSON array of payloads, preserving order, duplicates, nulls and nested arrays. |
 | `concat` | `items`: many JSON arrays | JSON array: concatenate exactly one level. |
 | `merge` | `items`: many JSON objects | JSON object: merge disjoint keys; duplicate keys fail even when values agree. |
@@ -49,12 +50,22 @@ output cannot be connected to them solely because its current value happens to
 fit. Supply a tagged setting or an explicitly typed producer. Text ports match
 the existing Text/Join declarations.
 
+For `object`, supply `key: {"kind":"text","value":"title"}` and
+`input: {"kind":"json","value":false}` to obtain
+`{"kind":"json","value":{"title":false}}`. Either input can instead be bound
+from an ordinary compatible output. Empty, Unicode, dotted, slash-containing and
+`__proto__` keys are ordinary literal keys. Construction does not interpret paths,
+evaluate expressions, coerce values, merge objects or dereference references.
+Null, false, zero, arrays and nested objects remain distinct JSON payloads.
+Connect several `object` outputs to `merge.items` to assemble a larger object;
+duplicate constructed keys fail at `merge`, even when their values agree.
+
 ## Run a composition
 
 From the repository, make `src` importable (`$env:PYTHONPATH = 'src'` in
 PowerShell) or use an installed package containing these modules. The following
-example captures actual adapter source, parses a report, selects its names,
-collects them in binding order, and serializes the result through real Runtime.
+example captures actual adapter source, gives two independently parsed values
+named fields, merges the objects and serializes the result through real Runtime.
 It owns a temporary workspace and removes it after closing the host.
 
 ```python
@@ -84,26 +95,26 @@ with TemporaryDirectory() as directory:
             "entrypoint": "unused",  # node_definition selects the entrypoint
         }
         definitions = {}
-        for operation in ("decode_json", "select", "collect", "encode_json"):
+        for operation in ("decode_json", "object", "merge", "encode_json"):
             ref = accepted(runtime, "definition.put", {
                 "body": library.node_definition(code, operation)})["definition"]
             definitions[operation] = {"ref": ref, "revision": runtime.inspect(ref)["revision"]}
         root = accepted(runtime, "composition.create", {"name": "Report"})["composition"]
         placements = [
-            ("parse", "decode_json", {"input": {"kind": "text", "value":
-                '{"rows":[{"name":"Ada"},{"name":"Lin"}]}'}}),
-            ("first", "select", {"path": {"kind": "json", "value": ["rows", 0, "name"]}}),
-            ("second", "select", {"path": {"kind": "json", "value": ["rows", 1, "name"]}}),
-            ("names", "collect", {}),
+            ("names", "decode_json", {"input": {"kind": "text", "value": '["Ada","Lin"]'}}),
+            ("flag", "decode_json", {"input": {"kind": "text", "value": 'false'}}),
+            ("first", "object", {"key": {"kind": "text", "value": "names"}}),
+            ("second", "object", {"key": {"kind": "text", "value": "a/b"}}),
+            ("fields", "merge", {}),
             ("format", "encode_json", {}),
         ]
         edits = [{"kind": "add", "child": {"key": key, "definition": definitions[operation],
                                             "settings": settings}}
                  for key, operation, settings in placements]
         for source_key, target_key, port, order in [
-            ("parse", "first", "input", 0), ("parse", "second", "input", 0),
-            ("second", "names", "items", 20), ("first", "names", "items", 10),
-            ("names", "format", "input", 0),
+            ("names", "first", "input", 0), ("flag", "second", "input", 0),
+            ("second", "fields", "items", 20), ("first", "fields", "items", 10),
+            ("fields", "format", "input", 0),
         ]:
             edits.append({"kind": "connect", "binding": {
                 "source": {"child": source_key, "port": "value"},
@@ -111,8 +122,8 @@ with TemporaryDirectory() as directory:
         nodes = accepted(runtime, "graph.edit", {"composition": root,
             "expected_revision": runtime.inspect(root)["body"]["graph_revision"], "edits": edits})
         result = runtime.evaluate({"node": nodes["format"], "port": "value"})
-        assert result["value"] == {"kind": "text", "value": '["Ada","Lin"]'}
-        assert {"kind": "definition", **definitions["select"]} in result["sources"]
+        assert result["value"] == {"kind": "text", "value": '{"a/b":false,"names":["Ada","Lin"]}'}
+        assert {"kind": "definition", **definitions["object"]} in result["sources"]
 ```
 
 The example's `a` digest is an explicit author pin for a source checkout with no
@@ -150,7 +161,8 @@ the intended consumer; no node retries automatically.
 
 The existing [serialization limits](serialization.md#resource-limits) apply:
 1 MiB UTF-8, 64 container levels and 100,000 value occurrences by default.
-JSON collection/selection outputs use the same codec validator. Limits are not
+JSON object/collection/selection outputs use the same codec validator, including
+the extra container, key and value occurrences added by `object`. Limits are not
 configurable through these nodes. Runtime also enforces its own cumulative
 retained-value and envelope bounds. An octet array costs more than raw bytes and
 may reach those bounds before the text codec's byte ceiling. No streaming,

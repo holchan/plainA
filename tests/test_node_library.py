@@ -13,6 +13,8 @@ from plaina.api import ApiError
 from plaina.definitions import text_definition
 import plaina.node_library as library
 from plaina.runtime import open_workspace
+from plaina.serialization import Limits, encode_json
+from plaina.sources import FileStore
 
 
 def command(runtime, operation, args, identity=None):
@@ -65,6 +67,53 @@ def evaluate(runtime, node):
     return runtime.evaluate({"node": node, "port": "value"})
 
 
+def file_sink(runtime, captured):
+    # Trusted authored leaf, executed by Runtime with a real filesystem effect.
+    source = b'''from pathlib import Path
+def execute(context, inputs):
+    path = context.runtime.inspect(context.instance)["body"]["settings"]["sink"]
+    with Path(path).open("ab") as stream:
+        stream.write(inputs["input"]["value"]["value"].encode("utf-8"))
+    return {"value": inputs["input"]}
+'''
+    body = library.node_definition(captured, "encode_json")
+    body["ports"][0]["type"] = body["ports"][1]["type"]
+    body["ports"].insert(0, {"id": "run", "direction": "in", "type": {"type": "null"},
+                             "cardinality": "one", "mode": "action"})
+    body["execution"] = {"behavior": "explicit", "effects": ["local_commit"]}
+    body["implementation"]["code"].update(source=runtime.sources.retain(source),
+        sha256=hashlib.sha256(source).hexdigest(), entrypoint="execute")
+    return put(runtime, body)
+
+
+def object_composition(runtime, root, captured, sink_path, second_key="a/b.\U0001f680"):
+    definitions = {operation: put(runtime, library.node_definition(captured, operation))
+                   for operation in ("decode_json", "object", "merge", "encode_json")}
+    definitions["text"] = put(runtime, text_definition(code(runtime, importlib.import_module("plaina.text"))))
+    definitions["sink"] = file_sink(runtime, captured)
+    edits = [add("key_a", definitions["text"], state={"text": "__proto__"}),
+             add("key_b", definitions["text"], state={"text": second_key}),
+             add("value_a", definitions["text"], state={"text":
+                 '{"nested":[null,false,0,[],{"$ref":"missing/source"}]}'}),
+             add("value_b", definitions["text"], state={"text": "false"}),
+             add("parse_a", definitions["decode_json"]), add("parse_b", definitions["decode_json"]),
+             add("a", definitions["object"]), add("b", definitions["object"]),
+             add("merge", definitions["merge"]), add("encode", definitions["encode_json"]),
+             add("sink", definitions["sink"], {"sink": str(sink_path)}),
+             connect("value_a", "parse_a"), connect("value_b", "parse_b"),
+             connect("parse_a", "a"), connect("parse_b", "b"),
+             connect("key_a", "a", "key"), connect("key_b", "b", "key"),
+             # Binding insertion order deliberately differs from consumption order.
+             connect("b", "merge", "items", 20), connect("a", "merge", "items", 10),
+             connect("merge", "encode"), connect("encode", "sink")]
+    return edit(runtime, root, edits), definitions
+
+
+def execution_count(runtime):
+    with closing(sqlite3.connect(runtime.workspace.database)) as database:
+        return database.execute("SELECT count(*) FROM executions").fetchone()[0]
+
+
 @pytest.fixture
 def graph(tmp_path):
     with open_workspace(tmp_path / "workspace") as runtime:
@@ -105,6 +154,114 @@ def test_runtime_transform_values(graph, operation, settings, expected):
     definition = runtime.inspect(node)["body"]["definition"]
     assert {"kind": "definition", **definition} in result["sources"]
     assert runtime.inspect(definition["ref"])["body"]["execution"] == {"behavior": "pure", "effects": []}
+
+
+@pytest.mark.parametrize("key,payload", [
+    ("", None), ("caf\u00e9\U0001f680", False), ("a.b", 0), ("a/b", ""),
+    ("__proto__", [None, False, 0, [], {}]),
+    ("${literal}", {"$ref": "missing/source", "kind": "ref", "value": {"object": "absent"}}),
+])
+def test_object_preserves_literal_keys_and_json_payloads(graph, key, payload):
+    runtime, _, _ = graph
+    settings = {"key": text_value(key), "input": json_value(payload)}
+    node = leaf(graph, "object", settings)
+    result = evaluate(runtime, node)
+    assert result["value"] == json_value({key: payload})
+    assert type(result["value"]["value"][key]) is type(payload)
+    # Mutating returned observations and caller-owned settings cannot edit the node.
+    result["value"]["value"][key] = "changed observation"
+    settings["input"]["value"] = "changed caller input"
+    assert evaluate(runtime, node)["value"] == json_value({key: payload})
+    assert execution_count(runtime) == 0
+
+
+def test_object_declaration_uses_existing_tagged_schemas(graph):
+    _, _, captured = graph
+    body = library.node_definition(captured, "object")
+    text_schema = library.node_definition(captured, "decode_json")["ports"][0]["type"]
+    json_schema = library.node_definition(captured, "encode_json")["ports"][0]["type"]
+    assert body["ports"] == [
+        {"id": "key", "direction": "in", "type": text_schema, "cardinality": "one", "mode": "value"},
+        {"id": "input", "direction": "in", "type": json_schema, "cardinality": "one", "mode": "value"},
+        {"id": "value", "direction": "out", "type": json_schema, "cardinality": "one", "mode": "value"}]
+    assert body["state"] == {"schema": {"type": "object", "additionalProperties": False}, "initial": {}}
+    assert body["defaults"] == {}
+    assert body["execution"] == {"behavior": "pure", "effects": []}
+    assert body["implementation"]["code"] == {**captured, "entrypoint": "execute_object"}
+    body["ports"][0]["type"]["properties"]["kind"]["const"] = "changed"
+    body["ports"][1]["type"]["properties"]["kind"]["const"] = "changed"
+    body["implementation"]["code"]["sha256"] = "b" * 64
+    assert library.node_definition(captured, "object")["ports"][0]["type"] == text_schema
+    assert library.node_definition(captured, "object")["ports"][1]["type"] == json_schema
+    assert captured["sha256"] != "b" * 64
+
+
+@pytest.mark.parametrize("settings,error", [
+    ({"input": json_value("private-payload")}, "missing_port"),
+    ({"key": text_value("private-payload")}, "missing_port"),
+    ({"key": json_value("private-payload"), "input": json_value(0)}, "invalid_result"),
+    ({"key": text_value("private-payload"), "input": text_value("private-payload")}, "invalid_result"),
+    *[({"key": text_value(key), "input": json_value("private-payload")}, "invalid_command")
+      for key in (None, False, 0, [], {})],
+    ({"key": text_value("private-payload"), "input": json_value([0] * 99_998)}, "value_limit"),
+])
+def test_object_failure_blocks_output_and_explicit_sink(graph, tmp_path, settings, error):
+    runtime, root, captured = graph
+    sink_path = tmp_path / "sink.json"
+    object_definition = put(runtime, library.node_definition(captured, "object"))
+    encode = put(runtime, library.node_definition(captured, "encode_json"))
+    sink = file_sink(runtime, captured)
+    refs = edit(runtime, root, [add("object", object_definition, settings), add("encode", encode),
+        add("sink", sink, {"sink": str(sink_path)}), connect("object", "encode"), connect("encode", "sink")])
+    for node in ("object", "encode"):
+        result = evaluate(runtime, refs[node])
+        assert set(result) == {"error"}
+        assert result["error"]["code"] == error
+        assert "private-payload" not in str(result)
+    failed = runtime.invoke({"id": "invalid-object", "op": "execution.submit", "args": {
+        "target": {"node": refs["sink"], "port": "run"}, "expected_definition": sink["revision"],
+        "inputs": {}, "parent": None}})
+    assert failed["error"]["code"] == error
+    assert not failed["refs"]
+    assert "private-payload" not in str(failed)
+    assert not sink_path.exists()
+    assert execution_count(runtime) == 0
+
+
+@pytest.mark.parametrize("port", ["key", "input"])
+def test_object_invalid_unicode_is_rejected_at_runtime_admission(graph, port):
+    runtime, root, captured = graph
+    definition = put(runtime, library.node_definition(captured, "object"))
+    settings = {"key": text_value("private-payload"), "input": json_value("private-payload")}
+    settings[port]["value"] += "\ud800"
+    before = runtime.inspect(root)
+    result = runtime.invoke({"id": "invalid-unicode", "op": "graph.edit", "args": {
+        "composition": root, "expected_revision": before["body"]["graph_revision"],
+        "edits": [add("object", definition, settings)]}})
+    assert result["error"]["code"] == "invalid_utf8"
+    assert "private-payload" not in str(result)
+    assert runtime.inspect(root) == before
+    assert execution_count(runtime) == 0
+
+
+@pytest.mark.parametrize("budget", ["byte", "depth", "value"])
+def test_object_wrapper_obeys_strict_codec_output_budgets(budget):
+    # Each payload fits the codec on its own; adding the object exceeds a budget.
+    if budget == "byte":
+        payload = "x" * (Limits().max_bytes - 2)
+    elif budget == "depth":
+        payload = 0
+        for _ in range(Limits().max_depth):
+            payload = [payload]
+    else:
+        payload = [0] * (Limits().max_values - 2)
+    encode_json(payload)
+    inputs = {"key": {"value": text_value("private-payload"), "sources": []},
+              "input": {"value": json_value(payload), "sources": []}}
+    with pytest.raises(ApiError) as caught:
+        library.execute_object(None, inputs)
+    assert caught.value.error["code"] == budget + "_limit"
+    assert "private-payload" not in str(caught.value.error)
 
 
 @pytest.mark.parametrize("operation,settings,error", [
@@ -190,9 +347,10 @@ def test_declarations_are_detached_and_reject_unknown_operations(graph):
         assert caught.value.error["code"] == "invalid_declaration"
 
 
-def test_source_digest_is_validated_by_real_runtime(graph):
+@pytest.mark.parametrize("operation", ["decode_json", "object"])
+def test_source_digest_is_validated_by_real_runtime(graph, operation):
     runtime, _, captured = graph
-    body = library.node_definition(captured, "decode_json")
+    body = library.node_definition(captured, operation)
     body["implementation"]["code"]["sha256"] = "b" * 64
     receipt = runtime.invoke({"id": "bad-source", "op": "definition.put", "args": {"body": body}})
     assert receipt["error"]["code"] == "integrity_error"
@@ -307,6 +465,108 @@ def test_composition_captures_revisions_and_saved_outputs_survive_edits_and_reop
         assert evaluate(runtime, refs["encode"])["error"]["code"] == "invalid_index"
         capture = runtime.read({"kind": "capture", "capture": captured["source"]})
         assert hashlib.sha256(capture["value"]["value"].encode()).hexdigest() == captured["sha256"]
+
+
+@pytest.mark.parametrize("changed_source,new_text,expected_object,expected_text", [
+    ("value_a", '[true,0,null]', {"__proto__": [True, 0, None], "a/b.\U0001f680": False},
+     '{"__proto__":[true,0,null],"a/b.\U0001f680":false}'),
+    ("key_a", "", {"": {"nested": [None, False, 0, [], {"$ref": "missing/source"}]},
+                   "a/b.\U0001f680": False},
+     '{"":{"nested":[null,false,0,[],{"$ref":"missing/source"}]},"a/b.\U0001f680":false}'),
+])
+def test_dynamic_objects_preserve_consumed_facts_after_edits_and_reopen(
+        tmp_path, changed_source, new_text, expected_object, expected_text):
+    workspace = tmp_path / "workspace"
+    sink_path = tmp_path / "sink.json"
+    original_object = {"__proto__": {"nested": [None, False, 0, [], {"$ref": "missing/source"}]},
+                       "a/b.\U0001f680": False}
+    original_text = '{"__proto__":{"nested":[null,false,0,[],{"$ref":"missing/source"}]},"a/b.\U0001f680":false}'
+    with open_workspace(workspace) as runtime:
+        assert isinstance(runtime.sources, FileStore)
+        captured = code(runtime, library)
+        adapter_observation = runtime.read({"kind": "capture", "capture": captured["source"]})
+        assert adapter_observation["value"] == text_value(Path(library.__file__).read_bytes().decode("utf-8"))
+        root = command(runtime, "composition.create", {"name": "Dynamic fields"})["refs"]["composition"]
+        refs, definitions = object_composition(runtime, root, captured, sink_path)
+        assert not sink_path.exists()
+        assert execution_count(runtime) == 0
+        assert evaluate(runtime, refs["a"])["value"] == json_value({"__proto__": original_object["__proto__"]})
+        assert evaluate(runtime, refs["b"])["value"] == json_value({"a/b.\U0001f680": False})
+        assert evaluate(runtime, refs["merge"])["value"] == json_value(original_object)
+        assert evaluate(runtime, refs["encode"])["value"] == text_value(original_text)
+        assert evaluate(runtime, refs["sink"])["error"]["code"] == "activation_required"
+        assert not sink_path.exists()
+        assert execution_count(runtime) == 0
+        originals = {key: evaluate(runtime, refs[key]) for key in ("key_a", "key_b", "value_a", "value_b")}
+        args = {"target": {"node": refs["sink"], "port": "run"},
+                "expected_definition": definitions["sink"]["revision"], "inputs": {}, "parent": None}
+        receipt = command(runtime, "execution.submit", args, "publish-object")
+        assert sink_path.read_bytes() == original_text.encode("utf-8")
+        assert execution_count(runtime) == 1
+        request = {"kind": "execution_output", "execution": receipt["refs"]["execution"], "port": "value"}
+        saved = runtime.read(request)
+        assert saved["value"] == text_value(original_text)
+        consumed = runtime.inspect(receipt["refs"]["execution"])["body"]["inputs"]
+        assert consumed["input"]["value"] == text_value(original_text)
+        for definition in definitions.values():
+            assert {"kind": "definition", **definition} in saved["sources"]
+        for observation in originals.values():
+            assert all(source in saved["sources"] for source in observation["sources"])
+        retained = [(source["ref"], runtime.read({"kind": "capture", "capture": source["ref"]}))
+                    for source in saved["sources"] if source["kind"] == "capture"]
+        # Explicit text consumption retains the exact encoded document in FileStore.
+        assert any(observation["value"] == text_value(original_text) for _, observation in retained)
+        old_revision = runtime.inspect(refs[changed_source])["body"]["state_revision"]
+        command(runtime, "state.compare_set", {"instance": refs[changed_source],
+            "expected_revision": old_revision, "value": {"text": new_text}})
+        assert evaluate(runtime, refs["merge"])["value"] == json_value(expected_object)
+        revised = evaluate(runtime, refs["encode"])
+        assert revised["value"] == text_value(expected_text)
+        assert {"kind": "state", "ref": refs[changed_source], "revision": old_revision} not in revised["sources"]
+        assert command(runtime, "execution.submit", args, "publish-object") == receipt
+        assert sink_path.read_bytes() == original_text.encode("utf-8")
+        assert runtime.read(request) == saved
+        assert runtime.inspect(receipt["refs"]["execution"])["body"]["inputs"] == consumed
+    with open_workspace(workspace) as runtime:
+        assert runtime.read(request) == saved
+        assert runtime.inspect(receipt["refs"]["execution"])["body"]["inputs"] == consumed
+        assert evaluate(runtime, refs["merge"])["value"] == json_value(expected_object)
+        assert evaluate(runtime, refs["encode"])["value"] == text_value(expected_text)
+        assert runtime.read({"kind": "capture", "capture": captured["source"]}) == adapter_observation
+        for capture, observation in retained:
+            assert runtime.read({"kind": "capture", "capture": capture}) == observation
+        assert command(runtime, "execution.submit", args, "publish-object") == receipt
+        assert execution_count(runtime) == 1
+        assert sink_path.read_bytes() == original_text.encode("utf-8")
+
+
+def test_dynamic_duplicate_keys_fail_at_merge_and_allow_explicit_retry(graph, tmp_path):
+    runtime, root, captured = graph
+    sink_path = tmp_path / "sink.json"
+    refs, definitions = object_composition(runtime, root, captured, sink_path, second_key="__proto__")
+    assert evaluate(runtime, refs["a"])["value"] == json_value({
+        "__proto__": {"nested": [None, False, 0, [], {"$ref": "missing/source"}]}})
+    assert evaluate(runtime, refs["b"])["value"] == json_value({"__proto__": False})
+    assert evaluate(runtime, refs["merge"])["error"]["code"] == "duplicate_key"
+    args = {"target": {"node": refs["sink"], "port": "run"},
+            "expected_definition": definitions["sink"]["revision"], "inputs": {}, "parent": None}
+    failed = runtime.invoke({"id": "duplicate-fields", "op": "execution.submit", "args": args})
+    assert failed["error"]["code"] == "duplicate_key"
+    assert "__proto__" not in str(failed)
+    assert not sink_path.exists()
+    assert execution_count(runtime) == 0
+    revision = runtime.inspect(refs["key_b"])["body"]["state_revision"]
+    command(runtime, "state.compare_set", {"instance": refs["key_b"],
+        "expected_revision": revision, "value": {"text": "separate"}})
+    expected = '{"__proto__":{"nested":[null,false,0,[],{"$ref":"missing/source"}]},"separate":false}'
+    assert evaluate(runtime, refs["encode"])["value"] == text_value(expected)
+    assert not sink_path.exists()
+    assert execution_count(runtime) == 0
+    receipt = command(runtime, "execution.submit", args, "corrected-fields")
+    assert runtime.read({"kind": "execution_output", "execution": receipt["refs"]["execution"],
+                         "port": "value"})["value"] == text_value(expected)
+    assert sink_path.read_bytes() == expected.encode("utf-8")
+    assert execution_count(runtime) == 1
 
 
 def test_documented_runtime_example():
