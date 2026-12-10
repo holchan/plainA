@@ -1,10 +1,14 @@
 """Expected graph records exercise clipboard edits independently of the mapper."""
 
 import json
+import subprocess
+import sys
+import uuid
 
 import pytest
 
-from plaina.graph_clipboard import ClipboardError, copy_selection, paste_selection
+from plaina.edit_history import EditHistory
+from plaina.graph_clipboard import ClipboardError, copy_selection, delete_selection, paste_selection
 
 
 def source_graph():
@@ -69,6 +73,168 @@ def expected_paste():
              "target": {"node": "new-join", "port": "parts"}, "label": "content"},
         ],
     }
+
+
+def deletion_graph():
+    graph = source_graph()
+    graph["references"] = {"nodes": ["join", "sink"], "values": [True, False, None, 1, 0]}
+    graph["edges"].extend([
+        {"id": "join-sink-parallel", "source": {"node": "join", "port": "value"},
+         "target": {"node": "sink", "port": "text"}},
+        {"id": "join-loop", "source": {"node": "join", "port": "value"},
+         "target": {"node": "join", "port": "parts"}},
+        {"id": "text-sink", "source": {"node": "text", "port": "value", "ref": "join"},
+         "target": {"node": "sink", "port": "text", "extra": [False, None, 0]},
+         "metadata": {"reference": {"id": "join"}, "enabled": True}},
+    ])
+    return graph
+
+
+def expected_join_deletion():
+    return {
+        "viewport": {"x": 7, "y": 9, "zoom": 1.5},
+        "nodes": [
+            {"id": "text", "label": "Text Ω", "x": -10, "y": 20,
+             "ports": [{"id": "value", "label": "Value", "direction": "out", "type": "text"}],
+             "value": {"lines": ["draft", None, False, 3], "reference": {"id": "external-file"}}},
+            {"id": "sink", "label": "Save", "x": 90, "y": 100,
+             "ports": [{"id": "text", "label": "Text", "direction": "in"},
+                       {"id": "value", "label": "Value", "direction": "out"}]},
+        ],
+        "edges": [
+            {"id": "sink-loop", "source": {"node": "sink", "port": "value"},
+             "target": {"node": "sink", "port": "text"}},
+            {"id": "text-sink", "source": {"node": "text", "port": "value", "ref": "join"},
+             "target": {"node": "sink", "port": "text", "extra": [False, None, 0]},
+             "metadata": {"reference": {"id": "join"}, "enabled": True}},
+        ],
+        "references": {"nodes": ["join", "sink"], "values": [True, False, None, 1, 0]},
+    }
+
+
+@pytest.mark.parametrize("selected,expected,removed_nodes,removed_edges", [
+    (["join"], expected_join_deletion(), ("join",),
+     ("text-join", "join-sink", "sink-join", "join-sink-parallel", "join-loop")),
+    ([], deletion_graph(), (), ()),
+    (["sink", "text", "join"],
+     {"viewport": {"x": 7, "y": 9, "zoom": 1.5}, "nodes": [], "edges": [],
+      "references": {"nodes": ["join", "sink"], "values": [True, False, None, 1, 0]}},
+     ("text", "join", "sink"),
+     ("text-join", "join-sink", "sink-join", "sink-loop", "join-sink-parallel",
+      "join-loop", "text-sink")),
+], ids=["partial", "empty", "complete"])
+def test_delete_preserves_exact_survivors_and_reports_incident_edges_in_source_order(
+    selected, expected, removed_nodes, removed_edges,
+):
+    graph = deletion_graph()
+    original_selection = selected.copy()
+    result = delete_selection(graph, selected)
+    # JSON comparison also distinguishes booleans from Python's equal integers.
+    assert json.dumps(result.graph) == json.dumps(expected)
+    assert result.removed_node_ids == removed_nodes
+    assert result.removed_edge_ids == removed_edges
+    assert graph == deletion_graph()
+    assert selected == original_selection
+    history = EditHistory(graph)
+    assert history.record(graph, result.graph, label="delete selection") is bool(selected)
+    assert len(history) == int(bool(selected))
+    if selected:
+        assert json.dumps(history.undo()) == json.dumps(deletion_graph())
+        assert json.dumps(history.redo()) == json.dumps(expected)
+    else:
+        assert history.current == deletion_graph()
+
+
+def test_delete_multiple_nodes_removes_internal_cycle_parallel_and_self_edges():
+    result = delete_selection(deletion_graph(), ["sink", "join"])
+    assert result.graph == {
+        "viewport": {"x": 7, "y": 9, "zoom": 1.5},
+        "nodes": [
+            {"id": "text", "label": "Text Ω", "x": -10, "y": 20,
+             "ports": [{"id": "value", "label": "Value", "direction": "out", "type": "text"}],
+             "value": {"lines": ["draft", None, False, 3], "reference": {"id": "external-file"}}},
+        ],
+        "edges": [],
+        "references": {"nodes": ["join", "sink"], "values": [True, False, None, 1, 0]},
+    }
+    assert result.removed_node_ids == ("join", "sink")
+    assert result.removed_edge_ids == (
+        "text-join", "join-sink", "sink-join", "sink-loop", "join-sink-parallel",
+        "join-loop", "text-sink",
+    )
+
+
+@pytest.mark.parametrize("selected", [[], ["join"]], ids=["empty", "partial"])
+def test_delete_results_detach_all_nested_survivors_and_aliased_values(selected):
+    graph = deletion_graph()
+    graph["references"]["shared"] = graph["nodes"][0]["value"]
+    original = json.dumps(graph)
+    first = delete_selection(graph, selected)
+    second = delete_selection(graph, selected)
+    expected = json.dumps(second.graph)
+    first.graph["nodes"][0]["value"]["lines"].clear()
+    assert first.graph["references"]["shared"]["lines"] == ["draft", None, False, 3]
+    first.graph["references"]["shared"]["reference"]["id"] = "changed"
+    first.graph["nodes"][0]["ports"][0]["label"] = "changed"
+    first.graph["edges"][-1]["target"]["extra"].append("changed")
+    first.graph["edges"][-1]["metadata"]["reference"]["id"] = "changed"
+    first.graph["viewport"]["zoom"] = 5
+    first.graph["references"]["values"].clear()
+    assert json.dumps(graph) == original
+    assert json.dumps(second.graph) == expected
+    graph["nodes"][0]["value"]["reference"].clear()
+    graph["edges"][-1]["source"].clear()
+    assert json.dumps(second.graph) == expected
+
+
+def test_delete_and_history_leave_real_effect_and_referenced_file_untouched(tmp_path, monkeypatch):
+    referenced = tmp_path / "reference.txt"
+    referenced.write_bytes(b"keep referenced contents\r\n")
+    effect = tmp_path / "effect.txt"
+    script = tmp_path / "node.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(effect)!r}).open('a', encoding='utf-8') as output:\n"
+        "    output.write('executed\\n')\n"
+        f"Path({str(referenced)!r}).write_bytes(b'node changed reference')\n",
+        encoding="utf-8",
+    )
+    command = [sys.executable, "-I", str(script)]
+    # Establish that this exact scratch node really has an observable effect.
+    ran = subprocess.run(command, capture_output=True, text=True, timeout=15,
+                         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+    assert ran.returncode == 0, ran.stderr
+    assert effect.read_text(encoding="utf-8") == "executed\n"
+    assert referenced.read_bytes() == b"node changed reference"
+    referenced.write_bytes(b"keep referenced contents\r\n")
+    effect_bytes = effect.read_bytes()
+    graph = deletion_graph()
+    graph["nodes"][1].update(command=command, code=script.read_text(encoding="utf-8"),
+                              file={"path": str(referenced), "id": "external-file"})
+    original = json.dumps(graph)
+    history = EditHistory(graph)
+    allocator_calls = []
+
+    def forbidden_allocator(*args, **kwargs):
+        allocator_calls.append((args, kwargs))
+        pytest.fail("presentation edit allocated an ID")
+
+    def forbidden_execution(*args, **kwargs):
+        pytest.fail("presentation edit launched a node")
+
+    monkeypatch.setattr(uuid, "uuid4", forbidden_allocator)
+    monkeypatch.setattr(subprocess, "Popen", forbidden_execution)
+    result = delete_selection(graph, ["join"])
+    assert json.dumps(result.graph) == json.dumps(expected_join_deletion())
+    assert history.record(graph, result.graph, label="delete Join")
+    assert len(history) == 1
+    for _ in range(2):
+        assert json.dumps(history.undo()) == original
+        assert json.dumps(history.redo()) == json.dumps(expected_join_deletion())
+        assert effect.read_bytes() == effect_bytes
+        assert referenced.read_bytes() == b"keep referenced contents\r\n"
+    assert allocator_calls == []
+    assert json.dumps(graph) == original
 
 
 def fresh_id(kind, identity):
@@ -196,8 +362,54 @@ def test_copy_and_paste_share_no_mutable_containers_even_for_aliased_source_valu
     ("text", "invalid_selection"), ([None], "invalid_id"), ([""], "invalid_id"),
     (["x" * 257], "invalid_id"), (["bad\n"], "invalid_id"), (["Ω" * 129], "invalid_id"),
 ])
-def test_invalid_selection_is_rejected(selection, code):
-    rejects(code, copy_selection, source_graph(), selection)
+@pytest.mark.parametrize("operation", [copy_selection, delete_selection])
+def test_invalid_selection_is_rejected(selection, code, operation):
+    graph = source_graph()
+    before_selection = json.dumps(selection)
+    history = EditHistory(graph)
+    with pytest.raises(ClipboardError, match=f"^{code}$"):
+        result = operation(graph, selection)
+        history.record(graph, result.graph)
+    assert graph == source_graph()
+    assert json.dumps(selection) == before_selection
+    assert len(history) == 0
+    assert history.current == source_graph()
+
+
+@pytest.mark.parametrize("selection,code", [
+    (None, "invalid_selection"), (("text",), "unsupported_type"), ([True], "invalid_id"),
+    (["text"] * 1001, "invalid_selection"), (["x" * 1_048_577], "byte_limit"),
+    ([None] * 100_001, "value_limit"),
+], ids=["null", "tuple", "boolean-id", "selection-count", "selection-bytes", "selection-values"])
+def test_delete_invalid_or_oversized_selection_does_not_record_an_edit(selection, code):
+    graph = source_graph()
+    original = json.dumps(selection)
+    history = EditHistory(graph)
+    with pytest.raises(ClipboardError, match=f"^{code}$"):
+        result = delete_selection(graph, selection)
+        history.record(graph, result.graph)
+    assert graph == source_graph()
+    assert json.dumps(selection) == original
+    assert len(history) == 0
+    assert history.current == source_graph()
+
+
+def test_delete_accepts_full_selection_at_node_limit_and_validates_selection_depth():
+    graph = {"nodes": [{"id": str(index), "label": "Text", "x": 0, "y": 0, "ports": []}
+                       for index in range(1000)], "edges": [], "metadata": {"saved": None}}
+    selection = [str(index) for index in reversed(range(1000))]
+    result = delete_selection(graph, selection)
+    assert result.graph == {"nodes": [], "edges": [], "metadata": {"saved": None}}
+    assert result.removed_node_ids == tuple(str(index) for index in range(1000))
+    assert result.removed_edge_ids == ()
+    nested = None
+    for _ in range(33):
+        nested = [nested]
+    original = json.dumps(nested)
+    rejects("depth_limit", delete_selection, graph, nested)
+    assert json.dumps(nested) == original
+    assert len(graph["nodes"]) == 1000
+    assert selection == [str(index) for index in reversed(range(1000))]
 
 
 @pytest.mark.parametrize("change,code", [
@@ -225,6 +437,17 @@ def test_malformed_graphs_are_rejected_even_outside_selection_before_id_allocati
     graph = source_graph()
     change(graph)
     rejects(code, copy_selection, graph, ["text"])
+    original = json.dumps(graph)
+    for selection in ([], ["text"], ["sink", "join", "text"]):
+        selected_before = selection.copy()
+        history = EditHistory(graph)
+        with pytest.raises(ClipboardError, match=f"^{code}$"):
+            result = delete_selection(graph, selection)
+            history.record(graph, result.graph)
+        assert json.dumps(graph) == original
+        assert selection == selected_before
+        assert len(history) == 0
+        assert json.dumps(history.current) == original
 
     def forbidden(*args):
         pytest.fail("invalid graph called allocator")
@@ -309,6 +532,8 @@ def test_hostile_or_unbounded_node_values_are_rejected_without_interpretation(va
     graph["nodes"][0]["value"] = value
     rejects(code, copy_selection, graph, ["text"])
     rejects(code, paste, source_graph(), graph)
+    rejects(code, delete_selection, graph, ["sink"])
+    assert graph["nodes"][0]["value"] is value
 
 
 def test_cycles_depth_and_value_counts_have_visible_bounded_failures():
@@ -317,13 +542,19 @@ def test_cycles_depth_and_value_counts_have_visible_bounded_failures():
     cycle.append(cycle)
     graph["nodes"][0]["value"] = cycle
     rejects("cyclic_value", copy_selection, graph, ["text"])
+    rejects("cyclic_value", delete_selection, graph, ["sink"])
+    assert graph["nodes"][0]["value"] is cycle and cycle[0] is cycle
     nested = None
     for _ in range(33):
         nested = [nested]
     graph["nodes"][0]["value"] = nested
     rejects("depth_limit", copy_selection, graph, ["text"])
+    rejects("depth_limit", delete_selection, graph, ["sink"])
+    assert graph["nodes"][0]["value"] is nested
     graph["nodes"][0]["value"] = [None] * 100_001
     rejects("value_limit", copy_selection, graph, ["text"])
+    rejects("value_limit", delete_selection, graph, ["sink"])
+    assert graph["nodes"][0]["value"] == [None] * 100_001
 
 
 def test_custom_objects_never_run_conversion_copy_iteration_or_execution_hooks():
@@ -349,7 +580,10 @@ def test_custom_objects_never_run_conversion_copy_iteration_or_execution_hooks()
         graph["nodes"][0]["value"] = value
         rejects("unsupported_type", copy_selection, graph, ["text"])
         rejects("unsupported_type", paste, {"nodes": [], "edges": []}, graph)
+        rejects("unsupported_type", delete_selection, graph, ["sink"])
+        assert graph["nodes"][0]["value"] is value
     rejects("unsupported_type", copy_selection, HostileDict(), [])
+    rejects("unsupported_type", delete_selection, HostileDict(), [])
 
 
 def test_graph_port_and_combined_destination_bounds():
@@ -360,11 +594,14 @@ def test_graph_port_and_combined_destination_bounds():
     rejects("graph_limit", paste, graph, {"nodes": [node], "edges": []})
     graph["nodes"].append(dict(node, id="1000"))
     rejects("graph_limit", copy_selection, graph, [])
+    rejects("graph_limit", delete_selection, graph, ["0"])
     node["ports"] = [{"id": str(index), "label": "P", "direction": "out"} for index in range(257)]
     rejects("invalid_ports", copy_selection, {"nodes": [node], "edges": []}, ["a"])
+    rejects("invalid_ports", delete_selection, {"nodes": [node], "edges": []}, ["a"])
     graph = source_graph()
     graph["edges"] = [dict(graph["edges"][0], id=str(index)) for index in range(5001)]
     rejects("graph_limit", copy_selection, graph, [])
+    rejects("graph_limit", delete_selection, graph, ["text"])
 
 
 def test_output_byte_budget_is_checked_after_merging_and_generation():
