@@ -89,6 +89,17 @@ class ItemSnapshot:
 
 
 @dataclass(frozen=True)
+class QueuePage:
+    """A detached insertion-ordered page of stored states at one revision."""
+
+    revision: int
+    items: tuple[dict, ...]
+    total: int
+    offset: int
+    limit: int
+
+
+@dataclass(frozen=True)
 class Claims:
     """Only the items admitted by this claim, in policy order."""
 
@@ -320,6 +331,27 @@ class DurableQueue:
             revision = self._revision(db)
             item = self._item(db.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone())
             return ItemSnapshot(revision, item)
+
+    def query(self, *, state: str | None = None, offset: int = 0, limit: int = 50) -> QueuePage:
+        """Browse stored state without recovering work or decoding unrelated bodies.
+
+        Each call observes one revision. Restart pagination if revisions differ
+        and the caller requires a consistent traversal.
+        """
+        if ((state is not None and (type(state) is not str or state not in _STATES))
+                or type(offset) is not int or offset < 0
+                or type(limit) is not int or not 1 <= limit <= 100):
+            raise QueueError("invalid_selection")
+        where = "" if state is None else " WHERE state=?"
+        parameters = () if state is None else (state,)
+        with self._transaction() as db:
+            revision = self._revision(db)
+            total = db.execute("SELECT count(*) FROM items" + where, parameters).fetchone()[0]
+            # Do not bind arbitrarily large Python offsets to SQLite's int64.
+            items = () if offset >= total else tuple(self._item(row) for row in db.execute(
+                "SELECT * FROM items" + where + " ORDER BY sequence LIMIT ? OFFSET ?",
+                (*parameters, limit, offset)))
+            return QueuePage(revision, items, total, offset, limit)
 
     def enqueue(self, records: Iterable[Record], *, expected_revision: int) -> int:
         """Atomically admit an entire nonempty batch; identities remain reserved."""
