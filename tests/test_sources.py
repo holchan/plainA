@@ -12,7 +12,7 @@ import sys
 
 import pytest
 
-from plaina.sources import FileStore, MAX_BYTES, SourceError
+from plaina.sources import FileStore, MAX_BYTES, SourceError, validate_owned_relative_path
 
 
 OWNER = {"workspace": "notes", "object": "Research"}
@@ -55,6 +55,26 @@ def capture_count(store):
 
 def persistent_bytes(root):
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("path", ["Research/notes.txt", "combining/e\u0301.txt", "\u7814\u7a76/\U0001f9ed.txt",
+                                  "x" * 255, "/".join(["x" * 255] * 3 + ["x" * 254, "x"])])
+def test_pure_owned_relative_path_preserves_valid_names_without_workspace(path):
+    assert validate_owned_relative_path(path) == path
+
+
+@pytest.mark.parametrize("path,code", [
+    (None, "invalid_command"), ("", "invalid_command"), ("../escape", "invalid_command"),
+    ("bad/\ud800", "invalid_utf8"), ("x" * 1025, "size_limit"),
+    ("x" * 256, "invalid_command"), ("folder/CON .txt", "invalid_command"),
+    ("folder/cOnIn$.txt", "invalid_command"), ("CoNoUt$/file.txt", "invalid_command"),
+    *(("folder/" + device + suffix + ".txt", "invalid_command")
+      for device in ["cOm", "LpT"] for suffix in "\u00b9\u00b2\u00b3"),
+])
+def test_pure_owned_relative_path_error_categories_without_workspace(path, code):
+    with pytest.raises(SourceError) as caught:
+        validate_owned_relative_path(path)
+    assert caught.value.error["code"] == code
 
 
 def child(script, *args):
@@ -501,9 +521,24 @@ print(json.dumps(s.read({'kind':'capture','capture':json.loads(sys.argv[2])})['v
 
 @pytest.mark.parametrize("operation", ["create", "rename"])
 @pytest.mark.parametrize("name", ["x" * 255,
-                                  "\u00e9" * (255 if os.name == "nt" else 127),
-                                  "\U0001f9ed" * (127 if os.name == "nt" else 63) + "x"])
+                                  "\u00e9" * (255 if os.name == "nt" else 127) + ("" if os.name == "nt" else "x"),
+                                  "\U0001f9ed" * (127 if os.name == "nt" else 63) + ("x" if os.name == "nt" else "xxx")])
 def test_native_component_boundary_unicode_bytes_and_codepoints_recover(store, operation, name):
+    native_units = lambda value: len(value.encode("utf-16-le")) // 2 if os.name == "nt" else len(os.fsencode(value))
+    assert native_units(name) == 255
+    assert native_units(name + "x") == 256
+    prior = create(store, path="Research/retained.txt", operation_id="prior", content="keep")
+    before = persistent_bytes(store.root)
+    with pytest.raises(SourceError) as caught:
+        if operation == "create":
+            create(store, path="Research/" + name + "x", operation_id="overflow")
+        else:
+            store.handle("object.rename", {"target": prior["file"],
+                         "expected_revision": store.inspect(prior["file"])[0], "name": name + "x"},
+                         operation_id="overflow")
+    assert caught.value.error["code"] == "invalid_command"
+    assert persistent_bytes(store.root) == before
+    assert captured(FileStore(store.root, "notes"), prior["capture"])["value"]["value"] == "keep"
     refs = create(store, path="Research/" + (name if operation == "create" else "prior.txt"),
                   content="alpha\n\u03b2eta\r\n\U0001f9ed")
     if operation == "rename":
@@ -514,7 +549,7 @@ def test_native_component_boundary_unicode_bytes_and_codepoints_recover(store, o
     reopened = FileStore(store.root, "notes")
     assert captured(reopened, refs["capture"], selection={"start": 12, "end": 13})["value"] == {
         "kind": "text", "value": "\U0001f9ed"}
-    assert sql(store, "SELECT body FROM source_bodies") == [(RAW,)]
+    assert sorted(sql(store, "SELECT body FROM source_bodies")) == sorted([(RAW,), (b"keep",)])
     assert sql(store, "SELECT count(*) FROM source_pending") == [(0,)]
 
 

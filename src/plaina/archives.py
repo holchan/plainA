@@ -17,6 +17,8 @@ import unicodedata
 import zipfile
 import zlib
 
+from plaina.sources import SourceError, validate_owned_relative_path
+
 
 class ArchiveError(ValueError):
     """A deliberate format, selection or resource refusal."""
@@ -83,12 +85,13 @@ def _path(name, limits, *, directory=False):
     parts = path.split("/")
     if len(parts) > limits.depth:
         raise ArchiveError("size_limit", "ZIP path exceeds the depth limit")
-    reserved = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
-                *(f"LPT{i}" for i in range(1, 10))}
+    reserved = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+                *(f"COM{i}" for i in "123456789\u00b9\u00b2\u00b3"),
+                *(f"LPT{i}" for i in "123456789\u00b9\u00b2\u00b3")}
     for part in parts:
         if (not part or part in {".", ".."} or len(part) > limits.component_chars
                 or part[-1] in " ." or re.search(r'[<>:"\\|?*\x00-\x1f\x7f]', part)
-                or part.split(".")[0].upper() in reserved):
+                or part.split(".")[0].rstrip(" ").upper() in reserved):
             raise ArchiveError("unsafe_path", "Use a bounded portable relative ZIP name")
     return parts
 
@@ -358,6 +361,12 @@ def publish_text(runtime, archive, names, *, owner, prefix, command_id):
         raise ArchiveError("invalid_command", "Supply an explicit publication command id")
     pending = [(m.name, prefix + "/" + m.name, _decode_member(m, None)) for m in selected]
     _names(((path, False) for _, path, _ in pending), limits)
+    try:
+        validate_owned_relative_path(prefix)
+        for _, path, _ in pending:
+            validate_owned_relative_path(path)
+    except SourceError as exc:
+        raise ArchiveError("unsafe_path", str(exc)) from exc
     receipts = []
     for index, (name, path, text) in enumerate(pending):
         command = {"id": f"{command_id}:{index}", "op": "file.create", "args": {

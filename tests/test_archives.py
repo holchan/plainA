@@ -5,6 +5,7 @@ from contextlib import closing
 from hashlib import sha256
 from io import BytesIO
 from itertools import repeat
+import os
 from pathlib import Path
 import sqlite3
 import stat
@@ -89,6 +90,26 @@ def captured(runtime, owner, text, command_id="input"):
     return accepted(runtime, command_id, "file.create", {
         "owner": owner, "relative_path": command_id + ".txt", "content": text,
         "encoding": "utf-8", "immutable": True})["refs"]["capture"]
+
+
+class CountedRuntime:
+    """Observe dispatch without replacing validation, publication or persistence."""
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self.calls = []
+
+    def invoke(self, command):
+        self.calls.append(command)
+        return self.runtime.invoke(command)
+
+
+def database_records(root):
+    """Read every persisted record independently, including receipts and journals."""
+    with closing(sqlite3.connect(root / ".plaina/workspace.sqlite3")) as db:
+        tables = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+        return {table: db.execute('SELECT * FROM "' + table.replace('"', '""') + '" ORDER BY rowid').fetchall()
+                for table in tables}
 
 
 def test_safe_roundtrip_independent_zipfile_crc_exact_bytes_and_selected_revision(workspace, tmp_path):
@@ -457,6 +478,108 @@ def test_validation_of_all_selected_text_and_targets_precedes_publication(worksp
     assert not (runtime.workspace.path / ".plaina/files/import/a.txt").exists()
     with pytest.raises(ArchiveError):
         publish_text(runtime, archive, ["a.txt"], owner=owner, prefix="../outside", command_id="extract")
+
+
+@pytest.mark.parametrize("component", [
+    "\U0001f9ed" * 128, "CON .txt", "cOnIn$.txt", "CoNoUt$",
+    "com\u00b9.txt", "COM\u00b2.log", "Com\u00b3.txt",
+    "LpT\u00b9.txt", "lpt\u00b2.log", "LPT\u00b3.txt",
+])
+@pytest.mark.parametrize("location", ["member", "prefix"])
+def test_invalid_native_destination_preflight_dispatches_nothing(workspace, component, location):
+    runtime, owner = workspace
+    root = runtime.workspace.path
+    retained = captured(runtime, owner, "retained\r\n\U0001f9ed", "keep")
+    prefix = "import/" + component + "/nested" if location == "prefix" else "import"
+    names = ["first.txt", "folder/" + component + "/later.txt" if location == "member" else "later.txt"]
+    # Author the ZIP independently of the product's exporter and validator.
+    data = zipped([(names[0], b"first\r\n"), (names[1], b"later")])
+    counted = CountedRuntime(runtime)
+    before = database_records(root)
+    assert {"receipts", "source_files", "source_captures", "source_results", "source_pending"} <= before.keys()
+    with pytest.raises(ArchiveError) as caught:
+        publish_text(counted, Archive(data, ()), names, owner=owner,
+                     prefix=prefix, command_id="preflight")
+    assert caught.value.code == "unsafe_path"
+    assert not isinstance(caught.value, PublicationError)
+    assert counted.calls == []
+    assert database_records(root) == before
+    assert list((root / ".plaina/files").iterdir()) == [root / ".plaina/files/keep.txt"]
+    runtime.close()
+    with open_workspace(root) as reopened:
+        assert reopened.read({"kind": "capture", "capture": retained})["value"]["value"] == "retained\r\n\U0001f9ed"
+        # No command was issued: a corrected explicit import may reuse its ID.
+        corrected = open_archive(zipped([("first.txt", b"first\r\n"), ("later.txt", b"later")]))
+        receipts = publish_text(CountedRuntime(reopened), corrected, ["first.txt", "later.txt"],
+                                owner=owner, prefix="import", command_id="preflight")
+    assert [item["member"] for item in receipts] == ["first.txt", "later.txt"]
+    assert [item["receipt"]["command_id"] for item in receipts] == ["preflight:0", "preflight:1"]
+    with open_workspace(root) as reopened:
+        for item, expected in zip(receipts, [b"first\r\n", b"later"]):
+            assert item["receipt"]["disposition"] == "accepted"
+            assert (root / ".plaina/files/import" / item["member"]).read_bytes() == expected
+            assert reopened.read({"kind": "capture", "capture": item["receipt"]["refs"]["capture"]})[
+                "value"]["value"].encode("utf-8") == expected
+
+
+@pytest.mark.parametrize("name", [
+    "x" * 255,
+    "\u00e9" * (255 if os.name == "nt" else 127) + ("" if os.name == "nt" else "x"),
+    "\U0001f9ed" * (127 if os.name == "nt" else 63) + ("x" if os.name == "nt" else "xxx"),
+])
+@pytest.mark.parametrize("location", ["member", "prefix"])
+def test_native_component_boundary_and_one_unit_overflow_publication(workspace, name, location):
+    runtime, owner = workspace
+    root = runtime.workspace.path
+    retained = captured(runtime, owner, "keep", "keep")
+    native_units = lambda value: len(value.encode("utf-16-le")) // 2 if os.name == "nt" else len(os.fsencode(value))
+    assert native_units(name) == 255
+    assert native_units(name + "x") == 256
+    names = ["first.txt", name if location == "member" else "later.txt"]
+    prefix = name if location == "prefix" else "import"
+    invalid_names = [names[0], name + "x"] if location == "member" else names
+    invalid_prefix = name + "x" if location == "prefix" else prefix
+    counted = CountedRuntime(runtime)
+    before = database_records(root)
+    with pytest.raises(ArchiveError) as caught:
+        publish_text(counted, Archive(zipped([(n, b"text") for n in invalid_names]), ()), invalid_names,
+                     owner=owner, prefix=invalid_prefix, command_id="boundary")
+    assert caught.value.code == "unsafe_path"
+    assert counted.calls == []
+    assert database_records(root) == before
+    assert not (root / ".plaina/files" / prefix / names[0]).exists()
+    runtime.close()
+    with open_workspace(root) as reopened:
+        assert reopened.read({"kind": "capture", "capture": retained})["value"]["value"] == "keep"
+        expected = [b"first\r\n", b"\xce\xb2\xf0\x9f\xa7\xad\n"]
+        archive = open_archive(zipped(list(zip(names, expected))))
+        counted = CountedRuntime(reopened)
+        receipts = publish_text(counted, archive, names, owner=owner, prefix=prefix, command_id="boundary")
+        assert [command["id"] for command in counted.calls] == ["boundary:0", "boundary:1"]
+        assert [item["member"] for item in receipts] == names
+        assert [item["receipt"]["disposition"] for item in receipts] == ["accepted", "accepted"]
+    with open_workspace(root) as reopened:
+        for item, body in zip(receipts, expected):
+            assert (root / ".plaina/files" / prefix / item["member"]).read_bytes() == body
+            assert reopened.read({"kind": "capture", "capture": item["receipt"]["refs"]["capture"]})[
+                "value"]["value"].encode("utf-8") == body
+
+
+def test_combined_relative_destination_limit_precedes_dispatch(workspace):
+    runtime, owner = workspace
+    root = runtime.workspace.path
+    names = ["first.txt", "/".join(["x" * 210] * 4)]
+    prefix = "p" * 200
+    assert len(names[1]) <= 1024 < len(prefix + "/" + names[1])
+    counted = CountedRuntime(runtime)
+    before = database_records(root)
+    archive = open_archive(zipped([(name, b"text") for name in names]))
+    with pytest.raises(ArchiveError) as caught:
+        publish_text(counted, archive, names, owner=owner, prefix=prefix, command_id="relative-limit")
+    assert caught.value.code == "unsafe_path"
+    assert counted.calls == []
+    assert database_records(root) == before
+    assert not (root / ".plaina/files" / prefix).exists()
 
 
 def test_partial_publication_retains_each_receipt_and_no_rollback(workspace):

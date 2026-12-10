@@ -69,7 +69,13 @@ def _decode(data, selection=None):
     return text[selection["start"]:selection["end"]]
 
 
-def _relative(value):
+def validate_owned_relative_path(value: str) -> str:
+    """Return the unchanged name or raise SourceError, without filesystem I/O.
+
+    Check portable relative syntax, the 1024-character path limit and native
+    255-unit component limits (UTF-16 on Windows, filesystem bytes elsewhere).
+    Destination occupancy, containment and absolute path limits need a FileStore.
+    """
     _text(value, nonempty=True)
     if len(value) > 1024:
         raise SourceError("size_limit", "Owned path exceeds 1024 characters")
@@ -147,7 +153,7 @@ class FileStore:
         return path
 
     def _owned_path(self, relative):
-        path = self.storage / "files" / _relative(relative)
+        path = self.storage / "files" / validate_owned_relative_path(relative)
         if os.name == "nt" and len(str(path).encode("utf-16-le")) // 2 >= 32767:
             raise SourceError("invalid_command", "Shorten the workspace root or owned path below 32767 UTF-16 code units")
         return self._contained(path)
@@ -432,7 +438,7 @@ class FileStore:
             if "\x00" in args["path"] or len(args["path"]) > 4096:
                 raise SourceError("invalid_command", "Invalid external path")
         elif operation == "file.create":
-            _relative(args["relative_path"])
+            validate_owned_relative_path(args["relative_path"])
             content = _text(args["content"])
             if args["encoding"] != "utf-8" or args["immutable"] is not True:
                 raise SourceError("invalid_command", "Create requires immutable UTF-8 content")
@@ -448,7 +454,7 @@ class FileStore:
         else:
             self._identity(args["target"])
             _text(args["expected_revision"], nonempty=True)
-            if "/" in _relative(args["name"]):
+            if "/" in validate_owned_relative_path(args["name"]):
                 raise SourceError("invalid_command", "Rename accepts one file name")
         fingerprint = sha256(_json({"op": operation, "args": args}).encode("utf-8")).hexdigest()
         self.recover()
