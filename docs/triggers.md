@@ -5,6 +5,164 @@ requests and caller-owned state into a deterministic plan. It does not start a
 timer, poll, subscribe, create a thread, save state or run the planned work.
 Applications decide when to call the planner and own delivery.
 
+## Compose a proposed plan
+
+`trigger_definition(code)` declares an ordinary pure leaf with empty instance
+state, no effects, a `run` input action of type null, a required `request` input
+value and a `value` output. `code` is the usual retained `Code` record: capture
+reference, source SHA256 and installed artifact SHA256. The factory selects
+`execute_plan`; public `definition.put` and the existing `load_leaf` boundary
+validate and load the retained source. Publishing a definition does not execute
+it. Existing direct planner/checkpoint APIs and declarations retain their meaning.
+
+The request port takes exactly a tagged JSON object. For example:
+
+```json
+{"kind":"json","value":{
+  "triggers":[{"kind":"interval","id":"a-clock","scope":"s",
+    "every":{"numerator":2,"denominator":4},
+    "start":{"numerator":2,"denominator":6},"missed":"coalesce"}],
+  "now":{"numerator":1,"denominator":3},
+  "event_batch":{"changes":[],"cursor":"cursor-1","reset":false},
+  "state":{"version":1,"claimed":[],"cancelled":[],"interval_through":[]},
+  "manual_requests":[],"max_occurrences":1024
+}}
+```
+
+All six request fields are required; extra fields are rejected. `triggers` is an
+array of strict records, with these exact fields:
+
+| `kind` | Required fields |
+| --- | --- |
+| `manual` | `kind`, `id`, `scope` |
+| `interval` | `kind`, `id`, `scope`, `every`, `start`, `missed` |
+| `event` | `kind`, `id`, `scope`, `selector` |
+
+Scope/ID pairs must be unique. `selector` and `event_batch` use the existing
+strict public event contracts. `manual_requests` is an array of
+`[scope, trigger_id, request_id]` triples. The version-1 `state` object must pass
+the checkpoint codec and `State` validation; malformed checkpoints never become
+empty state. Even cancelled definitions and unused requests must be valid.
+
+`now`, `start` and `every` accept built-in JSON integers or exact
+`{"numerator": integer, "denominator": positive_integer}` objects. Booleans,
+floats, extra rational fields and nonpositive denominators are rejected. Values
+convert directly to `Fraction`; `now`/`start` must be nonnegative and `every`
+positive. The output always reduces rational scheduled times, including integers
+as denominator 1. The same bounds apply: 256 definitions, 64 event hints, 1024
+manual request triples and `max_occurrences` from 1 through 1024.
+
+The example produces this exact tagged result:
+
+```json
+{"kind":"json","value":{
+  "occurrences":[{
+    "id":"bfd1a9062cc44628e6b5920910a7ff070fb02e5646a765efabb5b74dee366ed1",
+    "scope":"s","trigger_id":"a-clock","kind":"interval",
+    "cause":"slot:0@1/3","scheduled_at":{"numerator":1,"denominator":3},
+    "interval_slot":0,"event":null
+  }],"skipped_through":[]
+}}
+```
+
+The result has exactly `occurrences` and `skipped_through`. Each occurrence has
+exactly the eight fields shown. Manual and event times/slots are null; `event`
+is null except for selected-event occurrences, which retain the exact detached
+hint. Skips are ordered `[scope, trigger_id, slot]` triples. Output order and
+identity are those of `due`, including duplicate-hint collapse, reset,
+cancellation and all/coalesce/skip policy. `max_occurrences` is the planner's
+existing proposal window; codec or observation overflow refuses the whole
+result rather than returning a smaller successful plan.
+
+For a planner-to-JSON-consumer composition, publish `trigger_definition(code)`,
+`node_library.node_definition(data_code, "select")` and
+`node_library.node_definition(data_code, "encode_json")` with `definition.put`.
+Here `code` captures `plaina.triggers` bytes and `data_code` captures
+`plaina.node_library` bytes; obtain each with ordinary `file.reference` and
+`source.capture` calls, the source digest and `runtime.describe()`'s artifact
+digest. Place the three definitions with a revision-checked `graph.edit`:
+
+```python
+# root is an existing composition; these are published DefinitionRef records.
+# request is the untagged six-field object above.
+edits = [
+    {"kind": "add", "child": {"key": "plan", "definition": plan_definition,
+        "settings": {"request": {"kind": "json", "value": request}}}},
+    {"kind": "add", "child": {"key": "select", "definition": select_definition,
+        "settings": {"path": {"kind": "json", "value": ["occurrences"]}}}},
+    {"kind": "add", "child": {"key": "encode", "definition": encode_definition,
+        "settings": {}}},
+]
+for source, target in [("plan", "select"), ("select", "encode")]:
+    edits.append({"kind": "connect", "binding": {
+        "source": {"child": source, "port": "value"},
+        "target": {"child": target, "port": "input"},
+        "order": 0, "read": "current"}})
+receipt = runtime.invoke({"id": "compose-plan", "op": "graph.edit", "args": {
+    "composition": root,
+    "expected_revision": runtime.inspect(root)["body"]["graph_revision"],
+    "edits": edits}})
+assert receipt["error"] is None, receipt
+nodes = receipt["refs"]
+preview = runtime.evaluate({"node": nodes["encode"], "port": "value"})
+assert "error" not in preview, preview
+# preview["value"] is tagged text containing the occurrence array's JSON.
+```
+
+Publication, placement, connections and repeated current evaluation create no
+execution records and deliver no proposed occurrence. To retain a proposal,
+explicitly submit the planner action and read its saved output:
+
+```python
+from plaina.runtime import open_workspace
+
+command = {"id": "capture-plan-1", "op": "execution.submit", "args": {
+    "target": {"node": nodes["plan"], "port": "run"},
+    "expected_definition": runtime.inspect(nodes["plan"])["body"]["definition"]["revision"],
+    "inputs": {}, "parent": None}}
+receipt = runtime.invoke(command)
+assert receipt["error"] is None, receipt
+execution = receipt["refs"]["execution"]
+assert runtime.inspect(execution)["body"]["status"] == "succeeded"
+read = {"kind": "execution_output", "execution": execution, "port": "value"}
+saved_plan = runtime.read(read)
+consumed_request = runtime.inspect(execution)["body"]["inputs"]["request"]
+runtime.close()  # End the foreground host before reopening the same workspace.
+with open_workspace(workspace_path) as reopened:
+    assert reopened.read(read) == saved_plan
+    assert reopened.inspect(execution)["body"]["inputs"]["request"] == consumed_request
+    assert reopened.invoke(command) == receipt
+```
+
+The explicit planner occurrence legitimately persists its proposed output,
+consumed request, definition/source evidence and receipt. It does not claim the
+proposals, adopt a checkpoint or dispatch delivery. Replaying the accepted
+command returns its original receipt without creating another occurrence.
+For an editable request producer, connect its tagged object output to `request`;
+publish its changed definition and use `graph.edit`'s `adopt` edit with the
+current graph revision. Current evaluation and a new explicit capture consume
+the new request; old saved inputs and outputs remain unchanged after reopen.
+Use the exact request port schema for a connected producer, since graph
+connections require identical declared schemas.
+
+The complete request is validated and detached before one `due` call. No clock,
+file polling, change fetching, claim or delivery runs inside the planner leaf,
+and it manufactures no next checkpoint. The caller may explicitly claim with
+the direct API and supply that resulting checkpoint in a later request. Only
+that supplied state suppresses claimed/cancelled proposals.
+
+Requests/results use the existing bounded JSON codec (1 MiB, 64 container levels,
+100,000 values) plus checkpoint/event budgets and Runtime's observation and
+cumulative retention limits. Refusals expose payload-free public errors:
+`invalid_selection` for invalid planner requests and `size_limit` for codec
+budgets. Runtime can reject malformed tagged envelopes earlier with
+`invalid_command` or `invalid_result`. Failed accepted executions retain their
+failure and inputs but have no successful plan output. Keep the caller's
+checkpoint, correct the request through an ordinary edit, inspect current
+evaluation, then submit a new explicit command if a saved result is wanted.
+Replaying a failed command preserves that failure; it does not rerun corrected
+inputs. None of these recovery steps delivers an occurrence automatically.
+
 ## Define and plan
 
 ```python
@@ -174,7 +332,7 @@ needed. Restoring a checkpoint submits nothing, and uncertain effects still
 require reconciliation before retrying. There is no automatic recovery policy.
 
 From the repository root, with the package and pytest available, run
-`python -m pytest tests/test_triggers.py tests/test_events.py tests/test_serialization.py -q`. The real
+`python -B -m pytest tests/test_triggers.py tests/test_events.py tests/test_definitions.py tests/test_serialization.py -q -p no:cacheprovider`. The real
 runtime checks require an installed wheel; see [development](development.md)
 for isolated installation. The trigger tests cover forward/backward time jumps,
 retired proposals, current prefix selection, independent scopes, cancellation,

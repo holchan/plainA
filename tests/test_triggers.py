@@ -1,11 +1,14 @@
 """Deterministic trigger planning against caller-owned time, hints and state."""
 
 from fractions import Fraction
+from copy import deepcopy
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
+import sqlite3
 import sys
 
 import pytest
@@ -13,6 +16,9 @@ import pytest
 from plaina.triggers import State, claim, decode_state, due, encode_state, interval, manual, selected_event
 from plaina.runtime import open_workspace
 from plaina.serialization import SerializationError
+from plaina import node_library, text, triggers
+from plaina.api import ApiError, validate_record
+from plaina.definitions import text_definition
 
 
 SOURCE = {"workspace": "canvas", "object": "source"}
@@ -516,3 +522,403 @@ with open_workspace(workspace) as runtime:
         assert runtime.inspect(receipt["refs"]["execution"]) == execution
         assert runtime.read(output_request) == output
         assert runtime.changes(None, 1000) == before
+
+
+# Independently authored identity JSON and retained SHA256 expectations. These
+# fixtures do not call due or derive scheduled times from planner output.
+PLAN_IDENTITIES = [
+    (b'{"cause":"slot:0@1/3","kind":"interval","scope":"s","trigger":"a-clock"}',
+     "bfd1a9062cc44628e6b5920910a7ff070fb02e5646a765efabb5b74dee366ed1"),
+    (b'{"cause":"slot:1@5/6","kind":"interval","scope":"s","trigger":"a-clock"}',
+     "f9645f4ac0d13815b0d23eca0b1a4fddc51e5026dafe9b0467fc1ffa0695f2ac"),
+    (b'{"cause":"slot:2@4/3","kind":"interval","scope":"s","trigger":"a-clock"}',
+     "8ce98345c0aa320e9be4f54328ad6a0f9bba2b0d1afb4714e7ab34c41c05cf9f"),
+    (b'{"cause":"z","kind":"manual","scope":"s","trigger":"b-manual"}',
+     "47aca292059e2f673867e619183b14c76a29bb798a438a8e90455009b9991061"),
+    (b'{"cause":"a","kind":"manual","scope":"s","trigger":"b-manual"}',
+     "40e523b91ff05af54369083b87848b38af422a99dfc864afe7221e48da61bab8"),
+]
+
+
+def expected_proposal(index, *, scheduled_at=None, interval_slot=None):
+    fixture, identity = PLAN_IDENTITIES[index]
+    assert hashlib.sha256(fixture).hexdigest() == identity
+    fields = json.loads(fixture)
+    return {"id": identity, "scope": fields["scope"], "trigger_id": fields["trigger"],
+            "kind": fields["kind"], "cause": fields["cause"],
+            "scheduled_at": scheduled_at, "interval_slot": interval_slot, "event": None}
+
+
+RATIONAL_PROPOSALS = [
+    expected_proposal(0, scheduled_at={"numerator": 1, "denominator": 3}, interval_slot=0),
+    expected_proposal(1, scheduled_at={"numerator": 5, "denominator": 6}, interval_slot=1),
+    expected_proposal(2, scheduled_at={"numerator": 4, "denominator": 3}, interval_slot=2),
+]
+MANUAL_PROPOSALS = [expected_proposal(4), expected_proposal(3)]
+
+
+def plan_request():
+    return {"triggers": [
+        {"kind": "manual", "id": "b-manual", "scope": "s"},
+        {"kind": "interval", "id": "a-clock", "scope": "s", "every": {
+            "numerator": 2, "denominator": 4}, "start": {"numerator": 2, "denominator": 6},
+         "missed": "all"}],
+        "now": {"numerator": 4, "denominator": 3}, "event_batch": batch(),
+        "state": json.loads(EMPTY_CHECKPOINT),
+        "manual_requests": [["s", "b-manual", "z"], ["s", "b-manual", "a"],
+                            ["s", "b-manual", "z"]], "max_occurrences": 1024}
+
+
+def planner_command(runtime, identity, operation, args):
+    receipt = runtime.invoke({"id": identity, "op": operation, "args": args})
+    assert receipt["disposition"] == "accepted", receipt
+    return receipt["refs"]
+
+
+def workspace_rows(path):
+    # Independent SQLite connections observe all rows, not runtime-reported
+    # cursors/counts. Explicit publication/submission is accounted separately.
+    with sqlite3.connect(path / ".plaina" / "workspace.sqlite3") as connection:
+        tables = connection.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()
+        return {name: connection.execute('SELECT * FROM "' + name + '" ORDER BY rowid').fetchall()
+                for (name,) in tables}
+
+
+def publish_code(runtime, root, name, source, entrypoint):
+    file = planner_command(runtime, name + "-file", "file.create", {
+        "owner": root, "relative_path": name + ".py", "content": source.decode("utf-8"),
+        "encoding": "utf-8", "immutable": True})["file"]
+    capture = planner_command(runtime, name + "-capture", "source.capture", {"file": file})["capture"]
+    return {"source": capture, "sha256": hashlib.sha256(source).hexdigest(),
+            "entrypoint": entrypoint, "artifact_sha256": runtime.describe()["artifact_sha256"]}
+
+
+def publish_definition(runtime, name, body):
+    ref = planner_command(runtime, name + "-definition", "definition.put", {"body": body})["definition"]
+    return {"ref": ref, "revision": runtime.inspect(ref)["revision"]}
+
+
+def request_definition(runtime, root, name, envelope):
+    # A literal producer changes through ordinary definition adoption, so a
+    # revision-checked graph edit replaces the current request without state I/O.
+    source = ('def execute(context, inputs):\n    return {"value": ' + repr(envelope) + '}\n').encode()
+    request_type = {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
+                    "properties": {"kind": {"const": "json"}, "value": {"type": "object"}}}
+    body = {"ports": [{"id": "value", "direction": "out", "mode": "value",
+                       "cardinality": "one", "type": request_type}], "defaults": {},
+            "execution": {"behavior": "pure", "effects": []},
+            "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
+            "implementation": {"kind": "python", "code": publish_code(runtime, root, name, source, "execute")}}
+    return publish_definition(runtime, name, body)
+
+
+def replace_request(runtime, nodes, name, envelope):
+    definition = request_definition(runtime, nodes["root"], name, envelope)
+    planner_command(runtime, name + "-adopt", "graph.edit", {
+        "composition": nodes["root"],
+        "expected_revision": runtime.inspect(nodes["root"])["body"]["graph_revision"],
+        "edits": [{"kind": "adopt", "child": "request", "definition": definition}]})
+
+
+def planner_graph(runtime, sink, request):
+    assert runtime.describe()["artifact_sha256"] is not None, "Install the candidate wheel into a task-owned target"
+    root = planner_command(runtime, "planner-page", "composition.create", {"name": "Trigger proposals"})["composition"]
+    code = publish_code(runtime, root, "triggers", Path(triggers.__file__).read_bytes(), "ignored")
+    original = deepcopy(code)
+    body = triggers.trigger_definition(code)
+    assert code == original
+    assert body["execution"] == {"behavior": "pure", "effects": []}
+    assert body["state"] == {"schema": {"type": "object", "additionalProperties": False}, "initial": {}}
+    assert [(p["id"], p["direction"], p["mode"], p["cardinality"]) for p in body["ports"]] == [
+        ("run", "in", "action", "one"), ("request", "in", "value", "one"), ("value", "out", "value", "one")]
+    assert body["ports"][0]["type"] == {"type": "null"}
+    definitions = {"planner": publish_definition(runtime, "planner", body),
+                   "request": request_definition(runtime, root, "request", {"kind": "json", "value": request})}
+    library = publish_code(runtime, root, "library", Path(node_library.__file__).read_bytes(), "unused")
+    for operation in ("select", "encode_json"):
+        definitions[operation] = publish_definition(runtime, operation, node_library.node_definition(library, operation))
+    text_code = publish_code(runtime, root, "text", Path(text.__file__).read_bytes(), "plaina.text:text")
+    definitions["text"] = publish_definition(runtime, "text", text_definition(text_code))
+    sink_source = ("from pathlib import Path\ndef execute(context, inputs):\n"
+                   "    path = context.runtime.inspect(context.instance)['body']['settings']['sink']\n"
+                   "    with Path(path).open('a', encoding='utf-8') as stream:\n"
+                   "        stream.write(inputs['input']['value']['value'] + '\\n')\n"
+                   "    return {'value': inputs['input']['value']}\n").encode()
+    sink_body = deepcopy(body)
+    sink_body["execution"] = {"behavior": "explicit", "effects": ["local_commit"]}
+    sink_body["ports"][1] = {"id": "input", "direction": "in", "mode": "value", "cardinality": "one", "type": {}}
+    sink_body["ports"][2]["type"] = {}
+    sink_body["implementation"]["code"] = publish_code(runtime, root, "sink", sink_source, "execute")
+    definitions["sink"] = publish_definition(runtime, "sink", sink_body)
+    edits = [{"kind": "add", "child": {"key": name, "definition": definition, "settings": (
+        {"path": {"kind": "json", "value": ["occurrences"]}} if name == "select" else
+        {"sink": str(sink)} if name == "sink" else {})}} for name, definition in definitions.items()]
+    for source, target, port in [("request", "planner", "request"), ("planner", "select", "input"),
+                                  ("select", "encode_json", "input"), ("encode_json", "sink", "input")]:
+        edits.append({"kind": "connect", "binding": {"source": {"child": source, "port": "value"},
+                     "target": {"child": target, "port": port}, "order": 0, "read": "current"}})
+    nodes = planner_command(runtime, "planner-build", "graph.edit", {"composition": root,
+        "expected_revision": runtime.inspect(root)["body"]["graph_revision"], "edits": edits})
+    return {**nodes, "root": root, "code": code}
+
+
+def plan_submission(runtime, nodes, identity):
+    return {"id": identity, "op": "execution.submit", "args": {
+        "target": {"node": nodes["planner"], "port": "run"},
+        "expected_definition": runtime.inspect(nodes["planner"])["body"]["definition"]["revision"],
+        "inputs": {}, "parent": None}}
+
+
+def preview_plan(runtime, nodes):
+    return runtime.evaluate({"node": nodes["planner"], "port": "value"})
+
+
+@pytest.mark.parametrize(("scenario", "expected", "skips"), [
+    ("all", RATIONAL_PROPOSALS + MANUAL_PROPOSALS, []),
+    ("coalesce", RATIONAL_PROPOSALS[2:] + MANUAL_PROPOSALS, []),
+    ("skip", MANUAL_PROPOSALS, [["s", "a-clock", 2]]),
+    ("skip-current", RATIONAL_PROPOSALS[:1] + MANUAL_PROPOSALS, []),
+    ("bounded", RATIONAL_PROPOSALS[:1], []),
+    ("cancelled", MANUAL_PROPOSALS, []),
+    ("checkpoint", RATIONAL_PROPOSALS[1:] + MANUAL_PROPOSALS, []),
+    ("empty", [], []),
+])
+def test_retained_planner_composes_literal_plans_without_execution(tmp_path, scenario, expected, skips):
+    request = plan_request()
+    if scenario in ("coalesce", "skip", "skip-current"):
+        request["triggers"][1]["missed"] = "skip" if scenario == "skip-current" else scenario
+    if scenario == "skip-current":
+        request["now"] = {"numerator": 1, "denominator": 3}
+    if scenario == "bounded":
+        request["max_occurrences"] = 1
+    if scenario == "cancelled":
+        request["state"]["cancelled"] = [["s", "a-clock"]]
+    if scenario == "checkpoint":
+        request["state"]["interval_through"] = [["s", "a-clock", 0]]
+    if scenario == "empty":
+        request["triggers"] = []
+    original = deepcopy(request)
+    sink = tmp_path / "sink.txt"
+    sink.write_bytes(b"unchanged\n")
+    with open_workspace(tmp_path) as runtime:
+        nodes = planner_graph(runtime, sink, request)
+        before = workspace_rows(tmp_path)
+        assert before["executions"] == []
+        for _ in range(2):
+            observation = preview_plan(runtime, nodes)
+            validate_record("Observation", observation)
+            assert observation["value"] == {"kind": "json", "value": {
+                "occurrences": expected, "skipped_through": skips}}
+            encoded = runtime.evaluate({"node": nodes["encode_json"], "port": "value"})
+            assert json.loads(encoded["value"]["value"]) == expected
+        assert runtime.evaluate({"node": nodes["sink"], "port": "value"})["error"]["code"] == "activation_required"
+        assert workspace_rows(tmp_path) == before
+        assert sink.read_bytes() == b"unchanged\n"
+    assert request == original
+
+
+def test_retained_planner_captures_real_hints_and_preserves_old_execution_after_edit_and_reopen(tmp_path):
+    request = plan_request()
+    original = deepcopy(request)
+    sink = tmp_path / "sink.txt"
+    sink.write_bytes(b"unchanged\n")
+    with open_workspace(tmp_path) as runtime:
+        nodes = planner_graph(runtime, sink, request)
+        cursor = runtime.inspect(nodes["text"])["cursor"]
+        state_revision = runtime.inspect(nodes["text"])["body"]["state_revision"]
+        planner_command(runtime, "real-edit", "state.compare_set", {"instance": nodes["text"],
+            "expected_revision": state_revision, "value": {"text": "changed"}})
+        hint_rows = runtime.changes(cursor, 64)
+        revision = runtime.inspect(nodes["text"])["body"]["state_revision"]
+        event = {"ref": nodes["text"], "revision": revision, "kind": "state", "command_id": "real-edit"}
+        assert hint_rows["changes"] == [event]
+        request["triggers"].append({"kind": "event", "id": "c-event", "scope": "s",
+                                   "selector": {"refs": [nodes["text"]], "kinds": ["state"]}})
+        request["event_batch"] = {**hint_rows, "changes": [event, deepcopy(event)]}
+        replace_request(runtime, nodes, "with-events", {"kind": "json", "value": request})
+        # The fixture names a real supplied state-change hint. No expected plan
+        # comes from due, and exact event bytes/identity remain independently checked.
+        identity_fixture = {"cause": "selected event", "kind": "event", "scope": "s",
+                            "trigger": "c-event", "event": event}
+        event_id = hashlib.sha256(json.dumps(identity_fixture, sort_keys=True,
+            ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+        event_proposal = {"id": event_id, "scope": "s", "trigger_id": "c-event", "kind": "event",
+                          "cause": "selected event", "scheduled_at": None, "interval_slot": None, "event": event}
+        expected = {"occurrences": RATIONAL_PROPOSALS + MANUAL_PROPOSALS + [event_proposal], "skipped_through": []}
+        before = workspace_rows(tmp_path)
+        assert preview_plan(runtime, nodes)["value"]["value"] == expected
+        assert preview_plan(runtime, nodes)["value"]["value"] == expected
+        assert workspace_rows(tmp_path) == before
+        command = plan_submission(runtime, nodes, "capture-plan")
+        receipt = runtime.invoke(command)
+        assert receipt["disposition"] == "accepted", receipt
+        execution_ref = receipt["refs"]["execution"]
+        saved = runtime.inspect(execution_ref)
+        assert saved["body"]["status"] == "succeeded", saved
+        assert saved["body"]["inputs"]["request"]["value"] == {"kind": "json", "value": request}
+        sources = saved["body"]["inputs"]["request"]["sources"]
+        assert any(item["kind"] == "definition" for item in sources)
+        closure = runtime.inspect(saved["body"]["closure"])["body"]
+        assert any(node["definition"].get("implementation", {}).get("code") == {
+                       **nodes["code"], "entrypoint": "execute_plan"}
+                   for node in closure["nodes"].values())
+        read = {"kind": "execution_output", "execution": execution_ref, "port": "value"}
+        output = runtime.read(read)
+        assert output["value"] == {"kind": "json", "value": expected}
+        rows = workspace_rows(tmp_path)
+        assert len(rows["executions"]) == 1  # Explicit proposal capture, no delivery.
+        code_row = next(row for row in rows["code"] if row[0] == nodes["code"]["sha256"])
+        assert code_row[2] == Path(triggers.__file__).read_bytes()
+        retained_request = deepcopy(request)
+        # Host-side claim is deliberate. Only the explicitly supplied checkpoint
+        # affects a later node observation; the node never adopts it itself.
+        caller_plan = due([interval("a-clock", Fraction(1, 2), start=Fraction(1, 3), missed="all", scope="s"),
+                           manual("b-manual", scope="s"), selected_event("c-event", request["triggers"][2]["selector"], scope="s")],
+                          Fraction(4, 3), request["event_batch"], State(), manual_requests=request["manual_requests"])
+        _, checkpoint = claim(caller_plan, State())
+        request["state"] = json.loads(encode_state(checkpoint.cancel(manual("b-manual", scope="s"))))
+        request["manual_requests"].append(["s", "b-manual", "new-cancelled-request"])
+        replace_request(runtime, nodes, "claimed", {"kind": "json", "value": request})
+        before = workspace_rows(tmp_path)
+        assert preview_plan(runtime, nodes)["value"]["value"] == {"occurrences": [], "skipped_through": []}
+        assert workspace_rows(tmp_path) == before
+        second = runtime.invoke(plan_submission(runtime, nodes, "capture-empty"))
+        second_ref = second["refs"]["execution"]
+        assert runtime.read({**read, "execution": second_ref})["value"]["value"] == {"occurrences": [], "skipped_through": []}
+        assert runtime.inspect(second_ref)["body"]["inputs"]["request"]["value"]["value"] == request
+        assert saved["body"]["inputs"]["request"]["value"]["value"] == retained_request
+        assert runtime.inspect(execution_ref)["body"] == saved["body"]
+        assert runtime.inspect(execution_ref)["revision"] == saved["revision"]
+        assert runtime.read(read) == output
+        assert len(workspace_rows(tmp_path)["executions"]) == 2
+        # Reset batches remove only selected-event proposals, with no state adoption.
+        reset_request = deepcopy(retained_request)
+        reset_request["event_batch"]["reset"] = True
+        replace_request(runtime, nodes, "reset", {"kind": "json", "value": reset_request})
+        assert preview_plan(runtime, nodes)["value"]["value"] == {
+            "occurrences": RATIONAL_PROPOSALS + MANUAL_PROPOSALS, "skipped_through": []}
+        assert sink.read_bytes() == b"unchanged\n"
+    with open_workspace(tmp_path) as runtime:
+        before = workspace_rows(tmp_path)
+        assert runtime.read(read) == output
+        assert runtime.inspect(execution_ref)["body"] == saved["body"]
+        assert runtime.inspect(execution_ref)["revision"] == saved["revision"]
+        assert runtime.invoke(command) == receipt
+        assert preview_plan(runtime, nodes)["value"]["value"] == {
+            "occurrences": RATIONAL_PROPOSALS + MANUAL_PROPOSALS, "skipped_through": []}
+        assert workspace_rows(tmp_path) == before
+        assert len(before["executions"]) == 2
+        assert sink.read_bytes() == b"unchanged\n"
+    assert original == plan_request()
+
+
+def invalid_plan_envelopes():
+    good = plan_request()
+    for envelope in ({"kind": "text", "value": "private-payload"}, {"kind": "json"},
+                     {"kind": "json", "value": good, "extra": "private-payload"},
+                     {"kind": "json", "value": []}):
+        yield "envelope", envelope
+    for key in good:
+        request = deepcopy(good)
+        del request[key]
+        yield "missing-" + key, {"kind": "json", "value": request}
+    patches = [
+        {"extra": "private-payload"}, {"triggers": {}},
+        {"triggers": [{"kind": "unknown", "id": "m", "scope": "s"}]},
+        {"triggers": [{"id": "m", "scope": "s"}]},
+        {"triggers": [{"kind": "manual", "id": "m", "scope": "s", "extra": 1}]},
+        {"triggers": [good["triggers"][0], good["triggers"][0]]},
+        {"triggers": [{"kind": "event", "id": "e", "scope": "s", "selector": {"refs": [], "kinds": ["state"]}}]},
+        {"triggers": [{**good["triggers"][1], "every": 0}]},
+        {"triggers": [{**good["triggers"][1], "every": 0.5}]},
+        {"triggers": [{**good["triggers"][1], "start": -1}]},
+        {"triggers": [{**good["triggers"][1], "missed": "unknown"}]},
+        {"event_batch": {**batch(), "extra": "private-payload"}},
+        {"event_batch": batch({"kind": "state", "private-payload": True})},
+        {"event_batch": batch(*[hint()] * 65)},
+        {"state": None}, {"state": {}},
+        {"state": {**good["state"], "version": 2}},
+        {"state": {**good["state"], "claimed": ["private-payload", "private-payload"]}},
+        {"state": {**good["state"], "interval_through": [["s", "i", True]]}},
+        {"state": {**good["state"], "interval_through": [["s", "i", 0], ["s", "i", 1]]}},
+        {"manual_requests": {}}, {"manual_requests": [["s", "m"]]},
+        {"manual_requests": [["s", "m", ""]]}, {"manual_requests": [["s", "m", True]]},
+        {"manual_requests": [["s", "m", "r"]] * 1025},
+        {"triggers": [{"kind": "manual", "id": str(i), "scope": "s"} for i in range(257)]},
+        {"max_occurrences": 0}, {"max_occurrences": True}, {"max_occurrences": 1025},
+    ]
+    for value in [True, 1.25, -1, {"numerator": 1, "denominator": 0},
+                  {"numerator": 1, "denominator": True}, {"numerator": True, "denominator": 2},
+                  {"numerator": 1, "denominator": -2}, {"numerator": -1, "denominator": 2},
+                  {"numerator": 1.0, "denominator": 2}, {"numerator": 1, "denominator": 2, "extra": 0}]:
+        patches.append({"now": value})
+    missing_start = deepcopy(good["triggers"][1])
+    del missing_start["start"]
+    patches.append({"triggers": [missing_start]})
+    # One tiny request expands to >1 MiB; no successful truncated plan is allowed.
+    patches.append({"triggers": [{"kind": "interval", "id": "界" * 256, "scope": "界" * 256,
+                                  "every": 1, "start": 0, "missed": "all"}],
+                    "now": 1023, "manual_requests": []})
+    for index, patch in enumerate(patches):
+        yield "invalid-" + str(index), {"kind": "json", "value": {**deepcopy(good), **patch}}
+
+
+def test_retained_planner_refusals_preserve_workspace_and_recover_explicitly(tmp_path):
+    good = plan_request()
+    sink = tmp_path / "sink.txt"
+    sink.write_bytes(b"unchanged\n")
+    with open_workspace(tmp_path) as runtime:
+        nodes = planner_graph(runtime, sink, good)
+        for index, (name, envelope) in enumerate(invalid_plan_envelopes()):
+            original = deepcopy(envelope)
+            replace_request(runtime, nodes, "bad-" + str(index), envelope)
+            before = workspace_rows(tmp_path)
+            for _ in range(2):
+                failure = preview_plan(runtime, nodes)
+                validate_record("Failure", failure)
+                assert set(failure) == {"error"}, (name, failure)
+                assert failure["error"]["code"] in {"invalid_command", "invalid_result", "invalid_selection", "size_limit"}, (name, failure)
+                assert "private-payload" not in json.dumps(failure), name
+                assert workspace_rows(tmp_path) == before, name
+            command = plan_submission(runtime, nodes, "refused-" + str(index))
+            receipt = runtime.invoke(command)
+            validate_record("Receipt", receipt)
+            after = workspace_rows(tmp_path)
+            if receipt["disposition"] == "accepted":
+                # A failed explicit occurrence legitimately persists its inputs
+                # and failure, but has no successful output and no delivery.
+                execution = runtime.inspect(receipt["refs"]["execution"])["body"]
+                assert execution["status"] == "failed", (name, execution)
+                assert execution["outputs"] is None
+                assert execution["error"]["code"] in {"invalid_selection", "size_limit"}
+                assert "private-payload" not in json.dumps(execution["error"])
+                assert len(after["executions"]) == len(before["executions"]) + 1
+                read = runtime.read({"kind": "execution_output", "execution": receipt["refs"]["execution"], "port": "value"})
+                assert read["error"]["code"] == "execution_unsuccessful"
+            else:
+                assert len(after["executions"]) == len(before["executions"])
+            assert runtime.invoke(command) == receipt
+            assert workspace_rows(tmp_path) == after
+            assert envelope == original
+            assert sink.read_bytes() == b"unchanged\n"
+        replace_request(runtime, nodes, "corrected", {"kind": "json", "value": good})
+        before = workspace_rows(tmp_path)
+        assert preview_plan(runtime, nodes)["value"]["value"] == {
+            "occurrences": RATIONAL_PROPOSALS + MANUAL_PROPOSALS, "skipped_through": []}
+        assert workspace_rows(tmp_path) == before
+        receipt = runtime.invoke(plan_submission(runtime, nodes, "recovered"))
+        assert receipt["disposition"] == "accepted"
+        assert runtime.inspect(receipt["refs"]["execution"])["body"]["status"] == "succeeded"
+        assert len(workspace_rows(tmp_path)["executions"]) == len(before["executions"]) + 1
+        assert sink.read_bytes() == b"unchanged\n"
+
+
+@pytest.mark.parametrize("observation", [None, {}, {"value": {"kind": "json", "value": {}}, "sources": [], "extra": 1},
+    {"value": {"kind": "json", "value": {}}, "sources": "private-payload"}])
+def test_plan_entrypoint_refuses_malformed_observations(observation):
+    original = deepcopy(observation)
+    with pytest.raises(ApiError) as error:
+        triggers.execute_plan(None, {"request": observation})
+    assert error.value.error["code"] == "invalid_selection"
+    assert "private-payload" not in json.dumps(error.value.error)
+    assert observation == original
