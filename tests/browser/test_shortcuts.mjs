@@ -11,6 +11,7 @@ import { join } from 'node:path';
 // its server, browser and profile; no installed workspace or user data is read.
 let server, browser, profile, cdp, origin, browserExited;
 const browserErrors = [];
+const networkRequests = [];
 
 class CDP {
   sequence = 0;
@@ -21,6 +22,9 @@ class CDP {
     socket.addEventListener('message', event => {
       const value = JSON.parse(event.data);
       if (value.method === 'Runtime.exceptionThrown') browserErrors.push(value.params.exceptionDetails.text);
+      if (value.method === 'Network.requestWillBeSent') {
+        networkRequests.push([value.params.request.method, value.params.request.url]);
+      }
       const request = this.pending.get(value.id);
       if (!request) return;
       this.pending.delete(value.id);
@@ -94,10 +98,12 @@ before(async () => {
     } else if (request.url === '/') {
       response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`<!doctype html>
         <title>Scoped workspace shortcut fixture</title>
+        <link rel="icon" href="data:,">
         <input id="outsideInput" value="Outside draft">
         <div id="outside" tabindex="0">Outside workspace</div>
         <section id="workspace" tabindex="0">
           <div id="canvas" tabindex="0">Canvas selection</div>
+          <form><button id="control" type="button">Workspace control</button></form>
           <input id="input" value="Input draft">
           <textarea id="textarea">Text draft</textarea>
           <select id="select"><option>First</option><option>Second</option></select>
@@ -141,6 +147,7 @@ before(async () => {
   cdp = new CDP(socket);
   await cdp.call('Page.enable');
   await cdp.call('Runtime.enable');
+  await cdp.call('Network.enable');
 });
 
 after(async () => {
@@ -171,6 +178,14 @@ beforeEach(async () => {
     window.workspace = document.querySelector('#workspace');
     window.calls = [];
     window.events = [];
+    window.submits = 0;
+    window.activations = [];
+    window.focusouts = [];
+    document.addEventListener('submit', () => { submits++; });
+    document.addEventListener('click', event => activations.push(event.composedPath()[0].id));
+    workspace.addEventListener('focusout', event => focusouts.push({
+      target: event.target.id, related: event.relatedTarget?.id ?? null, trusted: event.isTrusted,
+    }));
     window.commands = {
       delete: event => calls.push(['delete', event.defaultPrevented]),
       selectAll: event => calls.push(['selectAll', event.defaultPrevented]),
@@ -182,14 +197,24 @@ beforeEach(async () => {
     window.binding = bindShortcuts({container: workspace, commands});
     document.addEventListener('keydown', event => events.push({
       key: event.key, prevented: event.defaultPrevented, repeat: event.repeat, trusted: event.isTrusted,
+      composing: event.isComposing, keyCode: event.keyCode,
     }));
-    document.querySelector('#shadow').attachShadow({mode: 'open'}).innerHTML = '<input value="Shadow draft">';
+    document.querySelector('#shadow').attachShadow({mode: 'open'}).innerHTML =
+      '<input value="Shadow draft"><button id="shadowControl" type="button">Shadow control</button>'
+      + '<button id="shadowPeer" type="button">Another shadow control</button>';
   })()`);
+  await cdp.call('Page.bringToFront');
+  await until(() => cdp.evaluate('document.hasFocus()'), 'The fixture page did not acquire browser focus.');
 });
 
-async function focus(selector) {
-  await cdp.evaluate(`document.querySelector(${JSON.stringify(selector)}).focus()`);
-  assert.equal(await cdp.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(selector)})`), true);
+async function focus(selector, shadowHost) {
+  const root = shadowHost ? `document.querySelector(${JSON.stringify(shadowHost)}).shadowRoot` : 'document';
+  await cdp.evaluate(`${root}.querySelector(${JSON.stringify(selector)}).focus()`);
+  assert.equal(await cdp.evaluate(`${root}.activeElement === ${root}.querySelector(${JSON.stringify(selector)})`),
+    true, `${selector} owns focus`);
+  if (shadowHost) {
+    assert.equal(await cdp.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(shadowHost)})`), true);
+  }
 }
 
 async function down(key, modifiers = 0, autoRepeat = false) {
@@ -209,6 +234,32 @@ async function key(key, modifiers = 0) {
 
 const names = () => cdp.evaluate('calls.map(call => call[0])');
 const nativeMod = process.platform === 'darwin' ? 4 : 2;
+
+// Lifecycle injection fences otherwise eligible, real keys with no IME flags.
+const compositionKeys = [['Delete', 0], ['Backspace', 0]];
+for (const modifier of [2, 4]) {
+  compositionKeys.push(['Enter', modifier], ['z', modifier], ['k', modifier],
+    ['a', modifier], ['Z', modifier | 8], ['y', modifier]);
+}
+
+async function assertCompositionFence() {
+  const offset = await cdp.evaluate('events.length');
+  const focused = await cdp.evaluate('[document.activeElement.id, document.activeElement.shadowRoot?.activeElement?.id ?? null]');
+  for (const [value, modifiers] of compositionKeys) await key(value, modifiers);
+  assert.deepEqual(await names(), [], 'No supplied workspace handler runs during composition.');
+  assert.deepEqual(await cdp.evaluate(`events.slice(${offset}).map(event =>
+    [event.key, event.trusted, event.prevented, event.composing, event.keyCode === 229])`),
+  compositionKeys.map(([value]) => [value, true, false, false, false]),
+  'Every real key reaches the document observer uncanceled and without a per-event IME flag.');
+  assert.deepEqual(await cdp.evaluate('[document.activeElement.id, document.activeElement.shadowRoot?.activeElement?.id ?? null]'),
+    focused, 'The nonediting control retains focus.');
+}
+
+async function assertNoShortcutEffects(networkBefore, expectedCalls = []) {
+  assert.deepEqual(await names(), expectedCalls);
+  assert.equal(await cdp.evaluate('submits'), 0, 'Focus/lifecycle recovery submits no form.');
+  assert.deepEqual(networkRequests, networkBefore, 'No fetch, save or submission request is issued.');
+}
 
 // Non-native editors deliberately leave defaults untouched. Their own Delete /
 // Backspace handling changes a draft; the document observer checks cancellation
@@ -507,6 +558,114 @@ test('composition signals and legacy IME keys inhibit commands until composition
   assert.deepEqual(await names(), ['run', 'run']);
 });
 
+test('composition survives real internal focus transfers through light DOM and an open shadow root', async () => {
+  const networkBefore = networkRequests.slice();
+  await focus('#canvas');
+  // Only lifecycle events are injected; focus transitions and keys are Chromium behavior.
+  await cdp.evaluate(`document.querySelector('#canvas').dispatchEvent(
+    new CompositionEvent('compositionstart', {bubbles: true, composed: true}))`);
+  await focus('#control');
+  await assertCompositionFence();
+  const clicksBefore = await cdp.evaluate('activations.length');
+  await key('Enter');
+  assert.equal(await cdp.evaluate('activations.length'), clicksBefore + 1,
+    'The composition guard leaves native button activation intact.');
+  assert.equal(await cdp.evaluate('activations.at(-1)'), 'control');
+  await focus('#shadowControl', '#shadow');
+  await assertCompositionFence();
+  await focus('#shadowPeer', '#shadow');
+  await assertCompositionFence();
+  await focus('#canvas');
+  await assertCompositionFence();
+  assert.deepEqual(await cdp.evaluate('focusouts'), [
+    {target: 'canvas', related: 'control', trusted: true},
+    {target: 'control', related: 'shadow', trusted: true},
+    {target: 'shadow', related: 'canvas', trusted: true},
+  ], 'Shadow retargeting does not masquerade as leaving the workspace.');
+  await assertNoShortcutEffects(networkBefore);
+  await focus('#shadowControl', '#shadow');
+  await cdp.evaluate(`document.querySelector('#shadow').shadowRoot.querySelector('#shadowControl').dispatchEvent(
+    new CompositionEvent('compositionend', {bubbles: true, composed: true}))`);
+  await assertNoShortcutEffects(networkBefore);
+  await key('Enter', nativeMod);
+  await assertNoShortcutEffects(networkBefore, ['run']);
+  assert.equal(await cdp.evaluate('events.at(-1).prevented'), true);
+});
+
+test('missing compositionend recovers only after focus leaves the entire workspace', async () => {
+  const networkBefore = networkRequests.slice();
+  await focus('#canvas');
+  await cdp.evaluate(`workspace.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}))`);
+  await focus('#control');
+  await assertCompositionFence();
+  await focus('#outside');
+  assert.deepEqual(await cdp.evaluate('focusouts.at(-1)'),
+    {target: 'control', related: 'outside', trusted: true});
+  await assertNoShortcutEffects(networkBefore);
+  await focus('#canvas');
+  await assertNoShortcutEffects(networkBefore);
+  await key('Enter', nativeMod);
+  await assertNoShortcutEffects(networkBefore, ['run']);
+  assert.equal(await cdp.evaluate('events.at(-1).prevented'), true);
+});
+
+test('null relatedTarget defers recovery to actual focus after the transition', async () => {
+  const networkBefore = networkRequests.slice();
+  await focus('#canvas');
+  await cdp.evaluate(`workspace.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}));
+    document.querySelector('#canvas').blur();
+    document.querySelector('#shadow').shadowRoot.querySelector('#shadowControl').focus();
+    new Promise(resolve => setTimeout(resolve, 0));`);
+  assert.deepEqual(await cdp.evaluate('focusouts'), [{target: 'canvas', related: null, trusted: true}],
+    'Chromium blur emits a real focusout with null relatedTarget.');
+  assert.equal(await cdp.evaluate(`document.activeElement.id`), 'shadow');
+  assert.equal(await cdp.evaluate(`document.activeElement.shadowRoot.activeElement.id`), 'shadowControl');
+  await assertCompositionFence();
+  await cdp.evaluate(`document.querySelector('#shadow').shadowRoot.querySelector('#shadowControl').blur();
+    document.querySelector('#outside').focus();
+    new Promise(resolve => setTimeout(resolve, 0));`);
+  assert.deepEqual(await cdp.evaluate('focusouts.at(-1)'),
+    {target: 'shadow', related: null, trusted: true});
+  assert.equal(await cdp.evaluate('document.activeElement.id'), 'outside');
+  await assertNoShortcutEffects(networkBefore);
+  await focus('#canvas');
+  await key('Enter', nativeMod);
+  await assertNoShortcutEffects(networkBefore, ['run']);
+  assert.equal(await cdp.evaluate('events.at(-1).prevented'), true);
+});
+
+test('composition state belongs to each binding independently', async () => {
+  const networkBefore = networkRequests.slice();
+  await cdp.evaluate(`window.otherCalls = [];
+    window.otherBinding = bindShortcuts({container: document.querySelector('#other'), commands: {
+      delete: () => otherCalls.push('delete'), run: () => otherCalls.push('run'),
+    }});`);
+  await focus('#other');
+  // Start the other workspace's lifecycle without a focusout that could clear it.
+  await cdp.evaluate(`workspace.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}))`);
+  await key('Enter', nativeMod);
+  assert.deepEqual(await cdp.evaluate('otherCalls'), ['run']);
+  await focus('#canvas');
+  await assertCompositionFence();
+  await focus('#control');
+  await assertCompositionFence();
+  await cdp.evaluate(`workspace.dispatchEvent(new CompositionEvent('compositionend', {bubbles: true}));
+    document.querySelector('#other').dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}));`);
+  await key('Enter', nativeMod);
+  await assertNoShortcutEffects(networkBefore, ['run']);
+  await focus('#other');
+  const offset = await cdp.evaluate('events.length');
+  await key('Delete');
+  await key('Enter', nativeMod);
+  assert.deepEqual(await cdp.evaluate('otherCalls'), ['run']);
+  assert.deepEqual(await cdp.evaluate(`events.slice(${offset}).map(event => [event.key, event.prevented])`),
+    [['Delete', false], ['Enter', false]]);
+  await cdp.evaluate(`document.querySelector('#other').dispatchEvent(new CompositionEvent('compositionend', {bubbles: true}))`);
+  await key('Enter', nativeMod);
+  assert.deepEqual(await cdp.evaluate('otherCalls'), ['run', 'run']);
+  await assertNoShortcutEffects(networkBefore, ['run']);
+});
+
 test('already consumed events and nested bindings issue at most one command', async () => {
   await cdp.evaluate(`document.querySelector('#canvas').addEventListener('keydown', event => event.preventDefault(), {once: true});`);
   await focus('#canvas');
@@ -525,11 +684,14 @@ test('already consumed events and nested bindings issue at most one command', as
 });
 
 test('destroy is idempotent, removes composition listeners and permits a clean remount', async () => {
+  const networkBefore = networkRequests.slice();
   await focus('#canvas');
-  await cdp.evaluate('binding.destroy(); binding.destroy()');
+  await cdp.evaluate(`workspace.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}));
+    binding.destroy(); binding.destroy(); workspace.remove(); document.body.append(workspace);`);
+  await focus('#control');
   await key('Delete');
   await key('Enter', nativeMod);
-  assert.deepEqual(await names(), []);
+  await assertNoShortcutEffects(networkBefore);
   assert.equal(await cdp.evaluate('events.every(event => !event.prevented)'), true);
   await cdp.evaluate(`binding = bindShortcuts({container: workspace, commands});
     workspace.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}));
@@ -548,6 +710,7 @@ test('destroy is idempotent, removes composition listeners and permits a clean r
   await focus('#canvas');
   await key('Delete');
   assert.deepEqual(await names(), ['run', 'delete']);
+  await assertNoShortcutEffects(networkBefore, ['run', 'delete']);
 });
 
 test('only own supplied functions are captured and invalid bindings fail before listening', async () => {
