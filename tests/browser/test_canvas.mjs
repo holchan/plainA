@@ -60,7 +60,7 @@ const graph = {nodes: [{id: 'source', label: 'Source', x: 80, y: 120, ports: [{i
 async function load({state = graph, hidden = false, onChange = 'value=>changes.push(value)', setup = ''} = {}) {
   await cdp.call('Page.navigate', {url: `${origin}/`}); await waitFor(() => cdp.evaluate(`document.readyState === 'complete'`));
   await cdp.evaluate(`(async () => { const {mountCanvas} = await import('/canvas.js'); window.mountCanvas=mountCanvas; window.changes=[]; window.runs=[]; window.input=${JSON.stringify(state)}; const container=document.querySelector('#one'); if (${hidden}) container.style.display='none'; ${setup}; window.view=mountCanvas({container, state:input, onChange:${onChange}, onRun:ids=>runs.push(ids)}); })()`);
-  await waitFor(() => cdp.evaluate(`document.querySelector('.plaina-canvas-node') !== null`));
+  await waitFor(() => cdp.evaluate(`document.querySelector('.plaina-canvas') !== null`));
 }
 async function pointer(type, x, y, extra = {}) { return cdp.call('Input.dispatchMouseEvent', {type, x, y, button: extra.button || 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: type === 'mouseMoved' ? 0 : 1, ...extra}); }
 
@@ -1175,4 +1175,396 @@ test('two mounts own independent failed proposals and authoritative recovery', a
   assert.deepEqual(await cdp.evaluate('secondChanges'), [reportKeyboard,reportKeyboard]);
   await assertVisibleGraph(reportReplacement); await assertVisibleGraph(reportKeyboard,'#two');
   await assertPresentationOnly(); assert.deepEqual(await cdp.evaluate('secondRuns'), []);
+});
+
+async function tabToFit(scope = '#one') {
+  await cdp.evaluate(`document.querySelector('${scope} .plaina-canvas-run').focus()`);
+  for (let i = 0; i < 6; i++) {
+    await key('Tab');
+    if (await cdp.evaluate(`document.activeElement.matches('${scope} .plaina-canvas-fit')`)) return;
+  }
+  assert.fail('Fit graph is not reachable by Tab');
+}
+
+async function camera(scope = '#one') {
+  return cdp.evaluate(`(()=>{const v=document.querySelector('${scope} .plaina-canvas-viewport');return {
+    transform:v.querySelector('.plaina-canvas-scene').style.transform,
+    zoom:new DOMMatrix(getComputedStyle(v.querySelector('.plaina-canvas-scene')).transform).a,
+    scroll:[v.scrollLeft,v.scrollTop]}})()`);
+}
+
+async function assertFitted(scope = '#one') {
+  // Read screen geometry independently of the component's camera calculation.
+  const geometry = await cdp.evaluate(`(()=>{const v=document.querySelector('${scope} .plaina-canvas-viewport').getBoundingClientRect();
+    const rect=r=>({left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height});
+    return {viewport:rect(v),nodes:[...document.querySelectorAll('${scope} article')].map(n=>rect(n.getBoundingClientRect()))}})()`);
+  const { viewport: v, nodes } = geometry;
+  assert.ok(nodes.length > 0);
+  for (const n of nodes) {
+    assert.ok(n.left >= v.left + 23.9 && n.top >= v.top + 23.9
+      && n.right <= v.right - 23.9 && n.bottom <= v.bottom - 23.9, JSON.stringify(geometry));
+  }
+  assert.ok(Math.abs((Math.min(...nodes.map(n=>n.left)) + Math.max(...nodes.map(n=>n.right))) / 2 - (v.left + v.right) / 2) < 0.15, 'Horizontal bounds are centered');
+  assert.ok(Math.abs((Math.min(...nodes.map(n=>n.top)) + Math.max(...nodes.map(n=>n.bottom))) / 2 - (v.top + v.bottom) / 2) < 0.15, 'Vertical bounds are centered');
+  assert.deepEqual((await camera(scope)).scroll, [0,0]);
+  return geometry;
+}
+
+const distantFitGraph = {
+  nodes: [
+    {id:'source',label:'Literal records',x:-240,y:-180,details:{kind:'text',draft:'a,b'},ports:[
+      {id:'unused',label:'Other',direction:'out'},
+      {id:'out',label:'Records',direction:'out',format:{type:'text'}},
+      {id:'third',label:'Third output',direction:'out'},
+    ]},
+    {id:'sink',label:'List preview',x:1400,y:1000,details:{kind:'preview'},ports:[
+      {id:'in',label:'Records',direction:'in'},
+      {id:'other',label:'Options',direction:'in'},
+    ]},
+    {id:'note',label:'Disconnected note',x:650,y:-210,ports:[],details:{tags:['retained']}},
+  ],
+  edges:[{id:'records-wire',source:{node:'source',port:'out'},target:{node:'sink',port:'in'},details:{label:'Literal data'}}],
+};
+
+test('Fit graph recovers measured disconnected and connected cards after zoom, pan and real Tab scrolling', async () => {
+  await loadReporting({state:distantFitGraph,form:true});
+  await cdp.evaluate(`failReport=false;document.querySelector('[data-node="note"]').style.width='237.5px'`);
+  await click('.plaina-canvas-zoom-in');
+  const background = await cdp.evaluate(`(()=>{const r=document.querySelector('.plaina-canvas-viewport').getBoundingClientRect();return {x:r.left+400,y:r.bottom-40}})()`);
+  await pointer('mousePressed',background.x,background.y);
+  await pointer('mouseMoved',background.x+40,background.y+25);
+  await pointer('mouseReleased',background.x+40,background.y+25);
+  await tabToCard('sink',6);
+  assert.equal(await cdp.evaluate(`(()=>{const v=document.querySelector('.plaina-canvas-viewport');return v.scrollLeft>0 && v.scrollTop>0})()`), true);
+  const heights = await cdp.evaluate(`Array.from(document.querySelectorAll('article')).map(n=>n.getBoundingClientRect().height)`);
+  assert.ok(new Set(heights).size === 3, 'Real port rows produce varying measured card heights');
+  await tabToFit(); await key('Enter');
+  await assertFitted(); await assertWireEndpoints();
+  await assertVisibleGraph(distantFitGraph); await assertPresentationOnly(distantFitGraph);
+  assert.deepEqual(await cdp.evaluate('changes'), []);
+  assert.equal(await cdp.evaluate(`document.activeElement.matches('.plaina-canvas-fit')`), true);
+  assert.equal(await cdp.evaluate(`document.querySelector('[data-node="sink"]').classList.contains('is-selected')`), true, 'Fitting preserves stable selection');
+  const zoom = (await camera()).zoom;
+  await drag('[data-node="sink"] h3',-30,-20);
+  const edited = await cdp.evaluate('changes');
+  assert.equal(edited.length,1);
+  const expected = structuredClone(distantFitGraph);
+  const moved = edited[0].nodes[1];
+  assert.ok(Math.abs(moved.x-(1400-30/zoom))<0.01);
+  assert.ok(Math.abs(moved.y-(1000-20/zoom))<0.01);
+  // Compare every other literal field, including metadata, labels and ports.
+  expected.nodes[1].x=moved.x; expected.nodes[1].y=moved.y;
+  assert.deepEqual(edited,[expected]);
+  await assertWireEndpoints(); await assertPresentationOnly(distantFitGraph);
+  await click('.plaina-canvas-run');
+  assert.deepEqual(await cdp.evaluate('runs'),[['sink']]);
+});
+
+test('Fit graph selects the largest padded zoom using current fractional measured widths', async () => {
+  const state = {nodes:[
+    {id:'left',label:'Left',x:-100,y:-50,ports:[]},
+    {id:'right',label:'Right',x:720,y:200,ports:[]},
+  ],edges:[]};
+  await loadReporting({state,form:true});
+  await cdp.evaluate(`document.querySelector('[data-node="right"]').style.width='240.5px'`);
+  await click('.plaina-canvas-fit');
+  const geometry = await assertFitted();
+  // Authored occupied width: -100 through 720 + 240.5 = 1060.5.
+  // At 900 CSS px wide, 852 remain after the two 24px margins.
+  assert.ok(Math.abs((await camera()).zoom - 852/1060.5)<0.000001);
+  assert.ok(Math.abs(geometry.nodes[0].left-geometry.viewport.left-24)<0.1);
+  assert.ok(Math.abs(geometry.viewport.right-geometry.nodes[1].right-24)<0.1);
+  assert.deepEqual(await cdp.evaluate('changes'),[]);
+  await assertPresentationOnly(state);
+});
+
+for (const axis of ['vertical','horizontal']) {
+  test(`Fit graph uses the final narrow viewport when the zoom label changes ${axis === 'vertical' ? 'from two to three' : 'from three to two'} digits`, async () => {
+    const state = {nodes:[
+      {id:'first',label:'First',x:-100,y:0,ports:[],details:{tags:['retained']}},
+      {id:'second',label:'Second',x:axis === 'vertical' ? -100 : 520,y:axis === 'vertical' ? 318 : 0,ports:[]},
+    ],edges:[]};
+    await loadReporting({state,form:true});
+    await cdp.evaluate(`document.querySelector('#one').style.width='387px'`);
+    if (axis === 'vertical') {
+      for (let i = 0; i < 12; i++) await click('.plaina-canvas-zoom-out');
+    }
+    assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-zoom-reset').textContent`),axis === 'vertical' ? '35%' : '100%');
+    // Actual pointer input and supplied CSS reproduce the label-dependent
+    // toolbar wrapping. Read the final viewport, not the pre-Fit dimensions.
+    await click('.plaina-canvas-fit');
+    const geometry = await assertFitted();
+    assert.equal(geometry.viewport.width,387);
+    // Literal card bounds: 318 + 82 = 400 high, or 620 + 180 = 800 wide.
+    const expectedZoom = axis === 'vertical' ? (geometry.viewport.height - 48)/400 : 339/800;
+    assert.ok(Math.abs((await camera()).zoom - expectedZoom)<0.000001,'Largest zoom uses the final usable viewport');
+    assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-zoom-reset').textContent`),`${Math.round(expectedZoom*100)}%`);
+    assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-status').textContent`),'Graph fitted.');
+    assert.deepEqual(await cdp.evaluate('changes'),[]);
+    await assertVisibleGraph(state); await assertPresentationOnly(state);
+  });
+}
+
+test('Fit graph preserves padding and centering in a fractional-width panel', async () => {
+  const state = {nodes:[
+    {id:'left',label:'Left',x:-100,y:-50,ports:[]},
+    {id:'right',label:'Right',x:1720,y:200,ports:[]},
+  ],edges:[]};
+  await loadReporting({state,form:true});
+  await cdp.evaluate(`document.querySelector('#one').style.width='900.5px'`);
+  await tabToFit(); await key('Enter');
+  const geometry = await assertFitted();
+  assert.equal(geometry.viewport.width,900.5);
+  // The 2000-unit authored span has 852.5 CSS pixels available at this width.
+  assert.ok(Math.abs((await camera()).zoom - 0.42625)<0.000001);
+  assert.deepEqual(await cdp.evaluate('changes'),[]);
+  await assertVisibleGraph(state); await assertPresentationOnly(state);
+});
+
+for (const resize of [false,true]) {
+  test(`Fit graph preserves fractional-height padding and centering${resize ? ' after an explicit width resize' : ''}`, async () => {
+    const state = {nodes:[
+      {id:'top',label:'Top',x:-100,y:-100,ports:[]},
+      {id:'bottom',label:'Bottom',x:200,y:1120,ports:[]},
+    ],edges:[]};
+    await loadReporting({state,form:true});
+    await cdp.evaluate(`document.querySelector('#one').style.height='700.5px';
+      document.querySelectorAll('article').forEach(n=>n.style.height='180px')`);
+    await click('.plaina-canvas-fit');
+    if (resize) {
+      const before = await camera();
+      await cdp.evaluate(`document.querySelector('#one').style.width='650.25px'`);
+      await cdp.evaluate('new Promise(requestAnimationFrame)');
+      assert.deepEqual(await camera(),before,'Resizing never silently refits');
+      await tabToFit(); await key('Enter');
+      const resized = await assertFitted();
+      assert.equal(resized.viewport.height % 1,0.5,'Toolbar reflow retains fractional viewport height');
+    } else {
+      const geometry = await assertFitted();
+      // The real toolbar and status leave 621.5px. The two 180px-tall cards
+      // occupy -100 through 1300, so the padded height selects 573.5 / 1400.
+      assert.equal(geometry.viewport.height,621.5);
+      assert.ok(Math.abs((await camera()).zoom - 573.5/1400)<0.000001);
+    }
+    assert.deepEqual(await cdp.evaluate('changes'),[]);
+    await assertVisibleGraph(state); await assertPresentationOnly(state);
+  });
+}
+
+for (const width of [900,900.25,901]) {
+  for (const zoomSteps of [0,2,3,-3]) {
+    test(`Fit graph respects the exact minimum-zoom boundary in a ${width}px panel after ${zoomSteps} zoom steps`, async () => {
+      const state = {nodes:[
+        {id:'left',label:'Left',x:-100,y:-50,ports:[]},
+        {id:'right',label:'Right',x:2155,y:200,ports:[]},
+      ],edges:[]};
+      await loadReporting({state,form:true});
+      await cdp.evaluate(`document.querySelector('#one').style.width='${width}px'`);
+      for (let i = 0; i < Math.abs(zoomSteps); i++) {
+        await click(zoomSteps > 0 ? '.plaina-canvas-zoom-in' : '.plaina-canvas-zoom-out');
+      }
+      await tabToFit();
+      const before = await camera();
+      await key('Enter');
+      // This 2435-unit span needs exactly 852.25px at 35%, plus 48px padding.
+      if (width === 900) {
+        assert.deepEqual(await camera(),before);
+        assert.match(await cdp.evaluate(`document.querySelector('.plaina-canvas-status').textContent`),/too large.*35%/);
+      } else {
+        const geometry = await assertFitted();
+        assert.equal(geometry.viewport.width,width);
+        assert.ok(Math.abs((await camera()).zoom - (width === 900.25 ? 0.35 : 853/2435))<0.000001);
+        assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-status').textContent`),'Graph fitted.');
+      }
+      assert.deepEqual(await cdp.evaluate('changes'),[]);
+      await assertVisibleGraph(state); await assertPresentationOnly(state);
+    });
+  }
+}
+
+test('a compact negative-coordinate graph fits at the 250% limit and ordinary zoom stays compatible', async () => {
+  const state={nodes:[{id:'compact',label:'Compact',x:-320,y:-850,ports:[]}],edges:[]};
+  await loadReporting({state,form:true});
+  await click('.plaina-canvas-fit'); await assertFitted();
+  assert.equal((await camera()).zoom,2.5);
+  await click('.plaina-canvas-zoom-in');
+  assert.equal((await camera()).zoom,2.5);
+  await click('.plaina-canvas-zoom-reset');
+  assert.deepEqual(await camera(),{transform:'translate(0px, 0px) scale(1)',zoom:1,scroll:[0,0]});
+  await click('.plaina-canvas-fit');
+  const anchor=await point('article h3');
+  await cdp.call('Input.dispatchMouseEvent',{type:'mouseWheel',x:anchor.x,y:anchor.y,deltaX:0,deltaY:100});
+  await waitFor(async()=> (await camera()).zoom<2.5);
+  const after=await point('article h3');
+  assert.ok(Math.abs(after.x-anchor.x)<0.1 && Math.abs(after.y-anchor.y)<0.1);
+  for(let i=0;i<30;i++) await click('.plaina-canvas-zoom-out');
+  assert.equal((await camera()).zoom,0.35);
+  assert.deepEqual(await cdp.evaluate('changes'),[]); await assertPresentationOnly(state);
+});
+
+test('Fit graph retains a failed proposal and selected Run IDs without retrying or discarding the edit', async () => {
+  await loadReporting({state:guardedGraph,form:true});
+  await drag('[data-node="source"] h3',30,20);
+  const expected=structuredClone(guardedGraph);expected.nodes[0].x=110;expected.nodes[0].y=140;
+  await assertReporting(true);
+  await click('.plaina-canvas-fit'); await assertFitted(); await assertReporting(true);
+  await assertVisibleGraph(expected);
+  assert.deepEqual(await cdp.evaluate('changes'),[expected]);
+  await assertPresentationOnly(guardedGraph);
+  await click('.plaina-canvas-run');
+  assert.deepEqual(await cdp.evaluate('runs'),[['source']]);
+  await assertReporting(true);
+  await click('.plaina-canvas-retry');
+  assert.deepEqual(await cdp.evaluate('changes'),[expected,expected], 'Later explicit retry gets the original full proposal');
+  assert.deepEqual(await cdp.evaluate('[effects,submissions]'),[[],0]);
+});
+
+for(const unfinished of ['node drag','pointer wire','keyboard wire','pan']) {
+  test(`Fit graph cancels an unfinished ${unfinished} without stale publication`, async () => {
+    await loadReporting({state:guardedGraph,form:true});
+    let p;
+    if(unfinished==='keyboard wire') {
+      await cdp.evaluate(`document.querySelector('[data-node="source"] .out').focus()`); await key('Enter');
+      assert.equal(await cdp.evaluate(`document.querySelector('[aria-pressed="true"]')!==null`),true);
+    } else {
+      p=unfinished==='pan' ? {x:800,y:550} : await point(unfinished==='node drag' ? '[data-node="source"] h3' : '[data-node="source"] .out');
+      await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').addEventListener('pointerdown',e=>window.capturedId=e.pointerId,{once:true})`);
+      await pointer('mousePressed',p.x,p.y); await pointer('mouseMoved',p.x+50,p.y+30);
+      assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').hasPointerCapture(capturedId)`),true);
+    }
+    await tabToFit(); await key('Enter');
+    await assertFitted(); await assertVisibleGraph(guardedGraph); await assertWireEndpoints();
+    assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-preview').style.display`),'none');
+    assert.equal(await cdp.evaluate(`document.querySelector('[aria-pressed="true"]')`),null);
+    if(p) {
+      assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').hasPointerCapture(capturedId)`),false);
+      const end=await point('[data-node="sink"] .in');
+      await pointer('mouseReleased',end.x,end.y);
+    } else {
+      await cdp.evaluate(`document.querySelector('[data-node="sink"] .in').focus()`); await key('Enter');
+      assert.equal(await cdp.evaluate(`document.querySelector('[data-node="sink"] .in').getAttribute('aria-pressed')`),'true','The next port starts a fresh connection');
+      await key('Escape');
+    }
+    assert.deepEqual(await cdp.evaluate('changes'),[]);
+    await assertPresentationOnly(guardedGraph);
+  });
+}
+
+test('hidden and resized views require an explicit Fit retry against their current geometry', async () => {
+  await loadReporting({state:savedGraph,form:true});
+  await cdp.evaluate(`view.destroy();document.querySelector('#one').style.cssText+=';display:none;width:450px';window.view=mountCanvas({container:document.querySelector('#one'),state:input,onChange:s=>changes.push(s),onRun:ids=>runs.push(ids)})`);
+  const initial=await camera();
+  // Hidden controls cannot receive real input; programmatic activation exercises
+  // the same refusal, followed by actual input once the host reveals the canvas.
+  await cdp.evaluate(`document.querySelector('.plaina-canvas-fit').click()`);
+  assert.deepEqual(await camera(),initial);
+  assert.match(await cdp.evaluate(`document.querySelector('.plaina-canvas-status').textContent`),/Show or enlarge.*Fit graph again/);
+  await cdp.evaluate(`document.querySelector('#one').style.display=''`);
+  await cdp.evaluate('new Promise(requestAnimationFrame)');
+  assert.deepEqual(await camera(),initial,'Becoming visible never refits');
+  await click('.plaina-canvas-fit'); await assertFitted(); await assertWireEndpoints();
+  const fitted=await camera();
+  await cdp.evaluate(`document.querySelector('#one').style.width='700px';document.querySelector('#one').style.height='550px'`);
+  await cdp.evaluate('new Promise(requestAnimationFrame)');
+  assert.deepEqual(await camera(),fitted,'Resize only refreshes wires');
+  await tabToFit(); await key('Enter'); await assertFitted(); await assertWireEndpoints();
+  assert.notEqual((await camera()).zoom,fitted.zoom);
+  assert.deepEqual(await cdp.evaluate('changes'),[]); await assertPresentationOnly(savedGraph);
+});
+
+test('empty Fit resets pan, zoom and native scroll without editing', async () => {
+  await loadReporting({state:savedGraph,form:true});
+  await click('.plaina-canvas-zoom-in');
+  await pointer('mousePressed',800,550); await pointer('mouseMoved',850,575); await pointer('mouseReleased',850,575);
+  await cdp.evaluate(`view.setState({nodes:[],edges:[]});const spacer=document.createElement('div');spacer.style.cssText='position:absolute;left:2000px;top:2000px;width:20px;height:20px';document.querySelector('.plaina-canvas-viewport').append(spacer);document.querySelector('.plaina-canvas-viewport').scrollTo(100,100)`);
+  assert.notDeepEqual((await camera()).scroll,[0,0]);
+  await click('.plaina-canvas-fit');
+  assert.deepEqual(await camera(),{transform:'translate(0px, 0px) scale(1)',zoom:1,scroll:[0,0]});
+  assert.match(await cdp.evaluate(`document.querySelector('.plaina-canvas-status').textContent`),/Empty.*100%/);
+  assert.deepEqual(await cdp.evaluate('changes'),[]); await assertPresentationOnly(savedGraph);
+});
+
+test('Fit refuses oversized and unrepresentable graphs, preserves camera and recovers with authoritative state', async () => {
+  await loadReporting({state:savedGraph,form:true});
+  await click('.plaina-canvas-zoom-in');
+  await pointer('mousePressed',800,550); await pointer('mouseMoved',850,575); await pointer('mouseReleased',850,575);
+  const before=await camera();
+  const oversized=structuredClone(savedGraph);oversized.nodes[1].x=10000;
+  await cdp.evaluate(`view.setState(${JSON.stringify(oversized)})`);
+  await click('.plaina-canvas-fit');
+  assert.deepEqual(await camera(),before); await assertVisibleGraph(oversized);
+  assert.match(await cdp.evaluate(`document.querySelector('.plaina-canvas-status').textContent`),/too large.*35%.*Fit graph again/);
+  for(const x of [1e100,Number.MAX_VALUE]) {
+    const huge=structuredClone(graph);huge.nodes[0].x=x;
+    await cdp.evaluate(`view.setState(${JSON.stringify(huge)})`);
+    await tabToFit(); await key('Enter');
+    assert.deepEqual(await camera(),before);
+    assert.match(await cdp.evaluate(`document.querySelector('.plaina-canvas-status').textContent`),/geometry.*Correct.*Fit graph again/);
+  }
+  await cdp.evaluate(`view.setState(${JSON.stringify(savedGraph)});window.replacementRefused=false;try{view.setState({nodes:[{id:'bad',x:null}],edges:[]})}catch{replacementRefused=true}`);
+  assert.equal(await cdp.evaluate('replacementRefused'),true);
+  await assertVisibleGraph(savedGraph);
+  await click('.plaina-canvas-fit'); await assertFitted(); await assertWireEndpoints();
+  assert.deepEqual(await cdp.evaluate('changes'),[]); await assertPresentationOnly(savedGraph);
+});
+
+test('a too-small Fit refusal cancels a drag but preserves its accepted camera and graph', async () => {
+  await loadReporting({form:true});
+  await click('.plaina-canvas-zoom-in');
+  const before=await camera();
+  const p=await point('[data-node="source"] h3');
+  await pointer('mousePressed',p.x,p.y); await pointer('mouseMoved',p.x+50,p.y+30);
+  await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').style.flex='0 0 40px'`);
+  await tabToFit(); await key('Enter');
+  assert.deepEqual(await camera(),before); await assertVisibleGraph(graph);
+  assert.match(await cdp.evaluate(`document.querySelector('.plaina-canvas-status').textContent`),/enlarge.*Fit graph again/);
+  await pointer('mouseReleased',p.x+50,p.y+30);
+  await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').style.flex=''`);
+  await click('.plaina-canvas-fit'); await assertFitted();
+  assert.deepEqual(await cdp.evaluate('changes'),[]); await assertPresentationOnly();
+});
+
+test('Fit refusal preserves native Tab scrolling and browser precision failures leave no invalid camera', async () => {
+  const state=structuredClone(savedGraph);state.nodes[1].x=10000;state.nodes[1].y=1000;
+  await loadReporting({state,form:true});
+  await tabToCard('sink',4);
+  assert.ok((await camera()).scroll[0]>0);
+  await tabToFit();
+  const before=await camera();
+  await key('Enter');
+  assert.deepEqual(await camera(),before); await assertWireEndpoints();
+  await assertVisibleGraph(state);
+  const precisionGraph={nodes:[{id:'far',label:'Far',x:30000001.25,y:30000001.25,ports:[]}],edges:[]};
+  await cdp.evaluate(`view.setState(${JSON.stringify(precisionGraph)})`);
+  const prior=await camera();
+  await click('.plaina-canvas-fit');
+  assert.deepEqual(await camera(),prior);
+  assert.match(await cdp.evaluate(`document.querySelector('.plaina-canvas-status').textContent`),/geometry.*Correct/);
+  assert.deepEqual(await cdp.evaluate('changes'),[]); await assertPresentationOnly(state);
+});
+
+test('two Fit controls keep cameras and focus independent and retained controls are inert after destroy', async () => {
+  await loadReporting({state:savedGraph,form:true});
+  await cdp.evaluate(`const second=document.createElement('main');second.id='two';second.style.cssText='left:510px;top:30px;width:450px;height:500px';document.body.append(second);
+    window.secondChanges=[];window.secondRuns=[];window.secondView=mountCanvas({container:second,state:input,onChange:s=>secondChanges.push(s),onRun:ids=>secondRuns.push(ids)})`);
+  const secondBefore=await camera('#two');
+  await tabToFit(); await key('Enter'); await assertFitted();
+  assert.deepEqual(await camera('#two'),secondBefore);
+  assert.equal(await cdp.evaluate(`document.activeElement.matches('#one .plaina-canvas-fit')`),true);
+  const firstFitted=await camera();
+  await click('#two .plaina-canvas-fit'); await assertFitted('#two');
+  assert.deepEqual(await camera(),firstFitted);
+  assert.equal(await cdp.evaluate(`document.activeElement.matches('#two .plaina-canvas-fit')`),true);
+  await cdp.evaluate(`window.oldRoot=document.querySelector('#one .plaina-canvas');window.oldFit=oldRoot.querySelector('.plaina-canvas-fit');view.destroy();view.destroy();document.querySelector('#one').append(oldRoot);
+    window.destroyWrites=[];window.destroyObserver=new MutationObserver(records=>destroyWrites.push(...records.map(r=>r.type)));destroyObserver.observe(oldRoot,{subtree:true,childList:true,attributes:true,characterData:true});`);
+  await click('#one .plaina-canvas-fit'); await tabToFit(); await key('Enter');
+  await cdp.evaluate(`document.querySelector('#one').style.width='650px';oldRoot.querySelector('article').style.width='210px';oldFit.click();view.setState({nodes:[],edges:[]})`);
+  // Exclude only the explicit host mutation above; subsequent observer callbacks
+  // must produce no paint, status or control updates on the destroyed mount.
+  await cdp.evaluate('new Promise(requestAnimationFrame)');
+  assert.deepEqual(await cdp.evaluate('destroyWrites'),['attributes']);
+  assert.deepEqual(await camera(),firstFitted);
+  await cdp.evaluate('destroyObserver.disconnect();secondView.destroy()');
+  assert.deepEqual(await cdp.evaluate('[changes,secondChanges,secondRuns]'),[[],[],[]]);
+  await assertPresentationOnly(savedGraph);
 });

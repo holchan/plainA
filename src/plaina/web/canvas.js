@@ -112,10 +112,16 @@ export function mountCanvas({ container, state, onChange, onRun }) {
   zoomIn.type = 'button'; zoomIn.setAttribute('aria-label', 'Zoom in');
   const zoomReset = makeElement(document, 'button', 'plaina-canvas-zoom-reset', '100%');
   zoomReset.type = 'button'; zoomReset.setAttribute('aria-label', 'Reset zoom');
+  // Reserve space for every percentage in 35..250 so painting a new zoom
+  // cannot wrap the toolbar and change the viewport used by Fit graph.
+  zoomReset.style.width = '4em';
+  zoomReset.style.flexShrink = '0'; zoomReset.style.whiteSpace = 'nowrap';
+  const fit = makeElement(document, 'button', 'plaina-canvas-fit', 'Fit graph');
+  fit.type = 'button';
   const hint = makeElement(document, 'span', 'plaina-canvas-hint', 'Drag nodes · connect ports · Delete removes selection');
   const retry = makeElement(document, 'button', 'plaina-canvas-retry', 'Retry edit');
   retry.type = 'button'; retry.hidden = true; retry.disabled = true;
-  toolbar.append(run, remove, zoomOut, zoomIn, zoomReset, retry, hint);
+  toolbar.append(run, remove, zoomOut, zoomIn, zoomReset, fit, retry, hint);
   const status = makeElement(document, 'span', 'plaina-canvas-status');
   status.setAttribute('role', 'status');
   const reportStatus = makeElement(document, 'span', 'plaina-canvas-report-status');
@@ -306,6 +312,94 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     paint();
   }
 
+  function fitGraph() {
+    cancelInteraction();
+    const previous = { ...view };
+    const scrollLeft = viewport.scrollLeft; const scrollTop = viewport.scrollTop;
+    const geometryMessage = 'Node geometry cannot be fitted. Correct the graph, then choose Fit graph again.';
+    function refuse(message) {
+      Object.assign(view, previous);
+      status.textContent = message;
+      paint();
+      viewport.scrollLeft = scrollLeft; viewport.scrollTop = scrollTop;
+      paint();
+    }
+    // Status wrapping changes the usable viewport in narrow mounts. Measure
+    // with the final success message in place; refusals replace it synchronously.
+    status.textContent = snapshot.nodes.length ? 'Graph fitted.' : 'Empty canvas reset to 100%.';
+    // The supplied viewport has no borders or padding. Preserve fractional CSS
+    // dimensions: clientWidth/clientHeight round and can lose the 24px margin
+    // or reject a graph that fits exactly at minimum zoom.
+    const { width, height } = viewport.getBoundingClientRect();
+    if (![width, height].every(finiteNumber)) return refuse(geometryMessage);
+    if (!viewport.checkVisibility({ visibilityProperty: true }) || width <= 48 || height <= 48) {
+      return refuse('Show or enlarge the canvas, then choose Fit graph again.');
+    }
+    let left = Infinity; let top = Infinity; let right = -Infinity; let bottom = -Infinity;
+    let supported = true;
+    const transform = scene.style.transform;
+    try {
+      // Measure world sizes without the current camera: dividing transformed
+      // rectangles by zoom carries browser rounding into the 35% fit boundary.
+      scene.style.transform = 'none';
+      for (const node of snapshot.nodes) {
+        const card = nodeElements.get(node.id);
+        const { width: w, height: h } = card.getBoundingClientRect();
+        // CSS layout clamps extreme coordinates. Do not fit a different rectangle
+        // from the one authored, or use dimensions lost to transform precision.
+        if (![w, h, node.x + w, node.y + h].every(finiteNumber) || w <= 0 || h <= 0
+            || Math.abs(card.offsetLeft - node.x) > 1 || Math.abs(card.offsetTop - node.y) > 1
+            || node.x + w <= node.x || node.y + h <= node.y) {
+          supported = false; break;
+        }
+        left = Math.min(left, node.x); top = Math.min(top, node.y);
+        right = Math.max(right, node.x + w); bottom = Math.max(bottom, node.y + h);
+      }
+    } finally {
+      scene.style.transform = transform;
+      // Measurement can clamp native scroll. Restore it with the camera before
+      // deciding whether to keep a fit or preserve the post-cancellation view.
+      viewport.scrollLeft = scrollLeft; viewport.scrollTop = scrollTop;
+    }
+    if (!supported) return refuse(geometryMessage);
+    const next = { panX: 0, panY: 0, zoom: 1 };
+    if (snapshot.nodes.length) {
+      const zoom = Math.min(2.5, (width - 48) / (right - left), (height - 48) / (bottom - top));
+      if (!finiteNumber(zoom) || zoom < 0.35) {
+        return refuse('Graph is too large to fit at 35%. Enlarge the canvas or reduce its extent, then choose Fit graph again.');
+      }
+      next.zoom = zoom;
+      next.panX = (width - (right - left) * zoom) / 2 - left * zoom;
+      next.panY = (height - (bottom - top) * zoom) / 2 - top * zoom;
+    }
+    if (!Object.values(next).every(finiteNumber)) {
+      return refuse(geometryMessage);
+    }
+    Object.assign(view, next);
+    viewport.scrollLeft = 0; viewport.scrollTop = 0;
+    paint();
+    // Validate the actual CSS transform, including browser precision limits,
+    // before keeping it. Rollback stays synchronous and publishes no edit.
+    const origin = viewport.getBoundingClientRect();
+    let visibleLeft = Infinity; let visibleTop = Infinity;
+    let visibleRight = -Infinity; let visibleBottom = -Infinity;
+    for (const card of nodeElements.values()) {
+      const rect = card.getBoundingClientRect();
+      if (![rect.left, rect.top, rect.right, rect.bottom].every(finiteNumber)
+          || rect.left < origin.left + 24 - 0.1 || rect.top < origin.top + 24 - 0.1
+          || rect.right > origin.right - 24 + 0.1 || rect.bottom > origin.bottom - 24 + 0.1) {
+        return refuse(geometryMessage);
+      }
+      visibleLeft = Math.min(visibleLeft, rect.left); visibleTop = Math.min(visibleTop, rect.top);
+      visibleRight = Math.max(visibleRight, rect.right); visibleBottom = Math.max(visibleBottom, rect.bottom);
+    }
+    if (snapshot.nodes.length && (
+      Math.abs((visibleLeft + visibleRight) / 2 - origin.left - origin.width / 2) > 0.1
+      || Math.abs((visibleTop + visibleBottom) / 2 - origin.top - origin.height / 2) > 0.1)) {
+      return refuse(geometryMessage);
+    }
+  }
+
   function startPan(event) {
     absorbScroll();
     interaction = { type: 'pan', pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY, panX: view.panX, panY: view.panY, moved: false };
@@ -464,6 +558,7 @@ export function mountCanvas({ container, state, onChange, onRun }) {
   listen(zoomIn, 'click', () => { cancelInteraction(); view.zoom = Math.min(2.5, view.zoom * 1.1); paint(); });
   listen(zoomOut, 'click', () => { cancelInteraction(); view.zoom = Math.max(0.35, view.zoom / 1.1); paint(); });
   listen(zoomReset, 'click', () => { cancelInteraction(); view.zoom = 1; view.panX = 0; view.panY = 0; paint(); });
+  listen(fit, 'click', fitGraph);
   // Hidden tabs have no port layout yet; refresh once shown, resized, or reflowed.
   const layoutObserver = new document.defaultView.ResizeObserver(() => {
     if (!destroyed) paint();
