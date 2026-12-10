@@ -243,14 +243,23 @@ export function mountWorkspace({container, state = createExampleState(), adapter
     if (unknown && !adapter.reconcile) reconcile.title = 'The adapter must reconcile the unknown run before another run.';
   }
   function changeGraph(next) {
-    if (!active()) return;
+    const page = active();
+    if (!page) return;
     json(next);
     const accepted = canvasGraph(next);
     graph(accepted);
     // Only canvas-owned fields can supersede existing values, even in stale proposals.
-    accepted.nodes = accepted.nodes.map(node => ({...active().graph.nodes.find(old => old.id === node.id), ...node}));
-    active().graph = accepted;
-    if (!accepted.nodes.some(node => node.id === active().selectedId)) active().selectedId = null;
+    accepted.nodes = accepted.nodes.map(node => ({...page.graph.nodes.find(old => old.id === node.id), ...node}));
+    const endpoint = (next, old) => ({
+      ...(old?.node === next.node && old?.port === next.port ? old : {}),
+      node: next.node, port: next.port,
+    });
+    accepted.edges = accepted.edges.map(({id, source, target}) => {
+      const old = page.graph.edges.find(edge => edge.id === id);
+      return {...old, id, source: endpoint(source, old?.source), target: endpoint(target, old?.target)};
+    });
+    page.graph = {...page.graph, ...accepted};
+    if (!accepted.nodes.some(node => node.id === page.selectedId)) page.selectedId = null;
     edit(); refresh();
   }
   function changeTabs(next) {

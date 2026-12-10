@@ -255,7 +255,7 @@ async function button(text, scope='.wb-workspace') {
   await click(selector); await cdp.evaluate(`document.querySelector('[data-test-target="yes"]')?.removeAttribute('data-test-target')`);
 }
 async function key(key, modifiers=0) {
-  const codes={Enter:13,Tab:9,ArrowDown:40,Home:36,End:35,a:65};
+  const codes={Enter:13,Tab:9,ArrowRight:39,ArrowDown:40,Delete:46,Home:36,End:35,a:65};
   await cdp.call('Input.dispatchKeyEvent',{type:'keyDown',key,code:key.length===1?'Key'+key.toUpperCase():key,windowsVirtualKeyCode:codes[key],modifiers,...(key==='Enter'?{text:'\r'}:{})});
   await cdp.call('Input.dispatchKeyEvent',{type:'keyUp',key,modifiers});
 }
@@ -274,6 +274,187 @@ const status = () => cdp.evaluate(`document.querySelector('.wb-status').textCont
 const titleField = '.wb-toolbar label input[type="text"]';
 const noCalls = {load:[],save:[],run:[],reconcile:[]};
 async function addText() { await replace('.wb-palette input', 'Text'); await key('Enter'); }
+
+// Authored independently of the example state, canvas projections and callback data.
+function metadataWorkspace() {
+  return {
+    version:1, metadata:{owner:'Équipe 日本語 🧭'},
+    tabs:{tabs:[{id:'review',title:'Review metadata'}],activeId:'review'},
+    pages:[{id:'review',selectedId:'branch',graph:{
+      title:'Révision 日本語 🧭', nothing:null, enabled:false, count:0, note:'',
+      viewport:{zoom:1.25,pan:{x:12,y:-4}},
+      panels:{inspector:{open:false,width:0},notes:['ação',{text:''}]},
+      nodes:[
+        {id:'source',definitionId:'authored-source',label:'Source',x:30,y:40,
+          inputs:{text:'Données 日本語',nothing:null,enabled:false,count:0,note:''},
+          metadata:{file:'drafts/révision.txt'},
+          ports:[{id:'out',label:'Value',direction:'out',format:'text',optional:false,rank:0,note:'',schema:null}]},
+        {id:'sink',definitionId:'authored-sink',label:'Review',x:300,y:80,
+          inputs:{settings:{visible:false,limit:0,caption:'',fallback:null}},metadata:{role:'review'},
+          ports:[{id:'in',label:'Input',direction:'in',format:'text',metadata:{accepts:['text'],fallback:null}},
+            {id:'alternate',label:'Alternate',direction:'in',format:'text',rank:0}]},
+        {id:'branch',definitionId:'authored-branch',label:'Branch',x:40,y:240,
+          inputs:{text:'Unsent branch'},metadata:{temporary:true},
+          ports:[{id:'in',label:'Input',direction:'in',note:''},
+            {id:'out',label:'Output',direction:'out',optional:false}]},
+      ],
+      edges:[
+        {id:'kept',source:{node:'source',port:'out',annotation:'origine 日本語',nothing:null,enabled:false,count:0,note:''},
+          target:{node:'sink',port:'in',annotation:{owner:'révision',tags:[]},nothing:null,enabled:false,count:0,note:''},
+          style:{colour:'#123456',width:0,dashed:false},nothing:null,enabled:false,count:0,note:'',metadata:{route:['a','b']}},
+        {id:'incident',source:{node:'branch',port:'out',annotation:{branch:true}},
+          target:{node:'sink',port:'alternate',annotation:'second input'},style:{colour:'blue'},metadata:{order:2}},
+      ],
+    }}],
+    definitions:[
+      {id:'authored-source',title:'Source',ports:[{id:'out',label:'Value',direction:'out'}]},
+      {id:'authored-sink',title:'Review',ports:[{id:'in',label:'Input',direction:'in'},{id:'alternate',label:'Alternate',direction:'in'}]},
+      {id:'authored-branch',title:'Branch',ports:[{id:'in',label:'Input',direction:'in'},{id:'out',label:'Output',direction:'out'}]},
+    ], executions:[],
+  };
+}
+
+if (!canvasFixture) test('real canvas: movement, wiring, deletion, storage and Run preserve complete authored metadata', async () => {
+  // Geometry needs the same styles as the shipped page, not an unstyled DOM stand-in.
+  await cdp.evaluate(`Promise.all(${JSON.stringify(['workbench',...components])}.map(name=>new Promise((resolve,reject)=>{
+    const link=document.createElement('link'); link.rel='stylesheet'; link.href='/'+name+'.css';
+    link.onload=resolve; link.onerror=()=>reject(Error('Missing stylesheet '+name)); document.head.append(link);
+  })))`);
+  const authored=metadataWorkspace(), expected=metadataWorkspace();
+  await cdp.evaluate(`view.destroy(); window.authored=${JSON.stringify(authored)};
+    window.local=api.createLocalAdapter(localStorage,'metadata-workspace');
+    adapter.save=state=>{calls.save.push(state);return local.save(state)};
+    adapter.load=()=>{calls.load.push(true);return local.load()};
+    window.view=api.mountWorkspace({container:document.querySelector('#host'),state:authored,adapter});
+    window.otherHost=document.createElement('div'); document.body.append(otherHost);
+    window.other=api.mountWorkspace({container:otherHost,state:authored,adapter:api.createLocalAdapter(localStorage,'other-workspace')});`);
+  const assertAccepted = async message => {
+    assert.deepEqual(await cdp.evaluate('view.getState()'),expected,message);
+    assert.deepEqual(await cdp.evaluate('other.getState()'),authored,'The second mount is unchanged');
+    assert.deepEqual(await cdp.evaluate('authored'),authored,'Caller inputs remain unchanged');
+  };
+  await assertAccepted('The complete authored graph is accepted');
+  await click('#host article[data-node="source"] .plaina-canvas-node-title');
+  assert.equal(await cdp.evaluate('document.activeElement.dataset.node'),'source','An existing card has native focus');
+  await key('ArrowRight');
+  expected.pages[0].graph.nodes[0].x=31;
+  await assertAccepted('Keyboard movement changes only source.x');
+
+  const point=await cdp.evaluate(`(()=>{const node=document.querySelector('#host article[data-node="sink"] .plaina-canvas-node-title');
+    node.scrollIntoView({block:'center'}); const box=node.getBoundingClientRect(); return {x:box.x+35,y:box.y+15};})()`);
+  await cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',...point,button:'left',clickCount:1});
+  await cdp.call('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x+40,y:point.y+30,button:'left',buttons:1});
+  await cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x+40,y:point.y+30,button:'left',clickCount:1});
+  expected.pages[0].graph.nodes[1].x=340; expected.pages[0].graph.nodes[1].y=110;
+  await assertAccepted('Pointer drag changes only the requested sink coordinates');
+
+  await click('#host [aria-label="Source output"]'); await key('Home'); await key('Enter');
+  await click('#host [aria-label="Target input"]'); await key('End'); await key('Enter');
+  await button('Connect','#host');
+  expected.pages[0].graph.edges.push({id:'edge-1',source:{node:'source',port:'out'},target:{node:'branch',port:'in'}});
+  await assertAccepted('Connect appends one structural wire and retains both existing records');
+
+  await click('#host article[data-node="branch"] .plaina-canvas-node-title');
+  await key('Delete');
+  expected.pages[0].graph.nodes.pop(); expected.pages[0].graph.edges.splice(1); expected.pages[0].selectedId=null;
+  await assertAccepted('Deletion removes the selected node and its two incident wires only');
+  assert.deepEqual(await cdp.evaluate('calls'),noCalls);
+  assert.equal(await cdp.evaluate('localStorage.length'),0);
+
+  await button('Save','#host');
+  assert.deepEqual(await cdp.evaluate('calls.save'),[expected],'Save receives the independently expected complete graph');
+  assert.deepEqual(JSON.parse(await cdp.evaluate(`localStorage.getItem('metadata-workspace')`)),expected,'Read browser storage independently');
+  // A later edit is explicitly replaced by Load, not silently restored at mount.
+  await click('#host article[data-node="source"] .plaina-canvas-node-title'); await key('ArrowRight');
+  const unsaved=structuredClone(expected); unsaved.pages[0].graph.nodes[0].x=32;
+  assert.deepEqual(await cdp.evaluate('view.getState()'),unsaved);
+  await button('Load','#host');
+  await assertAccepted('Explicit Load restores every saved field');
+  await click('#host .wb-tabs [aria-label="Close Review metadata"]');
+  const closed=structuredClone(expected); closed.tabs={tabs:[],activeId:null};
+  assert.deepEqual(await cdp.evaluate('view.getState()'),closed,'Closing retains the entire edited page');
+  await button('Reopen closed tab','#host .wb-tabs');
+  await assertAccepted('Reopening retains the edited page');
+  assert.deepEqual(await cdp.evaluate('[calls.run,calls.reconcile,fetchCalls]'),[[],[],[]],'All editing and storage operations are inert toward execution');
+
+  await button('Run graph','#host'); await button('Run graph','#host');
+  const request=await cdp.evaluate('calls.run[0]');
+  assert.deepEqual(request,{id:request.id,pageId:'review',ids:['source','sink'],graph:expected.pages[0].graph});
+  assert.equal(typeof request.id,'string'); assert.ok(request.id.length);
+  assert.deepEqual(await cdp.evaluate('calls.run'),[request],'One explicit Run captures one complete graph');
+  await click('#host article[data-node="source"] .plaina-canvas-node-title'); await key('ArrowRight');
+  await cdp.evaluate(`window.detached=view.getState(); detached.pages[0].graph.title='Detached mutation';
+    detached.pages[0].graph.edges[0].target.annotation.owner='Detached mutation';
+    calls.save[0].pages[0].graph.nodes[0].inputs.text='Save argument mutation';`);
+  assert.deepEqual(await cdp.evaluate('calls.run'),[request],'Later edits and detached/save argument mutations cannot rewrite the captured Run');
+  expected.pages[0].graph.nodes[0].x=32;
+  await assertAccepted('Only the later coordinate edit changes the workspace');
+  // The adapter also receives a detached request: reconciliation must use the original capture.
+  await cdp.evaluate(`calls.run[0].graph.title='Run argument mutation';
+    calls.run[0].graph.edges[0].source.annotation='Run argument mutation'; receipts.run.resolve({status:'unknown'});`);
+  await button('Run graph','#host'); await button('Load','#host');
+  assert.deepEqual(await cdp.evaluate('[calls.run.length,calls.load.length,calls.reconcile.length]'),[1,1,0]);
+  await button('Check run outcome','#host');
+  assert.deepEqual(await cdp.evaluate('calls.reconcile'),[request],'Unknown-run recovery retains the original full graph despite adapter mutation');
+  await settle('reconcile',{status:'rejected'});
+  await assertAccepted('A receipt never rewrites authored graph metadata');
+  const stored=metadataWorkspace(); stored.pages[0].graph.nodes[0].x=31;
+  stored.pages[0].graph.nodes[1].x=340; stored.pages[0].graph.nodes[1].y=110;
+  stored.pages[0].graph.nodes.pop(); stored.pages[0].graph.edges.pop(); stored.pages[0].selectedId=null;
+  assert.deepEqual(JSON.parse(await cdp.evaluate(`localStorage.getItem('metadata-workspace')`)),stored);
+  assert.deepEqual(await cdp.evaluate('fetchCalls'),[]);
+  await cdp.evaluate('other.destroy()');
+});
+
+if (canvasFixture) test('contract fixture: stale structural proposals preserve current opaque metadata and respect endpoint identity', async () => {
+  const authored=metadataWorkspace(), expected=metadataWorkspace();
+  await cdp.evaluate(`view.setState(${JSON.stringify(authored)}); window.stale=${JSON.stringify(authored.pages[0].graph)};
+    import('/canvas.js').then(module=>{window.boundary=module.canvasBoundary});`);
+  // A host-authoritative update arrives after the canvas captured its proposal.
+  expected.pages[0].graph.title='Latest accepted 日本語';
+  expected.pages[0].graph.panels.inspector={open:true,width:180};
+  expected.pages[0].graph.nodes[0].inputs={text:'Latest inputs',enabled:false};
+  expected.pages[0].graph.nodes[0].definitionId='latest-definition';
+  expected.pages[0].graph.edges[0].style={colour:'green',width:2};
+  expected.pages[0].graph.edges[0].metadata={route:['latest']};
+  expected.pages[0].graph.edges[0].source.annotation='Latest source';
+  expected.pages[0].graph.edges[0].target.annotation={owner:'Latest target'};
+  await cdp.evaluate(`view.setState(${JSON.stringify(expected)});
+    delete stale.viewport; delete stale.panels; delete stale.edges[0].source.nothing;
+    stale.unowned='callback graph field'; stale.nodes[0].unowned='callback node field';
+    stale.edges[0].unowned='callback edge field'; stale.edges[0].source.unowned='callback endpoint field';
+    stale.nodes[0].x=90; boundary.propose(stale);`);
+  expected.pages[0].graph.nodes[0].x=90;
+  assert.deepEqual(await cdp.evaluate('view.getState()'),expected,'Only structural fields supersede current accepted data');
+
+  await cdp.evaluate(`stale.edges[0].source={node:'branch',port:'out',annotation:'wrong source',unowned:42}; boundary.propose(stale)`);
+  expected.pages[0].graph.edges[0].source={node:'branch',port:'out'};
+  assert.deepEqual(await cdp.evaluate('view.getState()'),expected,'A changed source drops its annotations while the unchanged target retains current metadata');
+  await cdp.evaluate(`stale.edges[0].target={node:'sink',port:'alternate',annotation:'wrong input'}; boundary.propose(stale)`);
+  expected.pages[0].graph.edges[0].target={node:'sink',port:'alternate'};
+  assert.deepEqual(await cdp.evaluate('view.getState()'),expected,'A changed port on the same target node does not inherit annotations');
+
+  await cdp.evaluate(`stale.edges.push({id:'new-wire',source:{node:'source',port:'out',annotation:'unowned'},
+    target:{node:'branch',port:'in',annotation:'unowned'},style:{colour:'unowned'},unowned:false}); boundary.propose(stale)`);
+  expected.pages[0].graph.edges.push({id:'new-wire',source:{node:'source',port:'out'},target:{node:'branch',port:'in'}});
+  assert.deepEqual(await cdp.evaluate('view.getState()'),expected,'A new wire accepts valid structural fields without granting authority to callback extras');
+
+  await cdp.evaluate(`stale.nodes[1].y=160; stale.edges[0].target.port='missing'; boundary.propose(stale)`);
+  assert.match(await status(),/Change rejected/);
+  assert.deepEqual(await cdp.evaluate('view.getState()'),expected,'An invalid proposal cannot partially replace any accepted field');
+  await cdp.evaluate(`stale.edges[0].target.port='alternate'; boundary.propose(stale)`);
+  expected.pages[0].graph.nodes[1].y=160;
+  assert.deepEqual(await cdp.evaluate('view.getState()'),expected,'A corrected later proposal succeeds');
+  await cdp.evaluate(`stale.nodes=[stale.nodes[2],stale.nodes[0],stale.nodes[1]];
+    stale.edges=[stale.edges[2],stale.edges[0],stale.edges[1]]; boundary.propose(stale)`);
+  const graph=expected.pages[0].graph;
+  graph.nodes=[graph.nodes[2],graph.nodes[0],graph.nodes[1]];
+  graph.edges=[graph.edges[2],graph.edges[0],graph.edges[1]];
+  assert.deepEqual(await cdp.evaluate('view.getState()'),expected,'Proposed collection order changes without moving metadata between identities');
+  await button('Save'); assert.deepEqual(await cdp.evaluate('calls.save'),[expected]);
+  await settle('save',{status:'saved'});
+  assert.deepEqual(await cdp.evaluate('[calls.run,calls.reconcile,fetchCalls]'),[[],[],[]]);
+});
 
 test(`${mode}: explicit rename changes only the active title and preserves drafts and closed history`, async () => {
   await cdp.evaluate(`window.rich=api.createExampleState(); rich.metadata={owner:'workspace'};

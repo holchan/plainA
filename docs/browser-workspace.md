@@ -126,10 +126,23 @@ to `{}` for new nodes. Node `inputs` may be omitted and appear as `{}` in the
 inspector. Added nodes copy the canonical definition by ID, including ports and
 inputs; component callback-side mutations cannot change the catalogue.
 
-Canvas updates own topology, positions, labels and ports. The canvas receives
-only those fields. Proposals copy only those fields back; existing shell-owned
-inputs and definition identity survive both omitted fields and stale values in
-canvas proposals. Inspector updates
+Canvas updates own node and edge collection order, IDs, positions, labels, ports
+and connection endpoint identities (`node` and `port`). Existing node records
+merge by ID, retaining shell-owned inputs, definition identity and unrelated
+fields. Graph-level JSON fields outside `nodes` and `edges` remain owned by the
+accepted workspace, including viewport or panel metadata; these opaque fields
+are retained rather than interpreted as canvas view controls.
+
+Surviving edges retain accepted style and other extra fields by edge ID. Each
+source or target retains its own extra fields only while both its node and port
+identity stay unchanged. Retargeting drops that endpoint's old annotations;
+new wires accept structural fields only. Opaque fields in a callback cannot add
+or overwrite shell-owned metadata, including when a stale proposal follows an
+authoritative `setState` or Load. Removed nodes and edges stay removed; proposals
+with invalid endpoints leave the complete accepted workspace unchanged. Explicit
+Save and Run capture the full edited graph, and Load and tab close/reopen retain
+its metadata. These are local presentation and adapter boundaries, not backend
+persistence, execution success or rollback guarantees. Inspector updates
 change only the selected node's label and inputs. Caller data, adapter arguments,
 `getState` results and component arguments are detached copies. Definition titles
 and definition port labels must be nonempty, matching the palette's constraints.
@@ -208,6 +221,10 @@ and cleanup. Rename checks compare complete snapshots, literal tab/close labels,
 draft preservation, close/reopen history, pending persistence, mount isolation,
 form submissions and retained controls after disposal. It checks captured
 adapter arguments, retained state and visible DOM rather than claimed success.
+An independently authored metadata-bearing graph also exercises native keyboard
+movement of a focused card, pointer dragging, connection selectors and incident
+node deletion. Complete expected snapshots check metadata, explicit storage
+Save/Load, tab close/reopen, captured Run requests and mount isolation.
 `PLAINA_WORKSPACE_ASSETS` may name a complete authoritative installed `plaina/web`
 directory; missing installed files never fall back to checkout assets.
 
@@ -227,6 +244,9 @@ rejected Load and `setState` snapshots against the real palette when supplied,
 checking retained data, rendered fields and the following Save. The canvas
 fixture also exposes explicit stale proposals and an application failure after
 rendering, to check field ownership and restoration of partially updated views.
+Its stale-proposal cases check current graph, edge and unchanged-endpoint
+metadata after host updates, retargeted endpoints, and recovery from an invalid
+dangling endpoint. This fixture evidence supplements real canvas behavior.
 Recovery checks also reject later Save and Load acknowledgements after both
 application and rollback fail, checking visible failure and remount guidance,
 retained data, reenabled persistence controls and a continuing Run fence.
