@@ -113,13 +113,120 @@ evaluates ports, instantiates definitions or submits work. Selecting a palette
 entry or previewing a connector therefore has no execution consequence. Creation,
 connection and explicit Play remain separate runtime commands.
 
+## Querying through a node
+
+`catalog_definition(code)` declares an ordinary Python leaf with empty state,
+`behavior="read"` and `effects=["local_read"]`. `code` supplies a retained copy of
+`plaina.catalog`, its SHA256 and the installed wheel's artifact SHA256. Publication
+uses the runtime's existing capture, digest and artifact validation. The factory
+returns a detached declaration and changes only the supplied code's detached
+entrypoint to `execute_query`; it does not publish or place anything.
+
+| Port | Mode | Value |
+| --- | --- | --- |
+| `run` | Input action | One null occurrence for explicit Play. |
+| `request` | Required input value | Tagged JSON object, with no implicit request. |
+| `value` | Output value | Tagged JSON containing the exact `query` response. |
+
+For example, the request Value is:
+
+```json
+{"kind":"json","value":{"text":"text","behavior":"pure","direction":"out","limit":20}}
+```
+
+The retained entrypoint receives an Observation, so its Python ABI input is
+`{"request":{"value":<that Value>,"sources":[]}}`. Its output is
+`{"value":{"kind":"json","value":{"entries":[...],"total":3,"offset":0,"cursor":"..."}}}`.
+Only the nine documented query parameter names are admitted. An explicit
+`{"kind":"json","value":{}}` uses the direct API defaults. Null option values
+have the same meaning as `None` in the Python API; `text`, `offset` and `limit`
+still require their documented types. The complete tagged request is detached
+and limited to 65,536 canonical UTF-8 JSON bytes before accessing the workspace.
+The runtime's JSON depth and cumulative output byte budgets also apply.
+
+This installed-package example retains and publishes both the query node and the
+existing JSON `select` consumer. The graph reads the catalogue's numeric total:
+
+```python
+from pathlib import Path
+import hashlib
+
+from plaina import catalog, node_library
+from plaina.runtime import open_workspace
+
+with open_workspace("workspace") as runtime:
+    def invoke(identity, operation, args):
+        receipt = runtime.invoke({"id": identity, "op": operation, "args": args})
+        assert receipt["error"] is None, receipt
+        return receipt["refs"]
+
+    root = invoke("catalog-page", "composition.create", {"name": "Catalogue"})["composition"]
+
+    def publish(name, module, factory):
+        path = Path(module.__file__).resolve()
+        source = path.read_bytes()
+        artifact = runtime.describe()["artifact_sha256"]
+        assert artifact is not None, "Use an installed wheel"
+        file = invoke(name + "-file", "file.reference", {
+            "owner": root, "path": str(path)})["file"]
+        capture = invoke(name + "-capture", "source.capture", {"file": file})["capture"]
+        body = factory({"source": capture, "sha256": hashlib.sha256(source).hexdigest(),
+                        "artifact_sha256": artifact, "entrypoint": "replaced"})
+        ref = invoke(name + "-definition", "definition.put", {"body": body})["definition"]
+        return {"ref": ref, "revision": runtime.inspect(ref)["revision"]}
+
+    query = publish("catalog", catalog, catalog.catalog_definition)
+    select = publish("select", node_library,
+                     lambda code: node_library.node_definition(code, "select"))
+    nodes = invoke("catalog-graph", "graph.edit", {
+        "composition": root,
+        "expected_revision": runtime.inspect(root)["body"]["graph_revision"],
+        "edits": [
+            {"kind": "add", "child": {"key": "query", "definition": query,
+                "settings": {"request": {"kind": "json", "value": {
+                    "implementation_kind": "python", "limit": 20}}}}},
+            {"kind": "add", "child": {"key": "total", "definition": select,
+                "settings": {"path": {"kind": "json", "value": ["total"]}}}},
+            {"kind": "connect", "binding": {
+                "source": {"child": "query", "port": "value"},
+                "target": {"child": "total", "port": "input"},
+                "order": 0, "read": "current"}},
+        ]})
+    observation = runtime.evaluate({"node": nodes["total"], "port": "value"})
+    assert observation["value"] == {"kind": "json", "value": 2}
+```
+
+Construction, connection and current evaluation create no executions and do not
+load or invoke discovered definitions. Each fresh current evaluation sees current
+canonical records. Explicit `execution.submit` to `run` creates one occurrence and
+retains its result, readable through `execution_output`. Publishing another
+matching definition can change a fresh current value while that saved result stays
+unchanged. Reopening or replaying the original accepted command does not submit
+another occurrence.
+
+Pagination remains **live offset pagination**, with `limit` from 1 to 1000. It
+does not freeze a catalogue across calls: additions between pages can shift
+offsets, repeat entries or omit entries. Compare cursors and restart when a stable
+listing is needed. An offset beyond the end returns an empty `entries` list with
+the full matching `total`. This node adds no index, registry or label authority.
+
+Invalid requests produce visible sanitized failures, without echoing request
+contents. Missing bindings report `missing_port`; malformed tags, non-object
+payloads and unknown fields can be refused by runtime value/port validation
+(`invalid_command` or `invalid_result`). Parameter errors report
+`invalid_selection`, unsupported schemas report `unsupported_schema`, and oversized
+requests report `size_limit`. Correct the input and evaluate again, or supply a
+corrected `request` Value on a new explicit submission. A failed current read
+creates no execution. An already accepted failed occurrence remains historical
+evidence; replaying its command does not replace it with corrected work.
+
 ## Verification
 
 From the checkout with the installed wheel on `PYTHONPATH` (see
 [development](development.md) for isolated target installation):
 
 ```powershell
-python -m pytest tests/test_catalog.py tests/test_definitions.py tests/test_workspace.py -q -p no:cacheprovider
+python -B -m pytest tests/test_catalog.py tests/test_definitions.py -q -p no:cacheprovider
 ```
 
 The catalog tests admit real source captures and definitions through runtime
@@ -127,6 +234,9 @@ commands, query SQLite records, close and reopen the workspace, compare all
 persistent tables before/after inspection, and observe filesystem sentinels for
 unwanted module loading and invocation. They cover filters, exact schemas,
 pagination, distinct identities, detached results and visible reference errors.
+Ordinary graph tests retain the installed catalogue module, connect its output to
+JSON selection, preserve explicit results across publication/reopen/replay, and
+verify request refusal and recovery against the real FileStore and Runtime.
 Installed-wheel packaging checks are described in [development](development.md).
 This module provides a Python adapter; browser palette and connector wiring are
 consumer responsibilities.
