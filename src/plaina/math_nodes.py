@@ -6,7 +6,7 @@ from types import MappingProxyType
 
 from plaina.api import ApiError, detached
 
-__all__ = ["calculate", "sum_values", "math_definition"]
+__all__ = ["calculate", "sum_values", "minimum_values", "maximum_values", "math_definition"]
 
 _OPERATIONS = MappingProxyType({
     "add": operator.add,
@@ -73,6 +73,41 @@ def execute_sum(context, inputs):
     return {"value": {"kind": "json", "value": sum_values(values)}}
 
 
+def _extremum_values(values, select):
+    if type(values) is not list or not 1 <= len(values) <= 1024:
+        raise ApiError("invalid_command", "values must be a nonempty list of at most 1024 numbers")
+    for value in values:
+        if type(value) not in (int, float):
+            raise ApiError("invalid_command", "values must contain only integers or floats, excluding booleans")
+        if type(value) is float and not math.isfinite(value):
+            raise ApiError("invalid_command", "values must contain only finite numbers")
+    return select(values)
+
+
+def minimum_values(values: list[int | float]) -> int | float:
+    """Select the first smallest operand from 1–1024 finite built-in numbers.
+
+    Validate the entire built-in list without mutation or numeric coercion.
+    Equal values retain the first operand's type and signed zero.
+    """
+    return _extremum_values(values, min)
+
+
+def maximum_values(values: list[int | float]) -> int | float:
+    """Select the first largest operand with the same contract as minimum_values."""
+    return _extremum_values(values, max)
+
+
+def execute_minimum(context, inputs):
+    values = [value["value"] for value in inputs["values"]["value"]["value"]]
+    return {"value": {"kind": "json", "value": minimum_values(values)}}
+
+
+def execute_maximum(context, inputs):
+    values = [value["value"] for value in inputs["values"]["value"]["value"]]
+    return {"value": {"kind": "json", "value": maximum_values(values)}}
+
+
 def _execute(operation, inputs):
     result = calculate(operation, inputs["left"]["value"]["value"],
                        inputs["right"]["value"]["value"])
@@ -132,13 +167,13 @@ def math_definition(code: dict, operation: str) -> dict:
     installed host artifact SHA256. Only the detached entrypoint is replaced.
     Publication and source/artifact validation belong to Runtime.
     """
-    if type(operation) is not str or operation != "sum":
+    if type(operation) is not str or operation not in ("sum", "minimum", "maximum"):
         _operation(operation)
     code = detached(code)
     code["entrypoint"] = "execute_" + operation
     inputs = ([{"id": "values", "direction": "in", "mode": "value",
                 "cardinality": "many", "type": _value_type("number")}]
-              if operation == "sum" else [
+              if operation in ("sum", "minimum", "maximum") else [
                   {"id": name, "direction": "in", "mode": "value",
                    "cardinality": "one", "type": _value_type("number")}
                   for name in ("left", "right")])
