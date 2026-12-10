@@ -34,12 +34,43 @@ function equalJSON(a, b) {
     && keys.every(key => Object.hasOwn(b, key) && equalJSON(a[key], b[key]));
 }
 
+function hasDuplicateInputNames(text) {
+  const scopes = [];
+  // Consume whole strings, including escapes, so their punctuation is never structure.
+  // JSON.parse remains the syntax authority; this scan only observes object names.
+  for (const [token] of text.matchAll(/"(?:[^"\\]|\\[\s\S])*"|[{}\[\],]/g)) {
+    if (token === '{') {
+      scopes.push({names: new Set(), needsName: true});
+    } else if (token === '[') {
+      scopes.push(null);
+    } else if (token === '}' || token === ']') {
+      scopes.pop();
+    } else {
+      const scope = scopes.at(-1);
+      if (scope && token === ',') {
+        scope.needsName = true;
+      } else if (scope?.needsName && token.startsWith('"')) {
+        const name = JSON.parse(token);
+        if (scope.names.has(name)) return true;
+        scope.names.add(name);
+        scope.needsName = false;
+      }
+    }
+  }
+  return false;
+}
+
 function parseInputs(text) {
   let inputs;
+  let duplicateNames;
   try {
-    inputs = JSON.parse(text);
+    duplicateNames = hasDuplicateInputNames(text);
+    if (!duplicateNames) inputs = JSON.parse(text);
   } catch {
     throw new TypeError('Invalid JSON. Use double-quoted keys and values, without trailing commas.');
+  }
+  if (duplicateNames) {
+    throw new TypeError('Duplicate property names are not allowed in the same JSON object. Rename or remove repeated names, or use Reset draft.');
   }
   if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) {
     throw new TypeError('Inputs must be a JSON object, for example {"text": "Notes"}.');
