@@ -332,6 +332,247 @@ test('Home focuses an already active first tab after a host update without publi
   assert.equal(await cdp.evaluate('changes.length'), 1);
 });
 
+// Independent expected data, including metadata on both the closed and open tabs.
+const keyInput = {tabs:[
+  {id:'notes',title:'Notes',resource:{path:'notes.txt'},metadata:{draft:['kept',null]}},
+  {id:'flow',title:'Flow',metadata:{zoom:2}},
+  {id:'results',title:'Results',metadata:{rows:[1,2]}},
+  {id:'archive',title:'Archive',metadata:{saved:false}},
+], activeId:'results', layout:{label:'Workspace', panes:[1,2]}};
+const fencedKeys = [
+  ['ArrowLeft',0,['flow','results','archive'],'flow'],
+  ['ArrowRight',0,['flow','results','archive'],'archive'],
+  ['Home',0,['flow','results','archive'],'flow'],
+  ['End',0,['flow','results','archive'],'archive'],
+  ['Delete',0,['flow','archive'],'archive'],
+  ['ArrowLeft',10,['results','flow','archive'],'results'],
+  ['ArrowRight',10,['flow','archive','results'],'results'],
+];
+const expectedKeyState = (ids, activeId) => ({...keyInput,
+  tabs:ids.map(id => keyInput.tabs.find(item => item.id === id)), activeId});
+
+async function prepareKeyFence() {
+  await cdp.evaluate(`view.destroy();
+    window.keyInput = ${JSON.stringify(keyInput)};
+    function freeze(value) {
+      if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); }
+    }
+    freeze(keyInput);
+    window.hostMode = 'accept';
+    view = mountTabs({container:document.querySelector('#first'),state:keyInput,
+      onChange: next => {changes.push(next); view.setState(hostMode === 'override' ? keyInput : next);}});`);
+  await click(close('notes')); // Known history entry, distinct from the focused tab.
+  await click('#before');
+  await key('Tab');
+  assert.deepEqual(await focused(), ['activate','results']);
+  await cdp.evaluate(`changes.length = 0;
+    window.heldHeader = document.activeElement;
+    window.heldDOM = document.querySelector('#first').innerHTML;
+    window.observedKeys = [];
+    document.addEventListener('keydown', event => observedKeys.push({
+      key:event.key, cancelled:event.defaultPrevented, trusted:event.isTrusted}));`);
+}
+
+async function assertKeyFence(activeId = 'results') {
+  assert.deepEqual(await order(), ['flow','results','archive']);
+  assert.equal(await selected(), activeId);
+  assert.deepEqual(await focused(), ['activate',activeId]);
+  assert.equal(await cdp.evaluate('changes.length'), 0);
+  assert.deepEqual(await cdp.evaluate('keyInput'), keyInput);
+  assert.deepEqual(await cdp.evaluate(`(() => {
+    function frozen(value) { return !value || typeof value !== 'object'
+      || (Object.isFrozen(value) && Object.values(value).every(frozen)); }
+    return [document.activeElement === heldHeader,
+      document.querySelector('#first').innerHTML === heldDOM, frozen(keyInput)];
+  })()`), [true,true,true]);
+}
+
+async function assertKnownReopen() {
+  await click(reopen);
+  assert.deepEqual(await latest(), {...keyInput, activeId:'notes'});
+  assert.deepEqual(await order(), ['notes','flow','results','archive']);
+  assert.equal(await selected(), 'notes');
+  assert.deepEqual(await focused(), ['activate','notes']);
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(reopen)}).disabled`), true);
+}
+
+for (const [value,modifiers,ids,activeId] of fencedKeys) {
+  test(`host-cancelled ${modifiers ? 'Ctrl+Shift+' : ''}${value} preserves tabs and recovers once`, async () => {
+    await prepareKeyFence();
+    await cdp.evaluate(`window.cancelKey = event => event.preventDefault();
+      document.querySelector('#first').addEventListener('keydown', cancelKey, true);`);
+    await key(value, modifiers);
+    await assertKeyFence();
+    assert.deepEqual(await cdp.evaluate('observedKeys'), [{key:value,cancelled:true,trusted:true}]);
+    // This readback proves the refused key left the complete open state and exact history intact.
+    await assertKnownReopen();
+    await click(close('notes'));
+    await click(tab('results'));
+    await cdp.evaluate(`changes.length = 0;
+      document.querySelector('#first').removeEventListener('keydown', cancelKey, true);`);
+    await key(value, modifiers);
+    assert.deepEqual(await order(), ids);
+    assert.equal(await selected(), activeId);
+    assert.deepEqual(await focused(), ['activate',activeId]);
+    assert.deepEqual(await latest(), expectedKeyState(ids, activeId));
+    assert.equal(await cdp.evaluate('changes.length'), 1);
+    assert.deepEqual(await cdp.evaluate('keyInput'), keyInput);
+  });
+}
+
+test('injected composition lifecycle fences real CDP keys and ends without remounting', async () => {
+  await prepareKeyFence();
+  await cdp.evaluate(`document.activeElement.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));`);
+  for (const [value,modifiers] of fencedKeys) {
+    await key(value, modifiers);
+    await assertKeyFence();
+  }
+  assert.deepEqual(await cdp.evaluate('observedKeys'), fencedKeys.map(([key]) => ({key,cancelled:false,trusted:true})));
+  await cdp.evaluate(`document.activeElement.dispatchEvent(new CompositionEvent('compositionend', {bubbles:true}));`);
+  await key('ArrowRight', 10);
+  assert.deepEqual(await latest(), expectedKeyState(['flow','archive','results'], 'results'));
+  assert.deepEqual(await order(), ['flow','archive','results']);
+  assert.deepEqual(await focused(), ['activate','results']);
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  await key('ArrowLeft', 10);
+  await cdp.evaluate('changes.length = 0');
+  await assertKnownReopen();
+  await cdp.evaluate('changes.length = 0; hostMode = "override"');
+  await key('ArrowRight', 10);
+  assert.deepEqual(await latest(), expectedKeyState(['flow','notes','results','archive'], 'notes'));
+  assert.deepEqual(await order(), ['notes','flow','results','archive']);
+  assert.equal(await selected(), 'results');
+  assert.deepEqual(await focused(), ['activate','notes']);
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  await cdp.evaluate('hostMode = "accept"');
+  await key('ArrowRight', 10);
+  assert.deepEqual(await latest(), expectedKeyState(['flow','notes','results','archive'], 'results'));
+  assert.deepEqual(await order(), ['flow','notes','results','archive']);
+  assert.equal(await selected(), 'results');
+  assert.deepEqual(await focused(), ['activate','notes']);
+  assert.equal(await cdp.evaluate('changes.length'), 2);
+});
+
+for (const update of ['unchanged host setState', 'internal pointer activation']) {
+  test(`injected composition survives ${update} and fences real keys until recovery`, async () => {
+    await prepareKeyFence();
+    await cdp.evaluate(`document.activeElement.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));`);
+    const activeId = update === 'unchanged host setState' ? 'results' : 'flow';
+    if (update === 'unchanged host setState') {
+      await cdp.evaluate(`view.setState({...keyInput, tabs:keyInput.tabs.slice(1)});`);
+      assert.equal(await cdp.evaluate('changes.length'), 0);
+    } else {
+      await click(tab('flow'));
+      assert.deepEqual(await latest(), expectedKeyState(['flow','results','archive'], 'flow'));
+      assert.equal(await cdp.evaluate('changes.length'), 1);
+    }
+    assert.deepEqual(await order(), ['flow','results','archive']);
+    assert.equal(await selected(), activeId);
+    assert.deepEqual(await focused(), ['activate',activeId]);
+    // Retain the new header: every refused key must keep its exact DOM and focus.
+    await cdp.evaluate(`changes.length = 0; observedKeys.length = 0;
+      heldHeader = document.activeElement;
+      heldDOM = document.querySelector('#first').innerHTML;`);
+    for (const [value,modifiers] of fencedKeys) {
+      await key(value, modifiers);
+      await assertKeyFence(activeId);
+    }
+    assert.deepEqual(await cdp.evaluate('observedKeys'), fencedKeys.map(([key]) => ({key,cancelled:false,trusted:true})));
+    if (update === 'unchanged host setState') {
+      await cdp.evaluate(`document.activeElement.dispatchEvent(new CompositionEvent('compositionend', {bubbles:true}));`);
+    } else {
+      await click('#before');
+      await key('Tab'); // Actual focus departure clears the lifecycle without compositionend.
+      assert.deepEqual(await focused(), ['activate','flow']);
+    }
+    await key('ArrowRight', 10);
+    const moved = activeId === 'results' ? ['flow','archive','results'] : ['results','flow','archive'];
+    assert.deepEqual(await latest(), expectedKeyState(moved, activeId));
+    assert.deepEqual(await order(), moved);
+    assert.equal(await selected(), activeId);
+    assert.deepEqual(await focused(), ['activate',activeId]);
+    assert.equal(await cdp.evaluate('changes.length'), 1);
+    await key('ArrowLeft', 10);
+    assert.deepEqual(await latest(), expectedKeyState(['flow','results','archive'], activeId));
+    assert.equal(await cdp.evaluate('changes.length'), 2);
+    await cdp.evaluate('changes.length = 0');
+    await assertKnownReopen();
+    assert.deepEqual(await cdp.evaluate('keyInput'), keyInput);
+  });
+}
+
+for (const signal of ['isComposing','keyCode 229','AltGraph']) {
+  test(`injected ${signal} keys preserve state, propagation and history with real-key recovery`, async () => {
+    await prepareKeyFence();
+    for (const [value,modifiers] of fencedKeys) {
+      // These are synthetic signal checks, not hardware IME or AltGraph conformance.
+      await cdp.evaluate(`(() => {
+        const event = new KeyboardEvent('keydown', {key:${JSON.stringify(value)},
+          bubbles:true, cancelable:true, ctrlKey:${Boolean(modifiers)}, shiftKey:${Boolean(modifiers)},
+          isComposing:${signal === 'isComposing'}, keyCode:${signal === 'keyCode 229' ? 229 : 0},
+          modifierAltGraph:${signal === 'AltGraph'}});
+        document.activeElement.dispatchEvent(event);
+      })()`);
+      await assertKeyFence();
+    }
+    assert.deepEqual(await cdp.evaluate('observedKeys'), fencedKeys.map(([key]) => ({key,cancelled:false,trusted:false})));
+    await key('ArrowRight');
+    assert.deepEqual(await latest(), expectedKeyState(['flow','results','archive'], 'archive'));
+    assert.equal(await cdp.evaluate('changes.length'), 1);
+    assert.deepEqual(await order(), ['flow','results','archive']);
+    assert.equal(await selected(), 'archive');
+    assert.deepEqual(await focused(), ['activate','archive']);
+    await key('ArrowLeft');
+    await cdp.evaluate('changes.length = 0');
+    await assertKnownReopen();
+  });
+}
+
+test('composition recovers on focus departure, stays local to a mount and is inert after destroy', async () => {
+  await prepareKeyFence();
+  await cdp.evaluate(`window.otherChanges = [];
+    window.other = mountTabs({container:document.querySelector('#second'),state:initial,
+      onChange: next => otherChanges.push(next)});
+    // No focus departure in the first strip: starting a lifecycle there cannot fence the second.
+    document.querySelector('#first [role="tab"]').dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));`);
+  // Tab stays inside the first mount; composition must still fence the header on return.
+  await key('Tab');
+  assert.deepEqual(await focused(), ['close','results']);
+  await key('Tab', 8);
+  await key('Delete');
+  await assertKeyFence();
+  // Focus outside resets the first lifecycle even without compositionend.
+  await click('#before');
+  await key('Tab');
+  await key('ArrowRight', 10);
+  assert.deepEqual(await latest(), expectedKeyState(['flow','archive','results'], 'results'));
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  await click('#after');
+  await key('Tab', 8); // Active close button of the second mount.
+  await key('Tab', 8); // Its active header.
+  assert.equal(await cdp.evaluate(`document.activeElement.closest('.plaina-tabs').parentElement.id`), 'second');
+  await cdp.evaluate(`document.querySelector('#first [role="tab"]').dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));`);
+  await key('ArrowRight');
+  assert.deepEqual(await order('#second'), ['notes','flow','results']);
+  assert.equal(await cdp.evaluate('otherChanges.at(-1).activeId'), 'flow');
+  assert.equal(await cdp.evaluate('otherChanges.length'), 1);
+  assert.deepEqual(await order(), ['flow','archive','results']);
+  await cdp.evaluate(`window.retained = document.querySelector('#first .plaina-tabs'); view.destroy();
+    document.querySelector('#first').append(retained);
+    retained.dispatchEvent(new CompositionEvent('compositionend', {bubbles:true}));`);
+  await click('#before');
+  await key('Tab');
+  await cdp.evaluate(`document.activeElement.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));
+    document.activeElement.dispatchEvent(new CompositionEvent('compositionend', {bubbles:true}));`);
+  for (const [value,modifiers] of fencedKeys) await key(value, modifiers);
+  await click(close('results'));
+  await click(reopen);
+  assert.deepEqual(await order(), ['flow','archive','results']);
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  assert.equal(await cdp.evaluate('otherChanges.length'), 1);
+});
+
 test('Ctrl+Shift arrows move one position without wrapping, preserving selection and detached snapshots', async () => {
   await click(tab('notes'));
   await key('ArrowLeft', 10);

@@ -55,6 +55,8 @@ export function mountTabs({ container, state, onChange }) {
   let current = snapshot(state);
   let closed = [];
   let disposed = false;
+  let composing = false;
+  let replacingHeaders = false;
   const document = container.ownerDocument;
   const root = document.createElement('div');
   root.className = 'plaina-tabs';
@@ -77,7 +79,13 @@ export function mountTabs({ container, state, onChange }) {
   }
 
   function render(focus = focusedControl()) {
-    list.replaceChildren();
+    // Removing a focused header fires focusout before its replacement takes focus.
+    replacingHeaders = true;
+    try {
+      list.replaceChildren();
+    } finally {
+      replacingHeaders = false;
+    }
     for (const tab of current.tabs) {
       const item = document.createElement('div');
       item.className = 'plaina-tabs-item';
@@ -111,6 +119,7 @@ export function mountTabs({ container, state, onChange }) {
       control.focus();
       control.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
+    if (!root.contains(document.activeElement)) composing = false;
   }
 
   function publish(next, focus) {
@@ -161,7 +170,15 @@ export function mountTabs({ container, state, onChange }) {
     else if (button === reopen) reopenTab();
   }, { signal: events.signal });
 
+  root.addEventListener('compositionstart', () => { composing = true; }, { signal: events.signal });
+  root.addEventListener('compositionend', () => { composing = false; }, { signal: events.signal });
+  root.addEventListener('focusout', event => {
+    if (!replacingHeaders && !root.contains(event.relatedTarget)) composing = false;
+  }, { signal: events.signal });
+
   list.addEventListener('keydown', event => {
+    if (event.defaultPrevented || composing || event.isComposing || event.keyCode === 229
+        || event.getModifierState('AltGraph')) return;
     const tab = event.target.closest('[role="tab"]');
     if (!tab || event.altKey || event.metaKey) return;
     if (event.ctrlKey) {
