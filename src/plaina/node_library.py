@@ -40,6 +40,7 @@ def node_definition(code, operation):
         "encode_text": ([('input', _TEXT, 'one')], _BYTES),
         "decode_text": ([('input', _BYTES, 'one')], _TEXT),
         "select": ([('input', _JSON, 'one'), ('path', _PATH, 'one')], _JSON),
+        "object": ([('key', _TEXT, 'one'), ('input', _JSON, 'one')], _JSON),
         "collect": ([('items', _JSON, 'many')], _JSON),
         "concat": ([('items', _JSON, 'many')], _JSON),
         "merge": ([('items', _JSON, 'many')], _JSON),
@@ -125,6 +126,11 @@ def execute_select(context, inputs):
             raise ApiError("invalid_path", "Path segments require strings or nonnegative integers")
         value = value[segment]
     return _json_output(value)
+
+
+def execute_object(context, inputs):
+    key = inputs["key"]["value"]["value"]
+    return _json_output({key: inputs["input"]["value"]["value"]})
 
 
 def execute_collect(context, inputs):
