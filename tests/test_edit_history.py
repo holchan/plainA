@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from plaina.edit_history import EditHistory, EditHistoryError
+from plaina.edit_history import Edit, EditHistory, EditHistoryError
 from test_package import installed_package, run
 
 
@@ -331,6 +331,209 @@ def test_invalid_bounds_are_rejected(max_edits):
         EditHistory(max_edits=max_edits)
 
 
+def test_history_byte_budget_defaults_and_accounting_are_read_only():
+    history = EditHistory()
+    assert history.max_history_bytes == 16_777_216
+    assert history.retained_bytes == 0
+    assert EditHistory("a current snapshot", max_history_bytes=1).retained_bytes == 0
+    assert history.record(None, None) is False
+    assert history.has_current and history.retained_bytes == 0
+    for name in ("max_history_bytes", "retained_bytes"):
+        with pytest.raises(AttributeError):
+            setattr(history, name, 1)
+
+
+class IntegerSubclass(int):
+    pass
+
+
+@pytest.mark.parametrize("budget", [0, -1, True, False, 1.5, "2", None, IntegerSubclass(8)])
+def test_invalid_history_byte_budgets_are_visible_and_valid_construction_recovers(budget):
+    with pytest.raises(EditHistoryError, match="^invalid_max_history_bytes$") as rejected:
+        EditHistory(max_history_bytes=budget)
+    assert rejected.value.code == "invalid_max_history_bytes"
+    history = EditHistory(max_history_bytes=2)
+    assert history.record(0, 1)
+    assert history.retained_bytes == 2
+    assert history.undo() == 0 and history.redo() == 1
+
+
+@pytest.mark.parametrize("before,after,label,before_wire,after_wire,label_wire", [
+    (None, True, None, b"null", b"true", b""),
+    (True, 1, "", b"true", b"1", b""),
+    (False, 0, None, b"false", b"0", b""),
+    (1, 1.0, "\u00e9\n", b"1", b"1.0", b"\xc3\xa9\n"),
+    ({"\u00e9": ['"\n\\', None, False, -2, 1.5]}, {"\U0001f680": "\x00"}, '\u03a9\n"\\',
+     b'{"\xc3\xa9":["\\\"\\n\\\\",null,false,-2,1.5]}',
+     b'{"\xf0\x9f\x9a\x80":"\\u0000"}', b'\xce\xa9\n"\\'),
+])
+def test_literal_utf8_cost_is_inclusive_and_one_byte_over_is_atomic(
+    before, after, label, before_wire, after_wire, label_wire,
+):
+    # Independent literal wire fixtures include JSON syntax/escaping but raw label bytes.
+    assert json.loads(before_wire) == before
+    assert json.loads(after_wire) == after
+    assert label_wire == (b"" if label is None else label.encode("utf-8"))
+    cost = len(before_wire) + len(after_wire) + len(label_wire)
+    history = EditHistory(max_history_bytes=cost - 1)
+    with pytest.raises(EditHistoryError, match="^history_byte_limit$") as rejected:
+        history.record(before, after, label=label)
+    assert rejected.value.code == "history_byte_limit"
+    assert not history.has_current and history.current is None
+    assert history.edits == () and history.retained_bytes == 0
+    assert history.undo() is None and history.redo() is None
+
+    history = EditHistory(max_history_bytes=cost)
+    assert history.record(before, after, label=label)
+    assert history.edits == (Edit(before, after, label),)
+    assert history.current == after and type(history.current) is type(after)
+    assert history.retained_bytes == cost
+    restored = history.undo()
+    assert restored == before and type(restored) is type(before)
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (0, 1, cost)
+    restored = history.redo()
+    assert restored == after and type(restored) is type(after)
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (1, 0, cost)
+
+
+@pytest.mark.parametrize("max_edits,budget,expected,cost", [
+    (10, 15, (Edit(1, 22), Edit(22, 333), Edit(333, 4444)), 15),
+    (2, 15, (Edit(22, 333), Edit(333, 4444)), 12),
+    (3, 11, (Edit(333, 4444),), 7),
+    (1, 100, (Edit(333, 4444),), 7),
+])
+def test_oldest_transitions_are_evicted_until_count_and_byte_budgets_both_hold(
+    max_edits, budget, expected, cost,
+):
+    # Literal compact JSON: 0, 1, 22, 333, 4444; transition costs: 2, 3, 5, 7.
+    history = EditHistory(0, max_edits=max_edits, max_history_bytes=budget)
+    for before, after in ((0, 1), (1, 22), (22, 333), (333, 4444)):
+        assert history.record(before, after)
+    assert history.edits == expected
+    assert history.current == 4444
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (len(expected), 0, cost)
+    for edit in reversed(expected):
+        assert history.undo() == edit.before
+        assert history.retained_bytes == cost
+    assert history.undo() is None and history.current == expected[0].before
+    for edit in expected:
+        assert history.redo() == edit.after
+        assert history.retained_bytes == cost
+    assert history.redo() is None and history.current == 4444
+
+
+def test_byte_eviction_counts_repeated_snapshots_and_detached_mutation_cannot_change_cost():
+    # Each of b'{"v":[0]}' and b'{"v":[1]}' is 9 bytes, repeated in every edit.
+    a, b = {"v": [0]}, {"v": [1]}
+    history = EditHistory(a, max_history_bytes=36)
+    assert history.record(a, b) and history.record(b, a)
+    assert history.retained_bytes == 36
+    assert history.record(a, b)
+    expected = (Edit({"v": [1]}, {"v": [0]}), Edit({"v": [0]}, {"v": [1]}))
+    assert history.edits == expected
+    a["v"].clear()
+    b["v"].append("detached input")
+    history.current["v"].clear()
+    history.edits[0].before["v"].clear()
+    next(iter(history)).after["v"].append("detached inspection")
+    restored = history.undo()
+    assert restored == {"v": [0]}
+    restored["v"].clear()
+    assert history.retained_bytes == 36 and history.edits == expected
+    assert history.undo() == {"v": [1]}
+    assert history.undo() is None
+    assert history.redo() == {"v": [0]}
+    assert history.redo() == {"v": [1]}
+    assert history.current == {"v": [1]} and history.retained_bytes == 36
+
+
+def test_byte_refused_record_preserves_redo_and_successful_branch_replacement_releases_bytes():
+    history = EditHistory(None, max_history_bytes=8)
+    assert history.record(None, 0) and history.record(0, 1)  # 5 + 2 bytes.
+    assert history.undo() == 0
+    expected = (Edit(None, 0), Edit(0, 1))
+    with pytest.raises(EditHistoryError, match="^history_byte_limit$"):
+        history.record(0, 12345678)  # 9 bytes; must not evict committed history.
+    assert history.edits == expected and history.current == 0
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (1, 1, 7)
+    assert history.redo() == 1 and history.undo() == 0
+    # No-ops do not admit an entry or charge even an otherwise oversized label.
+    assert history.record(0, 0, label="x" * 256) is False
+    with pytest.raises(EditHistoryError, match="^unsupported_type$"):
+        history.record(0, object())
+    with pytest.raises(EditHistoryError, match="^stale_before$"):
+        history.record(9, 2)
+    assert history.edits == expected and history.current == 0
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (1, 1, 7)
+    assert history.record(0, 22)
+    assert history.edits == (Edit(None, 0), Edit(0, 22))
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (2, 0, 8)
+    assert history.current == 22 and history.redo() is None
+    assert history.undo() == 0 and history.undo() is None  # Successful restore of null.
+    assert history.can_redo and history.redo() == 0 and history.redo() == 22
+    assert history.retained_bytes == 8
+
+
+@pytest.mark.parametrize("completion", ["preview", "final", "context"])
+def test_byte_refused_group_completion_restores_start_and_preserves_committed_history(completion):
+    history = EditHistory(0, max_history_bytes=5)
+    assert history.record(0, 1) and history.record(1, 22)  # 2 + 3 bytes.
+    assert history.undo() == 1
+    expected = (Edit(0, 1), Edit(1, 22))
+    with pytest.raises(EditHistoryError, match="^history_byte_limit$"):
+        if completion == "context":
+            with history.group(label="x"):
+                history.update_group(1234)  # 1 + 4 + 1 label byte is one over.
+                assert history.retained_bytes == 5
+        else:
+            history.begin_group(label="x")
+            preview = 1234 if completion == "preview" else 2
+            history.update_group(preview)
+            assert history.current == preview and history.retained_bytes == 5
+            if completion == "preview":
+                history.end_group()
+            else:
+                history.end_group(1234)
+    assert history.edits == expected and history.current == 1
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (1, 1, 5)
+    assert history.redo() == 22 and history.undo() == 1  # Group was cleared.
+    history.begin_group()
+    history.update_group(2)
+    assert history.end_group()
+    assert history.edits == (Edit(0, 1), Edit(1, 2))
+    assert history.current == 2 and history.retained_bytes == 4
+    assert history.undo() == 1 and history.redo() == 2
+
+
+def test_groups_charge_only_the_final_transition_and_evict_at_commit():
+    history = EditHistory(0, max_history_bytes=5)
+    assert history.record(0, 1) and history.record(1, 22)
+    assert history.undo() == 1
+    expected = (Edit(0, 1), Edit(1, 22))
+    history.begin_group(label="x" * 256)
+    history.update_group("preview larger than the aggregate budget")
+    assert history.retained_bytes == 5 and history.edits == expected
+    with pytest.raises(EditHistoryError, match="^byte_limit$"):
+        history.update_group("x" * 1_048_576)
+    assert history.current == "preview larger than the aggregate budget"
+    assert history.cancel_group() == 1
+    history.begin_group(label="x" * 256)
+    history.update_group(123456)
+    history.update_group(1)
+    assert history.end_group() is False
+    assert history.edits == expected and history.retained_bytes == 5
+    assert history.redo() == 22 and history.undo() == 1
+    history.begin_group(label="x" * 256)
+    assert history.record(1, 123456)  # No aggregate charge for record previews either.
+    assert history.retained_bytes == 5
+    assert history.end_group(22, label="x")  # 1 + 2 + 1 = 4 bytes; evicts 0 -> 1.
+    assert history.edits == (Edit(1, 22, "x"),)
+    assert history.current == 22
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (1, 0, 4)
+    assert history.undo() == 1 and history.undo() is None
+    assert history.redo() == 22 and history.retained_bytes == 4
+
+
 @pytest.mark.parametrize("value,code", [
     ({1: "bad key"}, "unsupported_key"), ((1, 2), "unsupported_type"),
     ({1, 2}, "unsupported_type"), (b"bytes", "unsupported_type"),
@@ -440,11 +643,25 @@ def test_undo_and_redo_neither_repeat_a_process_nor_reverse_its_real_file_effect
     assert effect.read_text(encoding="utf-8") == "published\n"
     before = graph(nodes=[{"id": "tool", "command": command, "code": script.read_text(encoding="utf-8")}])
     after = graph()
-    history = EditHistory(before)
+    # Independent standard-library encoding for the machine-specific paths/code.
+    payload_cost = len(json.dumps(before, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    payload_cost += len(b'{"nodes":[],"edges":[]}')
+    label_cost = len(b"delete tool node")
+    history = EditHistory(before, max_history_bytes=payload_cost + label_cost)
     assert history.record(before, after, label="delete tool node")
+    assert history.retained_bytes == payload_cost + label_cost
     assert history.undo() == before
     assert effect.read_text(encoding="utf-8") == "published\n"
     assert history.redo() == after
+    assert effect.read_text(encoding="utf-8") == "published\n"
+    assert history.record(after, before)
+    assert history.edits == (Edit(after, before),)  # Byte eviction of the deletion.
+    assert history.retained_bytes == payload_cost
+    assert history.current == before
+    assert effect.read_text(encoding="utf-8") == "published\n"
+    assert history.undo() == after and history.undo() is None
+    assert history.redo() == before and history.redo() is None
+    assert history.retained_bytes == payload_cost
     assert effect.read_text(encoding="utf-8") == "published\n"
 
 
@@ -452,7 +669,7 @@ def test_documented_examples_work_in_an_isolated_installed_wheel(installed_packa
     python, scratch, _, _ = installed_package
     guide = Path(__file__).resolve().parents[1] / "docs/edit-history.md"
     examples = re.findall(r"```python\n(.*?)```", guide.read_text(encoding="utf-8"), re.DOTALL)
-    assert len(examples) == 3
+    assert len(examples) == 4
     output = run(str(python), "-I", "-c", "\n".join([
         "from pathlib import Path",
         "import importlib.util, json, sys",

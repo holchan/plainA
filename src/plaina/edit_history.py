@@ -17,9 +17,10 @@ from plaina.serialization import Limits, SerializationError, decode_json, encode
 
 JSONValue: TypeAlias = None | bool | int | float | str | list["JSONValue"] | dict[str, "JSONValue"]
 
-# Bound both retained edit count and each snapshot's serialized payload.
+# Bound retained edit count, aggregate payload and each snapshot's payload.
 SNAPSHOT_LIMITS = Limits(max_bytes=1_048_576, max_depth=64, max_values=100_000)
 DEFAULT_MAX_EDITS = 100
+DEFAULT_MAX_HISTORY_BYTES = 16_777_216
 MAX_LABEL_BYTES = 256
 
 
@@ -45,6 +46,12 @@ class Edit:
     before: JSONValue
     after: JSONValue
     label: str | None = None
+
+
+@dataclass(frozen=True)
+class _Entry:
+    edit: Edit
+    byte_cost: int
 
 
 def _detach(value: object) -> JSONValue:
@@ -84,15 +91,23 @@ class EditHistory:
 
     The optional ``initial`` snapshot establishes the editor's current state.
     If it is omitted, the ``before`` value of the first :meth:`record` call is
-    used as the initial state.  ``max_edits`` limits retained transitions; when
-    it is reached, the oldest undo step is discarded.
+    used as the initial state. ``max_edits`` and ``max_history_bytes`` limit
+    retained transitions and their encoded payload; oldest undo steps are
+    discarded to satisfy both limits. Current/group snapshots are separately
+    bounded by ``SNAPSHOT_LIMITS``. These are not Python heap size limits.
     """
 
-    def __init__(self, initial: object = _UNSET, *, max_edits: int = DEFAULT_MAX_EDITS) -> None:
+    def __init__(
+        self, initial: object = _UNSET, *, max_edits: int = DEFAULT_MAX_EDITS,
+        max_history_bytes: int = DEFAULT_MAX_HISTORY_BYTES,
+    ) -> None:
         if type(max_edits) is not int or max_edits < 1:
             raise EditHistoryError("invalid_max_edits")
+        if type(max_history_bytes) is not int or max_history_bytes < 1:
+            raise EditHistoryError("invalid_max_history_bytes")
         self._max_edits = max_edits
-        self._edits: list[Edit] = []
+        self._max_history_bytes = max_history_bytes
+        self._edits: list[_Entry] = []
         self._cursor = 0
         self._current: JSONValue | _Unset = _UNSET
         self._group_start: JSONValue | _Unset = _UNSET
@@ -103,6 +118,15 @@ class EditHistory:
     @property
     def max_edits(self) -> int:
         return self._max_edits
+
+    @property
+    def max_history_bytes(self) -> int:
+        return self._max_history_bytes
+
+    @property
+    def retained_bytes(self) -> int:
+        """Encoded before/after JSON and UTF-8 label bytes across undo and redo."""
+        return sum(entry.byte_cost for entry in self._edits)
 
     @property
     def has_current(self) -> bool:
@@ -135,8 +159,8 @@ class EditHistory:
     @property
     def edits(self) -> tuple[Edit, ...]:
         """Detached retained edits, useful for an inspector or test oracle."""
-        return tuple(Edit(_detach(edit.before), _detach(edit.after), edit.label)
-                     for edit in self._edits)
+        return tuple(Edit(_detach(entry.edit.before), _detach(entry.edit.after), entry.edit.label)
+                     for entry in self._edits)
 
     def __len__(self) -> int:
         return len(self._edits)
@@ -172,22 +196,33 @@ class EditHistory:
             changed = not _same(self._current, after_copy)
             self._current = after_copy
             return changed
-        self._establish_before(before_copy)
+        if self.has_current and not _same(self._current, before_copy):
+            raise EditHistoryError("stale_before")
         return self._record_edit(before_copy, after_copy, label)
 
     def _record_edit(self, before: JSONValue, after: JSONValue, label: str | None) -> bool:
         """Publish already validated, privately owned snapshots as one transition."""
-        self._current = after
         if _same(before, after):
+            self._current = after
             return False
-        if self._cursor < len(self._edits):
-            del self._edits[self._cursor:]
-        self._edits.append(Edit(before, after, label))
+        byte_cost = (
+            len(encode_json(before, limits=SNAPSHOT_LIMITS))
+            + len(encode_json(after, limits=SNAPSHOT_LIMITS))
+            + (0 if label is None else len(label.encode("utf-8")))
+        )
+        # Refuse an unretainable transition before changing state or its branch.
+        if byte_cost > self._max_history_bytes:
+            raise EditHistoryError("history_byte_limit")
+        entries = self._edits[:self._cursor]
+        entries.append(_Entry(Edit(before, after, label), byte_cost))
+        retained = sum(entry.byte_cost for entry in entries)
+        oldest = 0
+        while len(entries) - oldest > self._max_edits or retained > self._max_history_bytes:
+            retained -= entries[oldest].byte_cost
+            oldest += 1
+        self._edits = entries[oldest:]
         self._cursor = len(self._edits)
-        if len(self._edits) > self._max_edits:
-            excess = len(self._edits) - self._max_edits
-            del self._edits[:excess]
-            self._cursor -= excess
+        self._current = after
         return True
 
     def undo(self) -> JSONValue | None:
@@ -196,7 +231,7 @@ class EditHistory:
         if not self.can_undo:
             return None
         self._cursor -= 1
-        self._current = self._edits[self._cursor].before
+        self._current = self._edits[self._cursor].edit.before
         return self.current
 
     def redo(self) -> JSONValue | None:
@@ -204,7 +239,7 @@ class EditHistory:
         self._require_not_grouped()
         if not self.can_redo:
             return None
-        self._current = self._edits[self._cursor].after
+        self._current = self._edits[self._cursor].edit.after
         self._cursor += 1
         return self.current
 
