@@ -48,6 +48,32 @@ inside `onChange`. The supplied graph wins without another callback. If a node
 card has focus, replacement restores focus and selection to that node's stable
 ID when it still exists. Invalid replacement leaves the usable graph intact.
 
+If the synchronous `onChange` callback throws, the visible edit stays in place.
+An edit reporting indicator says the outcome is unconfirmed and offers a
+**Retry edit** button. The indicator exposes no exception details or graph
+contents. A thrown callback may already have acted: hosts remain responsible
+for reconciling their own effects before explicitly retrying. This indicator
+does not establish host refusal, rollback, persistence or execution outcome.
+
+Retry sends a fresh detached copy of the exact retained proposal through the
+same callback, even after deletion or with no node selected. Another throw
+keeps it available. Only the latest failed complete proposal is retained per
+mount: a later ordinary edit reports its new graph and replaces the retry
+proposal if it throws, or clears the reporting failure if it returns normally.
+A normal return only clears that failure; the callback's return value is not
+an acknowledgement protocol and does not mean accepted, saved or executed.
+Panning, zooming, selection, focus and gesture cancellation do not retry or
+discard the retained proposal. Retry cancels any unfinished pointer or keyboard
+connection gesture before reporting the completed proposal. There is no timer
+or automatic retry.
+
+A valid authoritative `setState` silently supersedes the failed proposal and
+clears its indicator; invalid replacement preserves both the usable graph and
+retry state. This also applies when the host calls `setState` inside `onChange`
+and subsequently throws: the replacement wins. Destroy discards recovery state
+and disables listeners, including on retained, detached controls. Reporting
+recovery performs no Run, storage or network operation of its own.
+
 ## Interaction
 
 - Drag a node with the primary pointer. Pointer capture keeps coordinates stable
