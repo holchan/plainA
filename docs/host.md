@@ -160,8 +160,17 @@ workspace startup failure releases resources already acquired.
 
 At most 16 request handlers run at once; excess connections receive 503. Accepted
 sockets have a five-second inactivity timeout. This is not an absolute deadline
-for a client continuously transmitting bytes. Commands run synchronously in
-request threads, using Runtime's actual concurrency and SQLite rules. A trusted
+for a client continuously transmitting bytes. After an admitted handler flushes
+an error response and publishes EOF on its write side, it drains unread socket
+input for at most one second and at most 1 MiB. This separate monotonic cleanup
+budget does not restart when bytes arrive; peer EOF, socket failure or host
+closing can end it sooner. The handler then releases its admission slot even if
+the peer keeps its write side open. Publishing the response before draining
+preserves readable errors on Windows, where closing unread input can reset them.
+
+Commands run synchronously in request threads, using Runtime's actual concurrency
+and SQLite rules. Error cleanup starts after response publication; it does not
+time out execution, retry a command or resolve a lost acknowledgement. A trusted
 Python leaf already running cannot be forcibly interrupted; graceful shutdown
 waits for it. Forced process termination relies on OS resource release and
 Runtime's recovery at the next open, without undoing possible effects.
@@ -188,10 +197,14 @@ python -m pytest tests/test_host.py tests/test_telemetry.py tests/test_run_histo
 
 Tests use ephemeral ports, temporary workspaces, actual HTTP requests, SQLite
 readback and reopen, including an explicit Python leaf with an independently
-observed file effect. The browser-shell resource test injects only a temporary
-package resource directory; it does not prove the full shell or its runtime
-adapter. Full browser interaction and the combined installed assets require the
-corresponding browser implementation and its tests.
+observed file effect. Error-cleanup tests use one admitted slot, independently
+expected JSON errors and a peer trickling bytes faster than the inactivity
+timeout. They check handler exit, restored admission and shutdown/workspace
+reopen while the peer remains open, plus unchanged SQLite rows and effect bytes
+after malformed framing and refused origins. The browser-shell resource test
+injects only a temporary package resource directory; it does not prove the full
+shell or its runtime adapter. Full browser interaction and the combined installed
+assets require the corresponding browser implementation and its tests.
 
 Telemetry HTTP tests include persisted filtered pages across host close/reopen,
 an unchanged cursor boundary after a newer execution, a real process crash with

@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import os
 from urllib.parse import quote, urlencode
 import uuid
@@ -521,6 +522,130 @@ def test_stalled_body_times_out_without_invoking_runtime(tmp_path, monkeypatch):
             assert response.status == 408
             assert json.loads(response.read())["error"]["code"] == "request_timeout"
         assert api(server, path="/api/snapshot")["changes"] == []
+
+
+@pytest.mark.parametrize("shutdown", [False, True], ids=["restore-capacity", "shutdown"])
+@pytest.mark.parametrize("refusal,status,code,message", [
+    ("Content-Length: 1\r\n", 400, "invalid_body", "One decimal Content-Length is required"),
+    ("Origin: https://remote.example\r\n", 403, "forbidden_origin", "Cross-origin access is unavailable"),
+], ids=["ambiguous-framing", "foreign-origin"])
+def test_admitted_error_cleanup_bounds_trickling_peer(
+        tmp_path, monkeypatch, shutdown, refusal, status, code, message):
+    monkeypatch.setattr(host, "MAX_CONNECTIONS", 1)
+    monkeypatch.setattr(host, "REQUEST_TIMEOUT", 0.2)
+    cleanup_budget = 0.4
+    monkeypatch.setattr(host, "ERROR_CLEANUP_TIMEOUT", cleanup_budget)
+    workspace = tmp_path / "workspace"
+    server = host.WorkspaceServer(workspace, port=0)
+    finished, sender_started, stop_sending, closed = (threading.Event() for _ in range(4))
+    handlers = []
+    process = server.process_request_thread
+
+    def track_handler(request, address):
+        handlers.append(threading.current_thread())
+        process(request, address)
+        finished.set()  # The admitted slot has been released.
+
+    def close():
+        server.shutdown()
+        server.server_close()
+        closed.set()
+
+    serving_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+    closer = threading.Thread(target=close)
+    peer = None
+    sender = None
+    response = None
+    try:
+        effect = workspace / "effect.txt"
+        effect.write_bytes(b"before\n")
+        target = history_node(server.runtime, '''
+def execute(context, inputs):
+    with (context.runtime.workspace.path / "effect.txt").open("ab") as stream:
+        stream.write(b"unexpected effect\\n")
+    return {"value": {"kind": "text", "value": "done"}}
+''', effects=["local_commit"])
+        body = json.dumps({"id": "must-not-run", "op": "execution.submit", "args": {
+            "target": {"node": target, "port": "run"}, "inputs": {}, "parent": None,
+            "expected_definition": server.runtime.inspect(target)["body"]["definition"]["revision"]}
+        }).encode()
+        database = server.runtime.workspace.database
+        before = durable_rows(database)
+        monkeypatch.setattr(server, "process_request_thread", track_handler)
+        serving_thread.start()
+        peer = socket.create_connection(server.server_address, timeout=2)
+        peer.sendall((f"POST /api/command HTTP/1.1\r\nHost: 127.0.0.1:{server.server_port}\r\n"
+                      f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+                      f"{refusal}\r\n").encode() + body)
+        response = HTTPResponse(peer)
+        response.begin()
+        assert response.status == status
+        assert response.getheader("Connection") == "close"
+        assert response.getheader("Content-Type") == "application/json; charset=utf-8"
+        assert json.loads(response.read()) == {"error": {
+            "code": code, "message": message, "refs": [], "evidence": []}}
+        assert peer.recv(1) == b""  # Server published EOF; our write side is still open.
+
+        def send_slowly():
+            while not stop_sending.is_set():
+                try:
+                    peer.sendall(b"x")
+                except OSError:
+                    return
+                sender_started.set()
+                if stop_sending.wait(0.01):  # Faster than REQUEST_TIMEOUT, far below the byte bound.
+                    return
+
+        sender = threading.Thread(target=send_slowly)
+        sender.start()
+        assert sender_started.wait(1)
+        deadline = time.monotonic() + cleanup_budget + 0.75
+        if shutdown:
+            closer.start()
+            assert closed.wait(max(0, deadline - time.monotonic())), "Shutdown waited for trickling input"
+            serving_thread.join(max(0, deadline - time.monotonic()))
+            assert not serving_thread.is_alive()
+            with open_workspace(workspace):
+                assert durable_rows(database) == before
+        else:
+            assert finished.wait(max(0, deadline - time.monotonic())), "Bytes restarted the cleanup timeout"
+            # A fresh real request must acquire the sole admitted slot.
+            with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=1)) as fresh:
+                fresh.request("GET", "/api/describe")
+                admitted = fresh.getresponse()
+                assert admitted.status == 200
+                assert json.loads(admitted.read())["id"] == "plaina.local/1"
+        for handler in tuple(handlers):
+            handler.join(max(0, deadline - time.monotonic()))
+            assert not handler.is_alive()
+        # Neither stop nor a client close/half-close released host ownership.
+        assert not stop_sending.is_set() and peer.fileno() != -1
+        assert durable_rows(database) == before
+        assert effect.read_bytes() == b"before\n"
+    finally:
+        stop_sending.set()
+        if peer is not None:
+            try:
+                peer.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            peer.close()
+        if response is not None:
+            response.close()
+        if sender is not None:
+            sender.join(2)
+        if serving_thread.ident is not None:
+            if closer.ident is None:
+                closer.start()
+            closer.join(5)
+            serving_thread.join(5)
+        else:
+            server.server_close()
+        for handler in handlers:
+            handler.join(2)
+        assert sender is None or not sender.is_alive()
+        assert not closer.is_alive() and not serving_thread.is_alive()
+        assert all(not handler.is_alive() for handler in handlers)
 
 
 @pytest.mark.parametrize("path,body", [
