@@ -257,6 +257,23 @@ async function activeTitle() {
   })()`);
 }
 
+async function paletteState() {
+  return cdp.evaluate(`({
+    active:document.querySelector('#one input').getAttribute('aria-activedescendant'),
+    expanded:document.querySelector('#one input').getAttribute('aria-expanded'),
+    hidden:document.querySelector('#one [role="listbox"]').hidden,
+    selected:host.calls.map(item=>item.id),
+    otherCalls:host.otherCalls.length,
+    unchanged:JSON.stringify(definitions)===definitionBytes,
+  })`);
+}
+
+async function encloseInForm() {
+  await cdp.evaluate(`window.form=document.createElement('form');
+    document.body.prepend(form); form.append(document.querySelector('#one'));
+    host.submits=0; form.addEventListener('submit', event=>{event.preventDefault();host.submits++;})`);
+}
+
 test('search filters titles and port labels without changing state or selecting a node', async () => {
   await type('#one input[role="combobox"]', ' tExT ');
   assert.deepEqual(await cdp.evaluate(`({
@@ -324,6 +341,138 @@ test('keyboard navigation, Enter selection and Escape dismissal use real focused
   await key('ArrowDown');
   await key('Enter');
   assert.deepEqual(await cdp.evaluate('host.calls.map(item=>item.id)'), ['transform', 'source']);
+});
+
+test('Shift+Home/End preserve native search text selection and palette navigation state', async () => {
+  await type('#one input', 'text');
+  await key('ArrowDown');
+  await key('ArrowDown');
+  assert.equal(await activeTitle(), 'Transform text');
+  for (const dismissed of [false, true]) {
+    if (dismissed) await key('Escape');
+    const before = await paletteState();
+    for (const [value, caret, expected] of [['Home', 3, [0, 3]], ['End', 1, [1, 4]]]) {
+      await cdp.evaluate(`document.querySelector('#one input').setSelectionRange(${caret},${caret})`);
+      await key(value, 8);
+      assert.deepEqual(await cdp.evaluate(`(() => {
+        const input=document.querySelector('#one input');
+        return [input.selectionStart,input.selectionEnd];
+      })()`), expected, `Native Shift+${value}, dismissed=${dismissed}`);
+      assert.deepEqual(await paletteState(), before);
+    }
+  }
+  await key('ArrowDown');
+  await key('ArrowDown');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(item=>item.id),original:host.calls[0]===definitions[2]})`),
+    { ids:['transform'], original:true });
+});
+
+test('real modified navigation and Enter preserve active or dismissed results without form submission', async () => {
+  await encloseInForm();
+  await cdp.evaluate(`form.addEventListener('keydown',event=>{
+    host.lastKey={key:event.key,prevented:event.defaultPrevented,trusted:event.isTrusted,
+      alt:event.altKey,control:event.ctrlKey,meta:event.metaKey,shift:event.shiftKey};
+  })`);
+  await type('#one input', 'text');
+  await key('ArrowDown');
+  await key('ArrowDown');
+  assert.equal(await activeTitle(), 'Transform text');
+  // CDP modifier bits: Alt=1, Control=2, Meta=4, Shift=8.
+  const modifiers = [1, 2, 4, 8, 3, 10, 12, 15];
+  for (const dismissed of [false, true]) {
+    if (dismissed) await key('Escape');
+    const before = await paletteState();
+    for (const modifier of modifiers) {
+      for (const value of ['ArrowUp', 'ArrowDown', 'Home', 'End', 'Enter']) {
+        await key(value, modifier);
+        assert.deepEqual(await cdp.evaluate('host.lastKey'), {
+          key:value, prevented:value==='Enter', trusted:true,
+          alt:Boolean(modifier & 1), control:Boolean(modifier & 2),
+          meta:Boolean(modifier & 4), shift:Boolean(modifier & 8),
+        }, 'Only modified Enter is prevented; navigation retains native defaults.');
+        assert.deepEqual(await paletteState(), before, `${value}, modifiers=${modifier}, dismissed=${dismissed}`);
+        assert.equal(await cdp.evaluate('host.submits'), 0);
+      }
+    }
+  }
+  await key('ArrowDown');
+  await key('ArrowDown');
+  await key('Enter');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({
+    selected:host.calls.map(item=>item.id), original:host.calls[0]===definitions[2], submits:host.submits,
+  })`), { selected:['transform'], original:true, submits:0 });
+});
+
+test('a capturing host cancellation prevents palette navigation, dismissal and selection', async () => {
+  await encloseInForm();
+  await type('#one input', 'text');
+  await key('ArrowDown');
+  await key('ArrowDown');
+  assert.equal(await activeTitle(), 'Transform text');
+  await cdp.evaluate(`host.cancelled=[]; host.cancelKey=event=>{
+    if(event.target===document.querySelector('#one input')) {
+      host.cancelled.push(event.key); event.preventDefault();
+    }
+  }; form.addEventListener('keydown',host.cancelKey,true)`);
+  for (const dismissed of [false, true]) {
+    if (dismissed) {
+      await cdp.evaluate(`form.removeEventListener('keydown',host.cancelKey,true)`);
+      await key('Escape');
+      await cdp.evaluate(`form.addEventListener('keydown',host.cancelKey,true)`);
+    }
+    const before = await paletteState();
+    for (const value of ['ArrowUp', 'ArrowDown', 'Home', 'End', 'Escape', 'Enter']) {
+      await key(value);
+      assert.deepEqual(await paletteState(), before, `Host-cancelled ${value}, dismissed=${dismissed}`);
+    }
+  }
+  assert.deepEqual(await cdp.evaluate('[host.cancelled.length,host.submits]'), [12,0]);
+  await cdp.evaluate(`form.removeEventListener('keydown',host.cancelKey,true)`);
+  await key('ArrowDown');
+  await key('ArrowDown');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(item=>item.id),original:host.calls[0]===definitions[2],submits:host.submits})`),
+    { ids:['transform'], original:true, submits:0 });
+});
+
+test('injected AltGraph, composition and repeat flags respect the real browser event boundary', async t => {
+  t.diagnostic('AltGraph, isComposing, keyCode=229 and repeat are injected flags, not native IME or physical AltGraph evidence.');
+  await type('#one input', 'text');
+  await key('ArrowDown');
+  await key('ArrowDown');
+  assert.equal(await activeTitle(), 'Transform text');
+  const before = await paletteState();
+  const observed = await cdp.evaluate(`(() => {
+    const input=document.querySelector('#one input');
+    const observations=[];
+    for(const flags of [{modifierAltGraph:true},{isComposing:true},{keyCode:229}]) {
+      for(const key of ['ArrowUp','ArrowDown','Home','End','Escape','Enter']) {
+        const event=new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true,...flags});
+        input.dispatchEvent(event);
+        observations.push({prevented:event.defaultPrevented,altGraph:event.getModifierState('AltGraph'),
+          composing:event.isComposing,keyCode:event.keyCode,trusted:event.isTrusted});
+      }
+    }
+    const repeat=new KeyboardEvent('keydown',{key:'Enter',repeat:true,bubbles:true,cancelable:true});
+    input.dispatchEvent(repeat);
+    return {observations,repeatPrevented:repeat.defaultPrevented};
+  })()`);
+  assert.deepEqual(observed, {
+    observations:[
+      ...Array.from({length:6}, (_,index)=>({prevented:index===5,altGraph:true,composing:false,keyCode:0,trusted:false})),
+      ...Array.from({length:6}, ()=>({prevented:false,altGraph:false,composing:true,keyCode:0,trusted:false})),
+      ...Array.from({length:6}, ()=>({prevented:false,altGraph:false,composing:false,keyCode:229,trusted:false})),
+    ], repeatPrevented:true,
+  });
+  assert.deepEqual(await paletteState(), before);
+  await key('Enter');
+  // Simulate holding Enter after the real initial selection; no second callback.
+  await cdp.evaluate(`document.querySelector('#one input').dispatchEvent(new KeyboardEvent('keydown',
+    {key:'Enter',repeat:true,bubbles:true,cancelable:true}))`);
+  assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(item=>item.id),original:host.calls[0]===definitions[2]})`),
+    { ids:['transform'], original:true });
 });
 
 test('hostile definition and port labels remain literal text', async () => {
@@ -437,9 +586,7 @@ test('setState adopts a new catalogue and query atomically without selecting sta
 });
 
 test('Enter inside a host form never submits while searching, empty, dismissed or selecting', async () => {
-  await cdp.evaluate(`window.form=document.createElement('form');
-    document.body.prepend(form); form.append(document.querySelector('#one'));
-    host.submits=0; form.addEventListener('submit', event=>{event.preventDefault();host.submits++;})`);
+  await encloseInForm();
   await type('#one input', 'no matching node');
   await key('Enter');
   await cdp.evaluate(`view.setState({definitions:[],query:''})`);
