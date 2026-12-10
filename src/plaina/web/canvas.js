@@ -138,6 +138,7 @@ export function mountCanvas({ container, state, onChange, onRun }) {
   let destroyed = false;
   let edgeSequence = 0;
   let pendingPort = null;
+  let composing = false;
   const nodeElements = new Map();
   const portElements = new Map();
   const edgeElements = new Map();
@@ -395,7 +396,29 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     } else snapshot = { ...snapshot, edges: snapshot.edges.filter(edge => edge.id !== selection.id) };
     selection = null; viewport.focus({ preventScroll: true }); paint(); emit();
   }
+  listen(viewport, 'compositionstart', () => { composing = true; });
+  listen(viewport, 'compositionend', () => { composing = false; });
   listen(viewport, 'keydown', event => {
+    const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
+    if (delta) {
+      if (event.defaultPrevented || composing || event.isComposing || event.keyCode === 229
+          || event.ctrlKey || event.metaKey || event.altKey || event.getModifierState('AltGraph')
+          || interaction || pendingPort || destroyed || !root.isConnected
+          || event.target !== document.activeElement) return;
+      // Match the current card itself by identity, excluding ports and stale DOM.
+      const entry = [...nodeElements].find(([, card]) => card === event.target && viewport.contains(card));
+      if (!entry) return;
+      const node = nodeById(entry[0]);
+      const step = event.shiftKey ? 10 : 1;
+      const x = node.x + delta[0] * step; const y = node.y + delta[1] * step;
+      if (!finiteNumber(x) || !finiteNumber(y)) return;
+      event.preventDefault();
+      node.x = x; node.y = y;
+      selection = { kind: 'node', id: node.id };
+      paint();
+      // A synchronous host setState owns the final graph; do no local writes after emit.
+      emit(); return;
+    }
     if (event.key === 'Escape') { event.preventDefault(); cancelInteraction(); status.textContent = 'Gesture cancelled.'; return; }
     if (['Delete', 'Backspace'].includes(event.key) && selection) { event.preventDefault(); deleteSelection(); }
     if (['Enter', ' '].includes(event.key) && event.target.matches('.plaina-canvas-edge, .plaina-canvas-node')) {
@@ -421,9 +444,11 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     setState(nextState) {
       if (destroyed) return;
       const next = validateState(nextState);
+      const focusedNode = [...nodeElements].find(([, card]) => card === document.activeElement)?.[0];
       cancelInteraction();
       if (scene.contains(document.activeElement)) viewport.focus({ preventScroll: true });
       snapshot = next; selection = null; status.textContent = ''; paint(true);
+      if (focusedNode) nodeElements.get(focusedNode)?.focus({ preventScroll: true });
     },
     destroy() {
       if (destroyed) return;

@@ -78,10 +78,16 @@ async function drag(selector, dx, dy) {
   await pointer('mouseMoved', p.x + dx, p.y + dy);
   await pointer('mouseReleased', p.x + dx, p.y + dy);
 }
-async function key(key, code = key) {
-  const windowsVirtualKeyCode = {Enter:13,Tab:9,Delete:46,Backspace:8,Escape:27}[key];
-  await cdp.call('Input.dispatchKeyEvent', {type:'keyDown', key, code, windowsVirtualKeyCode, ...(key === 'Enter' ? {text:'\r'} : {})});
-  await cdp.call('Input.dispatchKeyEvent', {type:'keyUp', key, code, windowsVirtualKeyCode});
+async function key(key, code = key, options = {}) {
+  const windowsVirtualKeyCode = {Enter:13,Tab:9,Delete:46,Backspace:8,Escape:27,ArrowLeft:37,ArrowUp:38,ArrowRight:39,ArrowDown:40}[key];
+  await cdp.call('Input.dispatchKeyEvent', {type:'keyDown', key, code, windowsVirtualKeyCode, ...(key === 'Enter' ? {text:'\r'} : {}), ...options});
+  await cdp.call('Input.dispatchKeyEvent', {type:'keyUp', key, code, windowsVirtualKeyCode, modifiers:options.modifiers || 0});
+}
+
+async function tabToCard(id, tabs = 2) {
+  await cdp.evaluate(`document.querySelector('#one .plaina-canvas-viewport').focus()`);
+  for (let i = 0; i < tabs; i++) await key('Tab');
+  assert.equal(await cdp.evaluate(`document.activeElement.matches('#one article[data-node="${id}"]')`), true);
 }
 
 async function assertWireEndpoints(output = 'out') {
@@ -93,6 +99,173 @@ async function assertWireEndpoints(output = 'out') {
 }
 
 const savedGraph = {...graph, edges: [{id:'wire', source:{node:'source',port:'out'}, target:{node:'sink',port:'in'}}]};
+
+test('Tab-focused cards move in exact canvas units, repeat once per keydown and detach snapshots', async () => {
+  const state = structuredClone(savedGraph);
+  state.nodes[0].details = {kind:'text', tags:['draft']};
+  state.nodes[0].ports[0].format = {type:'text'};
+  state.nodes[1].details = {kind:'display'};
+  state.edges[0].details = {label:'Value link'};
+  await load({state});
+  await cdp.evaluate(`const second=document.createElement('div');second.id='two';second.hidden=true;document.body.append(second);window.secondChanges=[];window.secondRuns=[];window.secondView=mountCanvas({container:second,state:input,onChange:s=>secondChanges.push(s),onRun:ids=>secondRuns.push(ids)});window.focusedCard=document.querySelector('#one article[data-node="source"]')`);
+  await tabToCard('source');
+  const expected = structuredClone(state);
+  const movements = [
+    ['ArrowRight',1,0,{}], ['ArrowDown',0,1,{}], ['ArrowLeft',-1,0,{}], ['ArrowUp',0,-1,{}],
+    ['ArrowRight',10,0,{modifiers:8}], ['ArrowDown',0,10,{modifiers:8}],
+    ['ArrowLeft',-10,0,{modifiers:8}], ['ArrowUp',0,-10,{modifiers:8}],
+  ];
+  let count = 0;
+  for (const [arrow, dx, dy, options] of movements) {
+    await key(arrow, arrow, options);
+    expected.nodes[0].x += dx; expected.nodes[0].y += dy;
+    assert.equal(await cdp.evaluate('changes.length'), ++count);
+    assert.deepEqual(await cdp.evaluate('changes.at(-1)'), expected);
+    assert.equal(await cdp.evaluate('document.activeElement===focusedCard && focusedCard.classList.contains("is-selected")'), true);
+    await assertWireEndpoints();
+  }
+  // CDP sends real repeated keydown events; the OS repeat timer is not under test.
+  for (const autoRepeat of [false, true, true]) {
+    await cdp.call('Input.dispatchKeyEvent', {type:'keyDown',key:'ArrowRight',code:'ArrowRight',windowsVirtualKeyCode:39,autoRepeat});
+    expected.nodes[0].x++;
+    assert.equal(await cdp.evaluate('changes.length'), ++count);
+    assert.deepEqual(await cdp.evaluate('changes.at(-1)'), expected);
+  }
+  await cdp.call('Input.dispatchKeyEvent', {type:'keyUp',key:'ArrowRight',code:'ArrowRight',windowsVirtualKeyCode:39});
+  await cdp.evaluate(`changes.at(-1).nodes[0].details.tags.push('host mutation');changes.at(-1).nodes[0].x=999;changes.at(-1).edges.length=0`);
+  await key('ArrowDown'); expected.nodes[0].y++;
+  assert.equal(await cdp.evaluate('changes.length'), ++count);
+  assert.deepEqual(await cdp.evaluate('changes.at(-1)'), expected);
+  assert.deepEqual(await cdp.evaluate('input'), state);
+  assert.deepEqual(await cdp.evaluate('secondChanges'), []);
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('#two article')).map(n=>[n.style.left,n.style.top])`), [['80px','120px'],['420px','120px']]);
+  assert.deepEqual(await cdp.evaluate('[runs,secondRuns]'), [[],[]]);
+  await assertWireEndpoints();
+});
+
+test('keyboard positioning after zoom, pan and Tab scrolling changes only graph coordinates', async () => {
+  const state = structuredClone(savedGraph);
+  state.nodes[1].x = 1400; state.nodes[1].y = 1000;
+  await load({state});
+  await click('.plaina-canvas-zoom-in');
+  const background = await cdp.evaluate(`(()=>{const r=document.querySelector('.plaina-canvas-viewport').getBoundingClientRect();return {x:r.left+400,y:r.bottom-40}})()`);
+  await pointer('mousePressed',background.x,background.y);
+  await pointer('mouseMoved',background.x+50,background.y+20);
+  await pointer('mouseReleased',background.x+50,background.y+20);
+  await tabToCard('sink',4);
+  assert.equal(await cdp.evaluate(`(()=>{const v=document.querySelector('.plaina-canvas-viewport');return v.scrollLeft>0 && v.scrollTop>0})()`), true);
+  assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-zoom-reset').textContent`), '110%');
+  const expected = structuredClone(state);
+  for (const [i, arrow, dx, dy, modifiers] of [[1,'ArrowLeft',-1,0,0],[2,'ArrowUp',0,-10,8]]) {
+    await key(arrow,arrow,{modifiers});
+    expected.nodes[1].x+=dx; expected.nodes[1].y+=dy;
+    assert.deepEqual(await cdp.evaluate('changes.at(-1)'), expected);
+    assert.equal(await cdp.evaluate('changes.length'), i);
+    assert.equal(await cdp.evaluate(`document.activeElement.matches('article[data-node="sink"].is-selected')`), true);
+    await assertWireEndpoints();
+  }
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+});
+
+test('modified, host-cancelled and injected IME or AltGraph events do not move cards', async () => {
+  await load({state:savedGraph});
+  await tabToCard('source');
+  // These modifiers and cancellation use actual Chromium keyboard input.
+  for (const modifiers of [1,2,4,3,10]) await key('ArrowRight','ArrowRight',{modifiers});
+  await cdp.evaluate(`document.activeElement.addEventListener('keydown',e=>e.preventDefault(),{once:true})`);
+  await key('ArrowRight');
+  assert.deepEqual(await cdp.evaluate('changes'), []);
+  // IME lifecycle, per-event flags and AltGraph are explicitly injected, not OS IME conformance.
+  await cdp.evaluate(`document.activeElement.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}))`);
+  await key('ArrowDown');
+  await cdp.evaluate(`document.activeElement.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}))`);
+  for (const flags of ['{isComposing:true}','{keyCode:229}','{modifierAltGraph:true}']) {
+    assert.equal(await cdp.evaluate(`(()=>{const e=new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true,...${flags}});const guarded=e.isComposing || e.keyCode===229 || e.getModifierState('AltGraph');document.activeElement.dispatchEvent(e);return guarded})()`), true);
+  }
+  assert.deepEqual(await cdp.evaluate('changes'), []);
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('article')).map(n=>[n.style.left,n.style.top])`), [['80px','120px'],['420px','120px']]);
+  await key('ArrowRight');
+  assert.deepEqual(await cdp.evaluate('changes.at(-1)'), {...savedGraph,nodes:[{...graph.nodes[0],x:81},graph.nodes[1]]});
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+});
+
+test('ports, edges, background and pending gestures cannot become keyboard movement targets', async () => {
+  await load({state:savedGraph});
+  await tabToCard('source');
+  await key('Tab'); // Source port.
+  await key('ArrowRight');
+  await key('Enter'); // Pending keyboard connection.
+  await key('Tab'); // Sink card.
+  await key('ArrowDown');
+  assert.deepEqual(await cdp.evaluate('changes'), []);
+  await key('Escape');
+  await key('ArrowDown'); // Cancellation releases the card for movement.
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  assert.equal(await cdp.evaluate('changes[0].nodes[1].y'), 121);
+  for (const selector of ['.plaina-canvas-edge','.plaina-canvas-viewport']) {
+    await cdp.evaluate(`document.querySelector('${selector}').focus()`);
+    await key('ArrowRight');
+  }
+  const title = '[data-node="source"] .plaina-canvas-node-title';
+  const p = await point(title);
+  await pointer('mousePressed',p.x,p.y);
+  await pointer('mouseMoved',p.x+20,p.y+10);
+  await key('ArrowRight'); // Card is focused, but a drag is pending.
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  await key('Escape');
+  await pointer('mouseReleased',p.x+20,p.y+10);
+  assert.deepEqual(await cdp.evaluate(`(()=>{const n=document.querySelector('article[data-node="source"]');return [n.style.left,n.style.top]})()`), ['80px','120px']);
+  // A pointer wire and a pan also block a focused card (focus supplied by host).
+  const port = await point('[data-node="source"] .out');
+  const background = await cdp.evaluate(`(()=>{const r=document.querySelector('.plaina-canvas-viewport').getBoundingClientRect();return {x:r.left+400,y:r.bottom-40}})()`);
+  for (const anchor of [port,background]) {
+    await pointer('mousePressed',anchor.x,anchor.y);
+    await cdp.evaluate(`document.querySelector('article[data-node="source"]').focus()`);
+    await key('ArrowRight');
+    await key('Escape');
+    await pointer('mouseReleased',anchor.x,anchor.y);
+  }
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+  await assertWireEndpoints();
+});
+
+for (const override of [false,true]) {
+  test(`synchronous host ${override ? 'override' : 'acceptance'} wins and restores stable card focus`, async () => {
+    await load({state:savedGraph});
+    await cdp.evaluate(`view.destroy();window.view=mountCanvas({container:document.querySelector('#one'),state:input,onChange:s=>{changes.push(structuredClone(s));window.hostState=structuredClone(s);if(${override}){hostState.nodes.reverse();hostState.nodes.find(n=>n.id==='source').x=300;hostState.nodes.find(n=>n.id==='source').label='Accepted by host';}view.setState(hostState);hostState.nodes[0].y=999;},onRun:ids=>runs.push(ids)})`);
+    await tabToCard('source');
+    await cdp.evaluate(`window.oldCard=document.activeElement`);
+    await key('ArrowRight');
+    assert.equal(await cdp.evaluate('changes.length'), 1);
+    assert.equal(await cdp.evaluate('changes[0].nodes[0].x'), 81);
+    assert.equal(await cdp.evaluate(`document.activeElement.matches('article[data-node="source"].is-selected') && document.activeElement!==oldCard`), true);
+    assert.equal(await cdp.evaluate('document.activeElement.style.left'), override ? '300px' : '81px');
+    assert.equal(await cdp.evaluate('document.activeElement.style.top'), '120px');
+    // A retained replaced card cannot dispatch into the mounted graph, even if reattached.
+    await cdp.evaluate(`oldCard.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));document.querySelector('.plaina-canvas-scene').append(oldCard);oldCard.focus();oldCard.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));oldCard.remove()`);
+    assert.equal(await cdp.evaluate('changes.length'), 1);
+    await cdp.evaluate(`document.querySelector('article[data-node="source"]').focus()`);
+    assert.equal(await cdp.evaluate(`(()=>{try{view.setState({...input,nodes:[{...input.nodes[0],x:Infinity}]});return false}catch(e){return e instanceof TypeError}})()`), true);
+    assert.equal(await cdp.evaluate(`document.activeElement.matches('article[data-node="source"]')`), true);
+    await key('ArrowDown');
+    assert.equal(await cdp.evaluate('changes.length'), 2);
+    const expected = structuredClone(savedGraph);
+    expected.nodes[0].x = override ? 300 : 81;
+    expected.nodes[0].y = 121;
+    if (override) { expected.nodes[0].label='Accepted by host'; expected.nodes.reverse(); }
+    assert.deepEqual(await cdp.evaluate('changes[1]'), expected);
+    await assertWireEndpoints();
+    assert.deepEqual(await cdp.evaluate('runs'), []);
+    await click('.plaina-canvas-run');
+    assert.deepEqual(await cdp.evaluate('runs'), [['source']]);
+    await cdp.evaluate(`window.lastCard=document.querySelector('article[data-node="source"]');view.destroy();document.querySelector('#one').append(lastCard);lastCard.focus();lastCard.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));view.setState(input)`);
+    await key('ArrowRight');
+    assert.equal(await cdp.evaluate('changes.length'), 2);
+    assert.deepEqual(await cdp.evaluate('runs'), [['source']]);
+  });
+}
 
 test('opening an initially hidden canvas lays out saved wires without editing or running', async () => {
   await load({state:savedGraph, hidden:true});
