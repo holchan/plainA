@@ -1382,6 +1382,52 @@ for (const width of [900,900.25,901]) {
   }
 }
 
+for (const width of [900,900.125,900.25]) {
+  for (const zoomSteps of [0,2,-3]) {
+    test(`Fit graph validates fractional-origin cards at minimum zoom in a ${width}px panel after ${zoomSteps} zoom steps`, async () => {
+      const state = {nodes:[
+        {id:'left',label:'Left',x:-386.82,y:-50,ports:[],details:{tags:['retained']}},
+        {id:'right',label:'Right',x:1868.18,y:200,ports:[]},
+      ],edges:[]};
+      await loadReporting({state,form:true});
+      await cdp.evaluate(`document.querySelector('#one').style.width='${width}px'`);
+      for (let i = 0; i < Math.abs(zoomSteps); i++) {
+        await click(zoomSteps > 0 ? '.plaina-canvas-zoom-in' : '.plaina-canvas-zoom-out');
+      }
+      if (zoomSteps === 0) await tabToFit();
+      const before = await camera();
+      if (zoomSteps === 0) await key('Enter');
+      else await click('.plaina-canvas-fit');
+      // Literal decimal extent: 1868.18 + 180 - (-386.82) = 2435.
+      // At 35% it needs 852.25px, plus 48px padding. Neither 900 nor
+      // 900.125px is enough; allowing arithmetic roundoff must not relax padding.
+      if (width < 900.25) {
+        assert.deepEqual(await camera(),before,'A real minimum-zoom refusal preserves the camera');
+        assert.match(await cdp.evaluate(`document.querySelector('.plaina-canvas-status').textContent`),/too large.*35%/);
+      } else {
+        const geometry = await assertFitted();
+        assert.equal(geometry.viewport.width,900.25);
+        assert.equal((await camera()).zoom,0.35);
+        for (const rect of geometry.nodes) {
+          assert.ok(rect.left >= geometry.viewport.left + 24 - 0.001
+            && rect.right <= geometry.viewport.right - 24 + 0.001,JSON.stringify(geometry));
+        }
+        assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-status').textContent`),'Graph fitted.');
+      }
+      await assertVisibleGraph(state);
+      assert.deepEqual(await cdp.evaluate('changes'),[]);
+      await assertPresentationOnly(state);
+      // A later separate edit exposes the entire retained graph, including the
+      // fractional coordinates and metadata, without a private state getter.
+      await cdp.evaluate(`failReport=false;document.querySelector('article[data-node="left"]').focus()`);
+      await key('ArrowRight');
+      const edited = structuredClone(state); edited.nodes[0].x = -385.82;
+      assert.deepEqual(await cdp.evaluate('changes'),[edited]);
+      await assertPresentationOnly(state);
+    });
+  }
+}
+
 test('a compact negative-coordinate graph fits at the 250% limit and ordinary zoom stays compatible', async () => {
   const state={nodes:[{id:'compact',label:'Compact',x:-320,y:-850,ports:[]}],edges:[]};
   await loadReporting({state,form:true});

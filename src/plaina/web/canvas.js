@@ -317,6 +317,7 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     const previous = { ...view };
     const scrollLeft = viewport.scrollLeft; const scrollTop = viewport.scrollTop;
     const geometryMessage = 'Node geometry cannot be fitted. Correct the graph, then choose Fit graph again.';
+    const extentMessage = 'Graph is too large to fit at 35%. Enlarge the canvas or reduce its extent, then choose Fit graph again.';
     function refuse(message) {
       Object.assign(view, previous);
       status.textContent = message;
@@ -363,14 +364,17 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     }
     if (!supported) return refuse(geometryMessage);
     const next = { panX: 0, panY: 0, zoom: 1 };
+    let minimumCandidate = false;
     if (snapshot.nodes.length) {
       const zoom = Math.min(2.5, (width - 48) / (right - left), (height - 48) / (bottom - top));
-      if (!finiteNumber(zoom) || zoom < 0.35) {
-        return refuse('Graph is too large to fit at 35%. Enlarge the canvas or reduce its extent, then choose Fit graph again.');
-      }
-      next.zoom = zoom;
-      next.panX = (width - (right - left) * zoom) / 2 - left * zoom;
-      next.panY = (height - (bottom - top) * zoom) / 2 - top * zoom;
+      if (!finiteNumber(zoom)) return refuse(geometryMessage);
+      // Fractional origins can round an exact 35% fit just below the limit.
+      // Try the minimum camera and let actual DOM containment decide whether
+      // it fits; genuinely oversized graphs still roll back synchronously.
+      minimumCandidate = zoom < 0.35;
+      next.zoom = Math.max(0.35, zoom);
+      next.panX = (width - (right - left) * next.zoom) / 2 - left * next.zoom;
+      next.panY = (height - (bottom - top) * next.zoom) / 2 - top * next.zoom;
     }
     if (!Object.values(next).every(finiteNumber)) {
       return refuse(geometryMessage);
@@ -385,10 +389,15 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     let visibleRight = -Infinity; let visibleBottom = -Infinity;
     for (const card of nodeElements.values()) {
       const rect = card.getBoundingClientRect();
-      if (![rect.left, rect.top, rect.right, rect.bottom].every(finiteNumber)
-          || rect.left < origin.left + 24 - 0.1 || rect.top < origin.top + 24 - 0.1
-          || rect.right > origin.right - 24 + 0.1 || rect.bottom > origin.bottom - 24 + 0.1) {
+      if (![rect.left, rect.top, rect.right, rect.bottom].every(finiteNumber)) {
         return refuse(geometryMessage);
+      }
+      // Allow only sub-millipixel readback noise, not missing visible padding
+      // when the arithmetic-selected zoom was below the minimum.
+      const tolerance = minimumCandidate ? 0.001 : 0.1;
+      if (rect.left < origin.left + 24 - tolerance || rect.top < origin.top + 24 - tolerance
+          || rect.right > origin.right - 24 + tolerance || rect.bottom > origin.bottom - 24 + tolerance) {
+        return refuse(minimumCandidate ? extentMessage : geometryMessage);
       }
       visibleLeft = Math.min(visibleLeft, rect.left); visibleTop = Math.min(visibleTop, rect.top);
       visibleRight = Math.max(visibleRight, rect.right); visibleBottom = Math.max(visibleBottom, rect.bottom);

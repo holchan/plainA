@@ -121,6 +121,8 @@ recovery performs no Run, storage or network operation of its own.
   not depend on the previous pan or zoom, including at the 35% fit boundary.
   It fits in the space below the toolbar, including when it wraps in a narrow panel.
   The zoom label reserves stable space so percentage changes do not reflow it.
+  At the minimum zoom boundary, fractional coordinate arithmetic can round below
+  35%; Fit checks the actual rendered bounds at 35% before refusing that view.
   Fitting centers their occupied bounds and chooses the largest uniform zoom
   between 35% and 250% that leaves at least 24 CSS pixels on each side. It resets
   native viewport scrolling and changes only this mount's local camera; it does
