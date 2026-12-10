@@ -2,8 +2,10 @@
 
 Use `plaina.layout.layout_graph` to propose a left-to-right arrangement of a
 browser canvas graph. It returns a deep copy with new node `x` and `y` values.
-The caller owns adopting, displaying and saving that proposal. Layout performs
-no I/O, execution, callbacks or implicit state changes.
+The caller owns adopting, displaying and saving that proposal. The direct
+function performs no I/O, execution, callbacks or implicit state changes.
+`layout_definition(code)` also exposes this operation as an ordinary retained
+pure node; Runtime owns preview and explicitly requested execution capture.
 
 ## Example
 
@@ -126,7 +128,8 @@ ratio. It uses iterative graph traversal, so long graph chains do not consume
 Python recursion depth. Graph traversal is linear apart from sorting. With `P`
 pins and `N` nodes, fixed overlap validation costs up to `O(P²)` and obstacle
 scanning up to `O(NP)`. Copying also costs space proportional to the supplied
-metadata. There is no hard graph size budget or measured latency guarantee.
+metadata. The direct function has no hard graph size budget or measured latency
+guarantee. The node adapter has the finite admission limits below.
 
 ## Rejections
 
@@ -168,5 +171,153 @@ cycle placement, disconnected/isolated nodes, pin preservation, obstacle avoidan
 permutation stability, input/result independence, numeric/structural rejection and
 recovery after correcting bounds or pin selection. They exercise the
 documented JSON boundary directly. Browser rendering, host adoption/persistence
-and execution adapters are separate integration boundaries; this Python module
-does not wire a browser layout command.
+are separate integration boundaries. The retained-node tests below exercise
+Runtime capture and persistence; this module does not wire a browser layout command.
+
+## Retained proposal node
+
+`layout_definition(code)` returns an independent declaration with empty state,
+`behavior="pure"`, `effects=[]`, a cardinality-one null-schema `run` action input,
+a required cardinality-one `request` value input and a cardinality-one `value`
+output. Both value ports require exactly `kind` and `value`, with `kind="json"`
+and an object payload. There is no default request or implicit fallback graph.
+The declaration selects the retained module's `execute_layout` entrypoint.
+Publish it through `definition.put` using the normal source capture, SHA256 and
+installed artifact pin; publication validates those pins without adding an executor.
+
+For example, this exact request uses the direct function's default options:
+
+```json
+{"kind":"json","value":{"graph":{"nodes":[{"id":"b","label":"B","x":9,"y":8,"ports":[{"id":"in","label":"Input","direction":"in"}]},{"id":"a","label":"A","x":7,"y":6,"ports":[{"id":"out","label":"Output","direction":"out"}]}],"edges":[{"id":"ab","source":{"node":"a","port":"out"},"target":{"node":"b","port":"in"}}]},"options":{}}}
+```
+
+The exact result envelope is:
+
+```json
+{"kind":"json","value":{"nodes":[{"id":"b","label":"B","x":280.0,"y":0.0,"ports":[{"id":"in","label":"Input","direction":"in"}]},{"id":"a","label":"A","x":0.0,"y":0.0,"ports":[{"id":"out","label":"Output","direction":"out"}]}],"edges":[{"id":"ab","source":{"node":"a","port":"out"},"target":{"node":"b","port":"in"}}]}}
+```
+
+Object key order is immaterial. Array order and metadata survive unchanged.
+The request payload must contain exactly `graph` and `options`. `options` must
+be an object containing only the eight keyword names in the API above. Omitted
+options use their existing defaults; pairs and rectangles use JSON lists,
+for example `{"origin":[-20,-30],"node_dimensions":{"a":[180,100]},
+"pinned_node_ids":["b"]}`. `null` is supported only for options whose direct
+default permits `None`: dimensions, bounds and pin selection.
+
+Before placement the adapter validates and detaches the entire tagged request
+through `plaina.serialization` with
+`Limits(max_bytes=1048576,max_depth=64,max_values=100000)`. This includes all
+uninterpreted graph metadata. It admits at most **1024 nodes and 4096 edges**,
+inclusively, then delegates geometry and pins to `layout_graph`. It validates the
+complete tagged output with the same codec limits. Invalid Unicode, nonfinite
+metadata, unsupported Python values, cycles and budget excess are rejected;
+there is no clipping, truncation or partial successful result. These limits do
+not alter the direct API. Runtime's observation, nesting, cumulative evaluation
+and retained input-plus-output budgets also apply and can reject smaller values.
+
+## Compose, preview and capture
+
+Use ordinary value bindings:
+
+```text
+state-bearing JSON producer.value -> layout.request
+layout.value -> select.input (path = []) -> encode_json.input -> explicit sink.input
+```
+
+Use the existing `select` and `encode_json` definitions from
+`plaina.node_library`, backed by their retained module bytes. Runtime uses exact
+schema compatibility for bindings. Specialize `select`'s generic JSON input
+schema to the layout object's schema before publishing that declaration:
+
+```python
+from copy import deepcopy
+from plaina.layout import layout_definition
+from plaina.node_library import node_definition
+
+proposal_body = layout_definition(layout_code)
+selection_body = node_definition(library_code, "select")
+selection_body["ports"][0]["type"] = deepcopy(proposal_body["ports"][2]["type"])
+encoder_body = node_definition(library_code, "encode_json")
+```
+
+Here `layout_code` and `library_code` are ordinary validated retained-source Code
+records. An empty selection path passes the whole proposal to the encoder;
+`["nodes",0,"id"]` selects the first node's ID instead. The producer must declare
+the same tagged-object output schema as `layout.request`. It can own editable
+instance state and read it with `state_current`, preserving state observations.
+No special settings-edit capability is needed.
+
+Publication, placement, connection and repeated `runtime.evaluate` calls create
+no execution occurrence. Connecting an explicit sink with a value binding alone
+does not run it. To retain a proposal and the consumed request/source observations,
+submit to the layout action explicitly (using the actual node and definition refs):
+
+```python
+capture_command = {"id": "capture-layout-1", "op": "execution.submit", "args": {
+    "target": {"node": layout_node, "port": "run"},
+    "expected_definition": layout_revision, "inputs": {}, "parent": None}}
+receipt = runtime.invoke(capture_command)
+assert receipt["error"] is None
+execution_ref = receipt["refs"]["execution"]
+execution = runtime.inspect(execution_ref)["body"]
+assert execution["status"] == "succeeded", execution["error"]
+proposal = runtime.read({"kind": "execution_output", "execution": execution_ref,
+                         "port": "value"})
+consumed_request = execution["inputs"]["request"]
+```
+
+An accepted receipt alone does not prove success: check the execution status and
+read its output. The sink remains untouched. A separate, independently requested
+submission to `sink.run` can write the encoded proposal; this is a deliberate
+effect owned by that sink. No action route is needed for the value composition.
+
+Changing the producer with `state.compare_set` and its current state revision
+affects the next preview and a fresh explicit occurrence. Previously captured
+outputs and consumed input/source observations retain their original values.
+After closing and reopening the same workspace with `open_workspace(path)`, read
+`execution_output` using the saved reference above. Replaying the unchanged
+`capture_command` returns its original receipt without evaluating again or creating
+another occurrence. Reusing its ID with different arguments fails with
+`command_conflict`; use a fresh ID for a deliberately new capture.
+
+A proposal is a detached value and retained execution evidence. Neither preview
+nor capture adopts coordinates into a host view, changes authored Runtime topology,
+or saves a presentation file. The host owns adoption and saving independently.
+
+## Adapter errors and recovery
+
+Missing required input and wrong tagged kinds/shapes are refused before execution
+admission. Public Runtime JSON validation can also refuse invalid Unicode,
+nonfinite numbers, excessive bytes or nesting before the leaf is called.
+Well-typed object requests with invalid graph/options, geometry/pins or adapter
+budgets can be locally accepted and subsequently record `status="failed"`,
+`outputs=null`. No proposal or downstream sink effect is published for that work.
+
+Adapter errors use the public error `message` as their sanitized detail:
+`Layout proposal rejected: <code>`. Geometry errors use `invalid_result` and
+preserve the payload-free `LayoutError.code` values in the rejection table above,
+including `invalid_graph`, `overlapping_pinned_nodes` and `bounds_exceeded`.
+Codec byte/depth/value excess uses `size_limit` with `byte_limit`, `depth_limit`
+or `value_limit`; node/edge excess uses `size_limit` with `graph_count_limit`.
+Other codec failures use `invalid_result` with the strict codec code, such as
+`invalid_unicode`, `non_finite_number` or `unsupported_type`. Invalid request or
+option fields receive fixed messages describing the required shape, without
+echoing payloads. Runtime budget errors retain Runtime's own sanitized messages.
+
+Correct the producer through a revision-checked state command, preview the new
+value, and explicitly submit with a fresh command ID. The earlier failed
+execution and its consumed evidence remain readable; reading its output reports
+`execution_unsuccessful`. Retrying the original ID preserves the original failure.
+
+For installed-node verification, build a wheel into a task-owned temporary wheel
+directory, install with `pip install --no-index --no-deps --target <isolated-target>
+<wheel>`, set `PYTHONPATH` to that target and run:
+
+```powershell
+python -B -m pytest tests/test_layout_node.py tests/test_layout.py tests/test_definitions.py -q -p no:cacheprovider
+```
+
+The node tests retain the actual installed candidate bytes and verify real
+SQLite records, file sentinels, current-state changes, failure recovery and
+workspace reopen/replay, alongside independent geometry and metadata oracles.

@@ -8,6 +8,9 @@ from copy import deepcopy
 import math
 from typing import Any
 
+from plaina.api import ApiError, detached, validate_record, validate_schema
+from plaina.serialization import Limits, SerializationError, decode_json, encode_json
+
 
 _Rectangle = tuple[float, float, float, float]
 
@@ -284,3 +287,76 @@ def layout_graph(
         if node["id"] not in pinned:
             node["x"], node["y"] = positions[node["id"]]
     return result
+
+
+_LAYOUT_LIMITS = Limits(max_bytes=1048576, max_depth=64, max_values=100000)
+_LAYOUT_OPTIONS = frozenset({
+    "horizontal_spacing", "vertical_spacing", "node_width", "node_height",
+    "node_dimensions", "origin", "bounds", "pinned_node_ids",
+})
+
+
+def _layout_value_type() -> dict:
+    return {"type": "object", "required": ["kind", "value"],
+            "additionalProperties": False,
+            "properties": {"kind": {"const": "json"}, "value": {"type": "object"}}}
+
+
+def layout_definition(code: dict) -> dict:
+    """Declare a pure proposal leaf using a retained copy of this module.
+
+    Runtime owns source/artifact validation, current evaluation and explicit
+    capture. A proposal never adopts coordinates or saves a presentation file.
+    """
+    code = detached(code)
+    code["entrypoint"] = "execute_layout"
+    return {
+        "ports": [
+            {"id": "run", "direction": "in", "mode": "action",
+             "cardinality": "one", "type": {"type": "null"}},
+            {"id": "request", "direction": "in", "mode": "value",
+             "cardinality": "one", "type": _layout_value_type()},
+            {"id": "value", "direction": "out", "mode": "value",
+             "cardinality": "one", "type": _layout_value_type()},
+        ],
+        "defaults": {},
+        "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
+        "execution": {"behavior": "pure", "effects": []},
+        "implementation": {"kind": "python", "code": code},
+    }
+
+
+def execute_layout(context, inputs):
+    """Validate/detach the complete request, then propose through layout_graph."""
+    if type(inputs) is not dict or set(inputs) != {"request"}:
+        raise ApiError("invalid_result", "Layout proposal requires one request input")
+    observation = inputs["request"]
+    if type(observation) is not dict or "value" not in observation:
+        raise ApiError("invalid_result", "Layout proposal requires a request observation")
+    try:
+        tagged = decode_json(encode_json(observation["value"], limits=_LAYOUT_LIMITS),
+                             limits=_LAYOUT_LIMITS)
+        validate_record("Observation", observation, "invalid_result")
+        validate_schema(_layout_value_type(), tagged, "invalid_result")
+        request = tagged["value"]
+        if set(request) != {"graph", "options"}:
+            raise ApiError("invalid_result", "Layout request requires exactly graph and options")
+        options = request["options"]
+        if type(options) is not dict or set(options) - _LAYOUT_OPTIONS:
+            raise ApiError("invalid_result", "Layout options require an object of known options")
+        graph = request["graph"]
+        if (type(graph) is not dict or type(graph.get("nodes")) is not list
+                or type(graph.get("edges")) is not list):
+            raise LayoutError("invalid_graph")
+        if len(graph["nodes"]) > 1024 or len(graph["edges"]) > 4096:
+            raise ApiError("size_limit", "Layout proposal rejected: graph_count_limit")
+        proposal = layout_graph(graph, **options)
+        result = {"kind": "json", "value": proposal}
+        encode_json(result, limits=_LAYOUT_LIMITS)
+        return {"value": result}
+    except LayoutError as error:
+        raise ApiError("invalid_result", "Layout proposal rejected: " + error.code) from None
+    except SerializationError as error:
+        code = ("size_limit" if error.code in {"byte_limit", "depth_limit", "value_limit"}
+                else "invalid_result")
+        raise ApiError(code, "Layout proposal rejected: " + error.code) from None
