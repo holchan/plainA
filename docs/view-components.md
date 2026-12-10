@@ -102,7 +102,10 @@ queueing, steering and interrupt/stop evidence belong to the host operation.
 The first action is initially selected. `text.setActions(actions)` updates the
 options, retaining selection by ID when present. This never invokes `submit`.
 
-Call `text.refresh()` after host draft-change events. It returns `false` when
+Call `text.refresh()` after host draft-change events, including synchronous
+notifications after adoption inside `editDraft`. Edit validation compares against
+the revision displayed before invoking `editDraft`, so a notification cannot
+turn a successful adoption into a failed edit. It returns `false` when
 reading fails or the editor has an unsaved failed edit or active IME composition.
 Unchanged values retain native undo, focus, selection and textarea identity.
 Changed values preserve selection offsets, clamped by the browser. Host CRLF,
@@ -116,12 +119,29 @@ Notifications must not echo older revisions back into the host. These
 synchronous draft operations are an explicit constraint; async persistence needs
 a host-owned edit buffer and visible save failures, not a fire-and-forget adapter.
 
-Failed edits stay in the textarea and disable submission. Further editing retries
-the host edit. Refresh will not overwrite that unsaved text. A receipt for an
-earlier submission remains visible alongside the draft-edit failure and cannot
-remove its recovery explanation. Only a successful edit clears that failure.
+Failed edits stay in the textarea and disable submission. Use **Retry draft edit**
+to adopt the exact current text without adding or deleting a character. The
+button supports pointer and keyboard activation, including inside a form without
+submitting it. It appears only while an edit is failed and is disabled during IME
+composition. Further editing also retries the host edit. Refresh will not
+overwrite failed unsent text, and each view retains its own failed buffer.
+
+Retry calls the same synchronous `editDraft(text)` operation as ordinary editing,
+then validates `readDraft()`. Recovery requires observation of the exact text
+with a fresh host revision. Another view's intervening host edit does not replace
+the retained buffer: explicit retry adopts that buffer through the ordinary host
+edit contract. A repeated edit failure, failed read or invalid observation keeps
+the buffer and recovery explanation, with submission still blocked. Retry does
+not rewrite the textarea or dispatch an input event; identity, selection, scroll
+and native undo history remain intact. Browser button focus rules still apply.
+
+Retry never calls `submit` or `clearDraft`. A successful retry reports **Draft edit
+recovered** and keeps any earlier submission receipt visible. Pending and unknown
+submissions remain fenced until acknowledgement or correlated reconciliation;
+their revision-checked clearing cannot discard the recovered newer draft. Host
+draft adoption is not disk persistence, saving, submission or recipient acceptance.
 The host must protect unsaved buffers before destroying views; there is no
-recovery after page loss.
+recovery after page loss. Destroying a view removes its retry listener too.
 
 ## Acceptance and reconciliation
 
@@ -213,8 +233,12 @@ tested explicitly. The static browser fixture exposes only the selected assets.
 
 The fixture recipient uses in-memory atomic draft operations and controllable receipts.
 It covers unchanged CRLF/CR/LF drafts, actual edits, terminal newline/space
-submissions and late receipts after failed edits. It also checks explicit Play,
-held options, keyboard focus, revision-checked clearing and literal output.
+submissions and late receipts after failed edits. Retry checks use real pointer
+and keyboard activation with unchanged Unicode/multiline and empty buffers,
+repeated edit/read failures, independent views, enclosing forms, selection,
+scroll and native undo. Composition lifecycle events exercise the retry fence;
+they do not establish native OS IME conformance. The suite also checks explicit
+Play, held options, keyboard focus, revision-checked clearing and literal output.
 These callbacks do not establish an installed backend's support for draft
 clearing, terminal delivery or recipient admission. Persistence, real recipient
 acceptance, native steering/stop, mobile gestures, IME behavior, assistive

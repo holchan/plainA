@@ -184,8 +184,8 @@ beforeEach(async () => {
     const { createTextView, createOutputView } = await import(${JSON.stringify(installedAssets ? './components.js' : moduleURL)});
     window.host = {
       draft: {text: 'Summarize the release notes.', revision: 'r1'},
-      revision: 1, calls: [], clears: [], receipts: [], editFails: false, clearFails: false,
-      readFails: false,
+      revision: 1, calls: [], clears: [], receipts: [], edits: [], reads: 0,
+      editFails: false, clearFails: false, readFails: false,
       edit(text) { this.draft = {text, revision: 'r' + ++this.revision}; },
     };
     window.actions = [
@@ -194,8 +194,17 @@ beforeEach(async () => {
       {id: 'steer', label: 'Steer', supported: false, reason: 'Recipient does not support steering.'},
     ];
     window.makeView = (settings = {}) => createTextView({
-      readDraft: () => { if (host.readFails) throw Error('Read failed'); return host.draft; },
-      editDraft: text => { if (host.editFails) throw Error('Edit failed'); host.edit(text); },
+      readDraft: () => {
+        host.reads++;
+        if (host.readFails) throw Error('Private read diagnostic <b>not for display</b>');
+        return host.readOverride || host.draft;
+      },
+      editDraft: text => {
+        host.edits.push(text);
+        if (host.editFails) throw Error('Private edit diagnostic <b>not for display</b>');
+        host.edit(text);
+        host.afterEdit?.();
+      },
       clearDraft: revision => {
         host.clears.push(revision);
         if (host.clearFails) throw Error('Clear failed');
@@ -215,6 +224,9 @@ beforeEach(async () => {
     window.previewNode = view.element.querySelector('pre');
     window.playNode = view.element.querySelector('button');
     window.optionNode = view.element.querySelector('[aria-label="Play options"]');
+    window.retryNode = [...view.element.querySelectorAll('button')].find(button => button.textContent === 'Retry draft edit');
+    window.inputEvents = 0;
+    editorNode.addEventListener('input', () => inputEvents++);
   })()`);
 });
 
@@ -232,7 +244,7 @@ async function click(selector) {
 }
 
 async function key(key, modifiers = 0) {
-  const codes = { Enter: 13, Tab: 9, Escape: 27, ArrowDown: 40, ArrowUp: 38, Home: 36, End: 35, a: 65, z: 90 };
+  const codes = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, ArrowDown: 40, ArrowUp: 38, Home: 36, End: 35, a: 65, z: 90 };
   await cdp.call('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key.length === 1 ? `Key${key.toUpperCase()}` : key,
     windowsVirtualKeyCode: codes[key], modifiers, ...(key === 'Enter' ? {text: '\r'} : {}) });
   await cdp.call('Input.dispatchKeyEvent', { type: 'keyUp', key, modifiers });
@@ -241,7 +253,8 @@ async function key(key, modifiers = 0) {
 async function replaceDraft(text) {
   await click('textarea');
   await key('a', process.platform === 'darwin' ? 4 : 2);
-  await cdp.call('Input.insertText', { text });
+  if (text === '') await key('Backspace');
+  else await cdp.call('Input.insertText', { text });
 }
 
 async function settle(index, result) {
@@ -570,6 +583,243 @@ for (const text of ['\n', '   ']) {
     assert.deepEqual(await cdp.evaluate('[host.calls.length, host.draft.text, host.clears]'), [2, '', ['r3']]);
   });
 }
+
+const retrySelector = '.plaina-text-view .plaina-view-toolbar button:nth-child(3)';
+
+for (const retrying of [false, true]) {
+  test(`synchronous host draft-change notifications preserve ${retrying ? 'retry recovery' : 'ordinary editing'}`, async () => {
+    const text = 'Summarize the release notes.!';
+    await cdp.evaluate(`
+      host.editFails = ${retrying};
+      host.refreshes = [];
+      host.afterEdit = () => host.refreshes.push(view.refresh());
+    `);
+    await click('textarea');
+    await key('End', process.platform === 'darwin' ? 4 : 2);
+    await cdp.call('Input.insertText', {text:'!'});
+    if (retrying) {
+      assert.deepEqual(await cdp.evaluate('[host.draft.revision, playNode.disabled, retryNode.hidden]'), ['r1', true, false]);
+      await cdp.evaluate('host.editFails = false');
+      await click(retrySelector);
+    }
+    assert.deepEqual(await cdp.evaluate(`[
+      host.draft, host.edits, host.refreshes, host.reads, host.calls.length, host.clears.length,
+      editorNode.value, editorNode === view.element.querySelector('textarea'), playNode.disabled, retryNode.hidden,
+    ]`), [{text, revision:'r2'}, Array(retrying ? 2 : 1).fill(text), [!retrying], retrying ? 2 : 3,
+      0, 0, text, true, false, true]);
+    const status = await cdp.evaluate(`view.element.querySelector('[role="status"]').textContent`);
+    if (retrying) assert.match(status, /Draft edit recovered/);
+    else assert.equal(status, '');
+    await click('.plaina-text-view .plaina-view-toolbar button');
+    assert.deepEqual(await cdp.evaluate('host.calls'), [{draft:{text, revision:'r2'}, action:'send'}]);
+    await settle(0, {status:'rejected'});
+  });
+}
+
+test('synchronous host notifications cannot validate an edit that reuses its revision', async () => {
+  await cdp.evaluate(`
+    host.refreshes = [];
+    host.edit = text => { host.draft = {text, revision:'r1'}; };
+    host.afterEdit = () => host.refreshes.push(view.refresh());
+  `);
+  await replaceDraft('Changed text without a fresh revision');
+  assert.deepEqual(await cdp.evaluate(`[
+    host.draft, host.edits, host.refreshes, host.reads, playNode.disabled, retryNode.hidden,
+    editorNode.value, view.refresh(), host.calls.length, host.clears.length,
+  ]`), [{text:'Changed text without a fresh revision', revision:'r1'}, ['Changed text without a fresh revision'],
+    [true], 3, true, false, 'Changed text without a fresh revision', false, 0, 0]);
+  assert.match(await cdp.evaluate(`view.element.querySelector('[role="status"]').textContent`), /Draft edit failed.*Retry draft edit/);
+});
+
+for (const activation of ['pointer', 'keyboard']) {
+  for (const text of ['Revisão café 📝\n第二行\n', '']) {
+    test(`${activation} retries the unchanged ${text === '' ? 'empty' : 'Unicode multiline'} failed buffer without form submission`, async () => {
+      assert.deepEqual(await cdp.evaluate('[retryNode.type, retryNode.hidden, retryNode.disabled]'), ['button', true, true]);
+      await cdp.evaluate(`
+        window.formSubmissions = 0;
+        const form = document.createElement('form');
+        form.addEventListener('submit', event => { event.preventDefault(); formSubmissions++; });
+        document.querySelector('main').append(form); form.append(view.element);
+        host.editFails = true;
+      `);
+      await replaceDraft(text);
+      const inputEvents = await cdp.evaluate('inputEvents');
+      assert.ok(inputEvents > 0, 'Real browser input reached the textarea.');
+      assert.deepEqual(await cdp.evaluate('[host.edits, host.reads, host.draft.revision, playNode.disabled, retryNode.hidden]'),
+        [Array(inputEvents).fill(text), 1, 'r1', true, false]);
+      await cdp.evaluate('host.editFails = false');
+      if (activation === 'pointer') await click(retrySelector);
+      else {
+        // Play is disabled: normal Tab visits Preview, options, then Retry.
+        await key('Tab'); await key('Tab'); await key('Tab');
+        assert.equal(await cdp.evaluate('document.activeElement === retryNode'), true);
+        await key('Enter');
+      }
+      assert.deepEqual(await cdp.evaluate(`[
+        host.draft, host.edits, host.reads, host.calls.length, host.clears.length,
+        editorNode.value, editorNode === view.element.querySelector('textarea'),
+        playNode.disabled, retryNode.hidden, formSubmissions, inputEvents,
+      ]`), [{text, revision:'r2'}, Array(inputEvents + 1).fill(text), 2, 0, 0, text, true, false, true, 0, inputEvents]);
+      assert.match(await cdp.evaluate(`view.element.querySelector('[role="status"]').textContent`), /Draft edit recovered/);
+      await click('.plaina-text-view .plaina-view-toolbar button');
+      if (text === '') {
+        assert.deepEqual(await cdp.evaluate('[host.calls.length, host.clears.length, formSubmissions]'), [0, 0, 0]);
+      } else {
+        assert.deepEqual(await cdp.evaluate('host.calls'), [{draft:{text, revision:'r2'}, action:'send'}]);
+        await settle(0, {status:'rejected'});
+      }
+    });
+  }
+}
+
+test('retry retains failed text across repeated edit errors, failed observation and invalid host adoption', async () => {
+  const text = 'Unchanged café 📝\nKeep this exact line.\n';
+  await cdp.evaluate('host.editFails = true');
+  await replaceDraft(text);
+  const inputEvents = await cdp.evaluate('inputEvents');
+  await click(retrySelector);
+  assert.deepEqual(await cdp.evaluate('[host.edits, host.reads, host.draft.revision]'), [Array(inputEvents + 1).fill(text), 1, 'r1']);
+  const failures = [
+    'host.readFails = true',
+    `host.readFails = false; host.readOverride = {text:'Different text', revision:'other'}`,
+    `host.readOverride = {text:editorNode.value, revision:''}`,
+    `host.readOverride = {text:editorNode.value, revision:'r1'}`,
+  ];
+  await cdp.evaluate('host.editFails = false');
+  for (const failure of failures) {
+    await cdp.evaluate(failure);
+    await click(retrySelector);
+    assert.deepEqual(await cdp.evaluate(`[editorNode.value, host.draft.text, playNode.disabled,
+      retryNode.hidden, view.refresh(), host.calls.length, host.clears.length]`), [text, text, true, false, false, 0, 0]);
+    const status = await cdp.evaluate(`view.element.querySelector('[role="status"]').textContent`);
+    assert.match(status, /Draft edit failed.*Retry draft edit/);
+    assert.doesNotMatch(status, /Private|diagnostic|<b>|recovered/);
+    await click('.plaina-view-toolbar button');
+    assert.equal(await cdp.evaluate('host.calls.length'), 0);
+  }
+  await cdp.evaluate('host.readOverride = null');
+  await click(retrySelector);
+  assert.deepEqual(await cdp.evaluate('[host.draft, host.edits, host.reads, playNode.disabled, host.calls.length, host.clears.length]'),
+    [{text, revision:'r6'}, Array(inputEvents + 6).fill(text), 6, false, 0, 0]);
+});
+
+test('retry preserves textarea identity, selection, scroll and the native undo history', async () => {
+  const text = Array.from({length:60}, (_, i) => `Review café 📝 line ${i}: ${'detail '.repeat(40)}`).join('\n');
+  await cdp.evaluate(`host.editFails = true; editorNode.wrap = 'off';`);
+  await replaceDraft(text);
+  const inputEvents = await cdp.evaluate('inputEvents');
+  await cdp.evaluate(`editorNode.setSelectionRange(7, 14, 'backward'); editorNode.scrollTop = 180; editorNode.scrollLeft = 40;
+    window.beforeRetry = [editorNode.selectionStart, editorNode.selectionEnd, editorNode.selectionDirection, editorNode.scrollTop, editorNode.scrollLeft];
+    host.editFails = false;`);
+  const beforeRetry = await cdp.evaluate('beforeRetry');
+  assert.deepEqual(beforeRetry, [7, 14, 'backward', 180, 40]);
+  await click(retrySelector);
+  assert.deepEqual(await cdp.evaluate(`[editorNode.selectionStart, editorNode.selectionEnd, editorNode.selectionDirection,
+    editorNode.scrollTop, editorNode.scrollLeft]`), beforeRetry);
+  assert.deepEqual(await cdp.evaluate('[editorNode === view.element.querySelector("textarea"), editorNode.value, inputEvents, host.edits.length, host.draft.revision]'),
+    [true, text, inputEvents, inputEvents + 1, 'r2']);
+  assert.equal(await cdp.evaluate(`host.edits.every(text => text === ${JSON.stringify(text)})`), true);
+  // Browser buttons can take focus. Returning to the unchanged textarea retains native Undo.
+  await cdp.evaluate('editorNode.focus()');
+  await key('z', process.platform === 'darwin' ? 4 : 2);
+  assert.deepEqual(await cdp.evaluate('[editorNode.value, host.draft, inputEvents, host.calls.length, host.clears.length]'),
+    ['Summarize the release notes.', {text:'Summarize the release notes.', revision:'r3'}, inputEvents + 1, 0, 0]);
+});
+
+test('IME composition disables retry without overwriting the failed buffer', async () => {
+  await cdp.evaluate('host.editFails = true');
+  await replaceDraft('編集中 📝\n');
+  const inputEvents = await cdp.evaluate('inputEvents');
+  // Lifecycle events exercise the fence; this does not claim native OS IME conformance.
+  await cdp.evaluate(`host.editFails = false; editorNode.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));`);
+  assert.deepEqual(await cdp.evaluate('[retryNode.disabled, playNode.disabled, view.refresh()]'), [true, true, false]);
+  await click(retrySelector);
+  assert.deepEqual(await cdp.evaluate('[host.edits.length, host.draft.revision]'), [inputEvents, 'r1']);
+  await cdp.evaluate(`editorNode.dispatchEvent(new CompositionEvent('compositionend', {bubbles:true}));`);
+  assert.equal(await cdp.evaluate('retryNode.disabled'), false);
+  await click(retrySelector);
+  assert.deepEqual(await cdp.evaluate('[host.draft, host.calls.length, host.clears.length]'), [{text:'編集中 📝\n', revision:'r2'}, 0, 0]);
+});
+
+for (const timing of ['before retry', 'after retry']) {
+  test(`earlier acceptance ${timing} preserves the newer exact retry and its distinct receipt`, async () => {
+    await click('.plaina-view-toolbar button');
+    await cdp.evaluate('host.editFails = true');
+    await replaceDraft('Newer unsent café 📝\n');
+    const inputEvents = await cdp.evaluate('inputEvents');
+    if (timing === 'before retry') await settle(0, {status:'accepted'});
+    await cdp.evaluate('host.editFails = false');
+    const clearsBefore = await cdp.evaluate('host.clears');
+    await click(retrySelector);
+    assert.deepEqual(await cdp.evaluate('[host.draft, editorNode.value, host.calls.length, host.clears, playNode.disabled]'),
+      [{text:'Newer unsent café 📝\n', revision:timing === 'before retry' ? 'r3' : 'r2'},
+        'Newer unsent café 📝\n', 1, clearsBefore, timing === 'after retry']);
+    if (timing === 'after retry') {
+      assert.match(await cdp.evaluate(`view.element.querySelector('[role="status"]').textContent`), /Draft edit recovered.*Awaiting acceptance/);
+      await click('.plaina-view-toolbar button');
+      assert.equal(await cdp.evaluate('host.calls.length'), 1, 'Successful retry does not release pending submission.');
+      await settle(0, {status:'accepted'});
+    }
+    assert.deepEqual(await cdp.evaluate('[host.draft.text, editorNode.value, host.clears, playNode.disabled, host.edits]'),
+      ['Newer unsent café 📝\n', 'Newer unsent café 📝\n', ['r1'], false, Array(inputEvents + 1).fill('Newer unsent café 📝\n')]);
+    const status = await cdp.evaluate(`view.element.querySelector('[role="status"]').textContent`);
+    assert.match(status, /Accepted/);
+    if (timing === 'before retry') assert.match(status, /Draft edit recovered.*Accepted/);
+    assert.doesNotMatch(status, /Draft edit failed/);
+  });
+}
+
+test('successful draft retry leaves an unknown submission fenced until correlated reconciliation', async () => {
+  await click('.plaina-view-toolbar button');
+  await cdp.evaluate('host.editFails = true');
+  await replaceDraft('Retain this follow-up\n');
+  await settle(0, {status:'unknown'});
+  await cdp.evaluate('host.editFails = false');
+  await click(retrySelector);
+  assert.deepEqual(await cdp.evaluate('[host.draft, playNode.disabled, host.calls.length, host.clears.length]'),
+    [{text:'Retain this follow-up\n', revision:'r2'}, true, 1, 0]);
+  assert.match(await cdp.evaluate(`view.element.querySelector('[role="status"]').textContent`), /Draft edit recovered.*Submission outcome unknown/);
+  await click('.plaina-view-toolbar button');
+  assert.equal(await cdp.evaluate(`view.resolveSubmission({...host.calls[0]}, {status:'accepted'})`), false);
+  assert.equal(await cdp.evaluate('playNode.disabled'), true);
+  assert.equal(await cdp.evaluate(`view.resolveSubmission(host.calls[0], {status:'accepted'})`), true);
+  assert.deepEqual(await cdp.evaluate('[host.draft, editorNode.value, host.calls.length, host.clears, playNode.disabled]'),
+    [{text:'Retain this follow-up\n', revision:'r2'}, 'Retain this follow-up\n', 1, ['r1'], false]);
+  assert.match(await cdp.evaluate(`view.element.querySelector('[role="status"]').textContent`), /Accepted.*newer draft was kept/);
+});
+
+test('two views retain independent failed buffers and retry explicitly adopts over a changed host draft', async () => {
+  await cdp.evaluate(`window.other = makeView(); other.element.id = 'other'; document.querySelector('main').append(other.element);
+    window.otherEditor = other.element.querySelector('textarea'); host.editFails = true;`);
+  await replaceDraft('First failed buffer 📝\n');
+  await click('#other textarea');
+  await key('a', process.platform === 'darwin' ? 4 : 2);
+  await cdp.call('Input.insertText', {text:'Second failed buffer 📝\n'});
+  const failedEdits = await cdp.evaluate('host.edits');
+  assert.ok(failedEdits.includes('First failed buffer 📝\n'));
+  assert.ok(failedEdits.includes('Second failed buffer 📝\n'));
+  await cdp.evaluate(`host.edit('External host change'); host.editFails = false;`);
+  assert.deepEqual(await cdp.evaluate('[view.refresh(), other.refresh(), editorNode.value, otherEditor.value]'),
+    [false, false, 'First failed buffer 📝\n', 'Second failed buffer 📝\n']);
+  await click(retrySelector);
+  assert.deepEqual(await cdp.evaluate('[host.draft, otherEditor.value, other.refresh()]'),
+    [{text:'First failed buffer 📝\n', revision:'r3'}, 'Second failed buffer 📝\n', false]);
+  await click('#other .plaina-view-toolbar button:nth-child(3)');
+  assert.deepEqual(await cdp.evaluate('[host.draft, editorNode.value, otherEditor.value, host.edits, host.calls.length, host.clears.length]'),
+    [{text:'Second failed buffer 📝\n', revision:'r4'}, 'First failed buffer 📝\n', 'Second failed buffer 📝\n',
+      [...failedEdits, 'First failed buffer 📝\n', 'Second failed buffer 📝\n'], 0, 0]);
+  // The ordinary current-draft review fence still applies to the superseded view.
+  await click('.plaina-view-toolbar button');
+  assert.deepEqual(await cdp.evaluate('[host.calls.length, editorNode.value]'), [0, 'Second failed buffer 📝\n']);
+});
+
+test('destroy removes retry interaction even when the detached enabled button is retained', async () => {
+  await cdp.evaluate('host.editFails = true');
+  await replaceDraft('Keep detached failed text');
+  await cdp.evaluate('host.editFails = false; view.destroy(); retryNode.click();');
+  assert.deepEqual(await cdp.evaluate('[retryNode.isConnected, retryNode.disabled, host.edits, host.reads, host.calls.length, host.clears.length, host.draft.revision]'),
+    [false, false, ['Keep detached failed text'], 1, 0, 0, 'r1']);
+});
 
 for (const mode of ['accepted', 'kept', 'clear failure', 'rejected', 'unknown']) {
   test(`older ${mode} receipt preserves a newer unsaved edit and its actionable failure`, async () => {
