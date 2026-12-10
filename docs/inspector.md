@@ -10,6 +10,10 @@ Editing is a local draft. **Apply changes** emits one valid node proposal throug
 `onChange`; it does not execute the node or establish that anything was saved.
 The caller accepts the proposal and supplies the resulting state with `setState`.
 A thrown synchronous callback error retains the draft and shows a retry message.
+Retry **Apply changes** to propose the retained draft again, or choose **Reset
+draft** to discard both editors' unsent changes and clear errors and proposal
+status. Reset restores the latest accepted label and inputs, even after invalid
+JSON or a failed Apply. It emits no callback and does not save or execute work.
 
 ## Mounting
 
@@ -60,6 +64,14 @@ When an accepted field changes externally, only that field's draft is replaced.
 An echoed inputs proposal preserves matching JSON formatting and cursor. Textareas
 use the browser's native LF newline representation.
 
+**Reset draft** explicitly replaces both drafts from the current accepted node,
+including after same-ID `setState` notifications that preserved an unsent draft.
+Inputs return to indented JSON rather than retaining draft formatting. Reset does
+not accept the last proposal: only mounting and valid `setState` calls establish
+accepted state. If Apply synchronously calls `setState` to echo or override a
+proposal, reset uses that resulting state. Later proposals retain the latest host
+metadata. Invalid `setState` calls leave accepted state and drafts intact.
+
 Switching IDs replaces both drafts. Clearing selection hides the controls, clears
 drafts and shows “Select a node to edit its properties.” There is no per-node draft
 cache; the host must protect unsent drafts before switching selection or teardown
@@ -67,7 +79,9 @@ if it needs recovery. `setState` never emits a change callback.
 
 All user strings are literal text or textarea values. Labels are associated with
 their controls; parse errors have an alert role, an editor description and
-`aria-invalid`. Tab reaches the Apply button and Enter activates it. No run
+`aria-invalid`. Tab reaches Apply, then Reset draft; Enter activates either button.
+Reset uses `type="button"` and cannot submit the inspector or an enclosing form.
+It is disabled and hidden with the other controls when no node is selected. No run
 callback, implicit fetch, persistence, model request or global instance is used.
 The callback's return value is ignored; asynchronous persistence and visible save
 results belong to the host. The editor does not validate definition-specific input
@@ -90,6 +104,7 @@ directory to exercise installed assets; missing files fail without source fallba
 
 Checks cover valid proposals, invalid JSON and overflowing numbers, caller
 immutability, unchanged and echoed update stability, changed selection and empty
-selection, literal malicious text, separate instances, teardown and callback
-failure. Host selection wiring, durable workspace writes, definition validation,
+selection, reset after invalid edits, host updates and callback failure, literal
+malicious text, separate instances and detached-control teardown. Host selection
+wiring, durable workspace writes, definition validation,
 assistive technology and IME interaction need application-level verification.

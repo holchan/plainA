@@ -85,9 +85,11 @@ export function mountInspector({ container, state, onChange }) {
   inputs.setAttribute('aria-describedby', error.id);
   const apply = element('button', 'Apply changes');
   apply.type = 'submit';
+  const reset = element('button', 'Reset draft');
+  reset.type = 'button';
   const status = element('p', '');
   status.setAttribute('role', 'status');
-  form.append(labelField, inputsField, error, apply, status);
+  form.append(labelField, inputsField, error, apply, reset, status);
   root.append(element('h2', 'Node properties'), empty, form);
   const events = new document.defaultView.AbortController();
 
@@ -108,6 +110,7 @@ export function mountInspector({ container, state, onChange }) {
     const node = current.node;
     empty.hidden = node !== null;
     form.hidden = node === null;
+    reset.disabled = node === null;
     if (!node) {
       label.value = '';
       inputs.value = '';
@@ -144,6 +147,13 @@ export function mountInspector({ container, state, onChange }) {
     } catch {
       status.textContent = 'Could not apply changes. Your draft is retained; try again.';
     }
+  }, { signal: events.signal });
+  reset.addEventListener('click', () => {
+    if (destroyed || !current.node) return;
+    label.value = current.node.label;
+    inputs.value = JSON.stringify(current.node.inputs, null, 2);
+    validateInputs();
+    status.textContent = '';
   }, { signal: events.signal });
   inputs.addEventListener('input', () => {
     status.textContent = '';
