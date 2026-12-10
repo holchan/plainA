@@ -684,29 +684,30 @@ class Scheduler:
         snapshot = getattr(self._queue, "snapshot", None)
         if callable(snapshot):
             sources.append(snapshot(status="unknown"))
-        with self._condition:
-            seen = 0
-            seen_ids: set[str] = set()
-            for source in sources:
-                for row in source:
-                    if not isinstance(row, dict):
-                        raise SchedulerError("queue recovery returned a malformed item")
-                    item_id = row.get("id")
-                    if not isinstance(item_id, str) or not item_id:
-                        raise SchedulerError("queue recovery returned an item without an ID")
-                    if item_id not in seen_ids:
-                        seen_ids.add(item_id)
-                        seen += 1
-                        if seen > self._max_history:
-                            raise SchedulerCapacityError("Recovered scheduler history exceeds max_history")
-                    prior = self._records.get(item_id)
-                    if prior is None:
-                        self._record_locked(Observation(item_id, "unknown", item=deepcopy(row),
-                                                        error=SchedulerError("durable work needs reconciliation")))
-                    elif prior.status not in _TERMINAL:
-                        self._records[item_id] = replace(prior, status="unknown", item=deepcopy(row))
-            return tuple(self._detached(self._records[item_id]) for item_id in self._records
-                         if self._records[item_id].status == "unknown")
+        # The caller holds the lifecycle lock. Keep all merges private until
+        # every source has been consumed, validated and detached successfully.
+        staged = self._records.copy()
+        for source in sources:
+            for row in source:
+                if not isinstance(row, dict):
+                    raise SchedulerError("queue recovery returned a malformed item")
+                item_id = row.get("id")
+                if not isinstance(item_id, str) or not item_id:
+                    raise SchedulerError("queue recovery returned an item without an ID")
+                prior = staged.get(item_id)
+                if prior is None:
+                    staged[item_id] = Observation(item_id, "unknown", item=deepcopy(row),
+                        error=SchedulerError("durable work needs reconciliation"))
+                elif prior.status not in _TERMINAL:
+                    staged[item_id] = replace(prior, status="unknown", item=deepcopy(row))
+        # Count retained identities, including observations absent from these
+        # sources. Ordered keys deduplicate overlap without moving prior records.
+        if len(staged) > self._max_history:
+            raise SchedulerCapacityError("Recovered scheduler history exceeds max_history")
+        recovered = tuple(self._detached(observation) for observation in staged.values()
+                          if observation.status == "unknown")
+        self._records = staged
+        return recovered
 
     def reconcile(self, item_id: str, *, outcome: str, evidence: Any = None) -> Observation:
         """Apply an explicit durable reconciliation and update local state."""
