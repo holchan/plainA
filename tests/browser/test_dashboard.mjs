@@ -239,6 +239,247 @@ async function selectOption(name, text, scope) {
 const visibleIds = (scope = 'document') => cdp.evaluate(`Array.from(${scope}.querySelectorAll('tbody tr:not([hidden])'), row => row.dataset.executionId)`);
 const cells = id => cdp.evaluate(`Array.from(document.querySelector('[data-execution-id="${id}"]').cells, cell => cell.textContent)`);
 
+// Authored independently of the filter: execution outcome and receipt deliberately disagree
+// with dispatch, and searchable text contains observations belonging to other rows.
+const dispatchSnapshot = { executions: [
+  {id:'cut', label:'Report export', status:'interrupted', receipt:{disposition:'accepted'}, dispatch:'unknown'},
+  {id:'seen', label:'Report export', status:'interrupted', receipt:{disposition:'accepted'}, dispatch:'observed'},
+  {id:'success-unknown', label:'Report summary', status:'succeeded', receipt:{disposition:'accepted'}, dispatch:'unknown'},
+  {id:'pending', status:'accepted', receipt:{disposition:'accepted'}, dispatch:'not_dispatched'},
+  {id:'misleading-unknown', label:'unknown observed', status:'running', receipt:{disposition:'unknown'}, dispatch:'observed'},
+  {id:'misleading-observed', label:'observed unknown', status:'failed', receipt:{disposition:'observed'}, dispatch:'not_dispatched'},
+  {id:'variant-unknown', label:'Report import', status:' InTeRrUpTeD ', receipt:{disposition:' accepted '}, dispatch:' UnKnOwN '},
+  {id:'variant-observed', status:'succeeded', dispatch:' ObSeRvEd '},
+  {id:'variant-not', status:'queued', dispatch:' NOT_DISPATCHED '},
+  {id:'missing', status:'unknown'},
+  {id:'null', status:'failed', receipt:null, dispatch:null},
+  {id:'number', status:'accepted', dispatch:7},
+  {id:'object', status:'running', dispatch:{value:'observed'}},
+  {id:'array', status:'interrupted', dispatch:['observed']},
+  {id:'empty', status:'succeeded', dispatch:''},
+  {id:'blank', status:'failed', dispatch:' \t '},
+  {id:'unicode', status:'interrupted', dispatch:' 审核⚙️ '},
+  {id:'unicode-variant', status:'accepted', dispatch:'审核⚙️'},
+  {id:'literal-all', status:'completed', dispatch:' ALL '},
+  {id:'prefixed', status:'unknown', dispatch:'dispatch:unknown'},
+] };
+
+test('isolates exact dispatch independently of status, receipts and searchable text', async () => {
+  await cdp.evaluate(`dashboard.setState(${JSON.stringify(dispatchSnapshot)})`);
+  assert.deepEqual(await visibleIds(), [
+    'cut','seen','success-unknown','pending','misleading-unknown','misleading-observed',
+    'variant-unknown','variant-observed','variant-not','missing','null','number','object',
+    'array','empty','blank','unicode','unicode-variant','literal-all','prefixed',
+  ]);
+  assert.deepEqual(await cdp.evaluate(`Array.from((${control('Exact dispatch observation')}).options, option => option.textContent)`), [
+    'All dispatch observations','all','dispatch:unknown','not_dispatched','observed','Unknown','审核⚙️',
+  ]);
+  assert.equal(await cdp.evaluate(`(${control('Exact dispatch observation')}).selectedOptions[0].textContent`), 'All dispatch observations');
+  assert.equal(await cdp.evaluate(`(() => {
+    const values = Array.from((${control('Exact dispatch observation')}).options, option => option.value);
+    return new Set(values).size === values.length;
+  })()`), true);
+  const allValue = await cdp.evaluate(`(${control('Exact dispatch observation')}).value`);
+  await search('unknown');
+  assert.deepEqual(await visibleIds(), ['success-unknown','misleading-unknown','misleading-observed','variant-unknown','missing','prefixed']);
+  await click('button');
+  await selectOption('Execution status', 'Finished');
+  assert.deepEqual(await visibleIds(), [
+    'cut','seen','success-unknown','misleading-observed','variant-unknown','variant-observed',
+    'null','array','empty','blank','unicode','literal-all',
+  ]);
+  await click('button');
+  await selectOption('Exact dispatch observation', 'Unknown');
+  assert.deepEqual(await visibleIds(), ['cut','success-unknown','variant-unknown','missing','null','number','object','array','empty','blank']);
+  assert.deepEqual((await cells('cut')).slice(1, 4), ['interrupted','accepted','unknown']);
+  assert.deepEqual((await cells('success-unknown')).slice(1, 4), ['succeeded','accepted','unknown']);
+  assert.deepEqual((await cells('variant-unknown')).slice(1, 4), [' InTeRrUpTeD ',' accepted ',' UnKnOwN ']);
+  assert.deepEqual((await cells('null')).slice(1, 4), ['failed','No receipt recorded','Unknown']);
+  for (const id of ['missing','number','object','array','empty']) assert.equal((await cells(id))[3], 'Unknown', id);
+  assert.equal((await cells('blank'))[3], ' \t ', 'Whitespace-only display remains verbatim even though the exact observation is Unknown.');
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('dd'), cell => cell.textContent)`), ['20','4','2','12','2']);
+  assert.equal(await cdp.evaluate(`document.querySelector('[role=status]').textContent`), 'Showing 10 of 20 executions');
+  await selectOption('Execution status', 'Finished');
+  assert.deepEqual(await visibleIds(), ['cut','success-unknown','variant-unknown','null','array','empty','blank']);
+  await selectOption('Exact execution status', 'interrupted');
+  assert.deepEqual(await visibleIds(), ['cut','variant-unknown','array']);
+  await search('REPORT');
+  assert.deepEqual(await visibleIds(), ['cut','variant-unknown']);
+  await search('IMPORT');
+  assert.deepEqual(await visibleIds(), ['variant-unknown']);
+  assert.equal(await cdp.evaluate(`document.querySelector('[role=status]').textContent`), 'Showing 1 of 20 executions');
+  // Options must still come from the whole snapshot despite three other active filters.
+  await selectOption('Exact dispatch observation', 'observed');
+  assert.deepEqual(await visibleIds(), []);
+  assert.equal(await cdp.evaluate(`document.querySelector('[role=status]').textContent`), 'Showing 0 of 20 executions');
+  assert.equal(await cdp.evaluate(`document.querySelector('.plaina-dashboard > p:last-child').textContent`), 'No executions match the filters.');
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('dd'), cell => cell.textContent)`), ['20','4','2','12','2']);
+  await click('button');
+  assert.deepEqual(await cdp.evaluate(`[
+    document.activeElement === (${control('Search executions')}), (${control('Search executions')}).value,
+    (${control('Execution status')}).value, (${control('Exact execution status')}).selectedOptions[0].textContent,
+    (${control('Exact dispatch observation')}).selectedOptions[0].textContent,
+  ]`), [true,'','all','All execution statuses','All dispatch observations']);
+  await selectOption('Exact dispatch observation', 'observed');
+  assert.deepEqual(await visibleIds(), ['seen','misleading-unknown','variant-observed']);
+  assert.deepEqual((await cells('seen')).slice(1, 4), ['interrupted','accepted','observed']);
+  assert.equal((await cells('variant-observed'))[3], ' ObSeRvEd ');
+  await search('unknown');
+  assert.deepEqual(await visibleIds(), ['misleading-unknown']);
+  await search('');
+  await selectOption('Exact dispatch observation', 'not_dispatched');
+  assert.deepEqual(await visibleIds(), ['pending','misleading-observed','variant-not']);
+  assert.deepEqual((await cells('pending')).slice(1, 4), ['accepted','accepted','not_dispatched']);
+  assert.equal((await cells('variant-not'))[3], ' NOT_DISPATCHED ');
+  await selectOption('Exact dispatch observation', '审核⚙️');
+  assert.deepEqual(await visibleIds(), ['unicode','unicode-variant']);
+  assert.equal((await cells('unicode'))[3], ' 审核⚙️ ');
+  await selectOption('Exact dispatch observation', 'all');
+  assert.deepEqual(await visibleIds(), ['literal-all']);
+  assert.notEqual(await cdp.evaluate(`(${control('Exact dispatch observation')}).value`), allValue);
+  assert.equal((await cells('literal-all'))[3], ' ALL ');
+  await selectOption('Exact dispatch observation', 'dispatch:unknown');
+  assert.deepEqual(await visibleIds(), ['prefixed']);
+  await selectOption('Exact dispatch observation', 'All dispatch observations');
+  assert.equal(await cdp.evaluate(`document.querySelector('[role=status]').textContent`), 'Showing 20 of 20 executions');
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+});
+
+test('retains dispatch selection, controls, rows and real scroll through detached snapshot replacements', async () => {
+  await cdp.evaluate(`window.freezeDispatch = state => {
+    for (const row of state.executions) {
+      if (row.receipt) Object.freeze(row.receipt);
+      Object.freeze(row);
+    }
+    Object.freeze(state.executions); return Object.freeze(state);
+  };
+  window.original = freezeDispatch({executions:Array.from({length:36}, (_, index) => ({
+    id:'row'+index, status:' InTeRrUpTeD ', receipt:{disposition:'accepted'}, dispatch:' UnKnOwN ',
+  }))});
+  window.originalJSON = JSON.stringify(original); dashboard.setState(original);`);
+  await search('ROW');
+  await selectOption('Execution status', 'Finished');
+  await selectOption('Exact execution status', 'interrupted');
+  await selectOption('Exact dispatch observation', 'Unknown');
+  await cdp.evaluate(`window.savedDispatch = ${control('Exact dispatch observation')};
+    window.savedExact = ${control('Exact execution status')};
+    window.savedSearch = ${control('Search executions')};
+    window.savedGroup = ${control('Execution status')};
+    window.savedSelection = savedDispatch.value;
+    window.savedRow = document.querySelector('[data-execution-id=row15]');
+    window.scrollBox = document.querySelector('.plaina-dashboard-table');
+    scrollBox.querySelector('table').style.minWidth = '1400px';
+    scrollBox.scrollTop = 700; scrollBox.scrollLeft = 150;
+    window.savedTop = scrollBox.scrollTop; window.savedLeft = scrollBox.scrollLeft;
+    window.reordered = freezeDispatch({executions:[...original.executions].reverse().map(row =>
+      row.id === 'row15' ? {...row,receipt:{disposition:'rejected'},dispatch:'unknown'} : row)});
+    window.reorderedJSON = JSON.stringify(reordered); dashboard.setState(reordered);`);
+  assert.deepEqual(await visibleIds(), [
+    'row35','row34','row33','row32','row31','row30','row29','row28','row27','row26','row25','row24',
+    'row23','row22','row21','row20','row19','row18','row17','row16','row15','row14','row13','row12',
+    'row11','row10','row9','row8','row7','row6','row5','row4','row3','row2','row1','row0',
+  ]);
+  assert.deepEqual(await cdp.evaluate(`[
+    savedDispatch === (${control('Exact dispatch observation')}), savedDispatch === document.activeElement,
+    savedDispatch.value === savedSelection, savedExact === (${control('Exact execution status')}),
+    savedSearch === (${control('Search executions')}), savedGroup === (${control('Execution status')}),
+    savedExact.selectedOptions[0].textContent, savedSearch.value, savedGroup.value,
+    savedRow === document.querySelector('[data-execution-id=row15]'),
+    scrollBox.scrollTop === savedTop, savedTop > 0, scrollBox.scrollHeight > scrollBox.clientHeight,
+    scrollBox.scrollLeft === savedLeft, savedLeft > 0, scrollBox.scrollWidth > scrollBox.clientWidth,
+  ]`), [true,true,true,true,true,true,'interrupted','ROW','finished',true,true,true,true,true,true,true]);
+  assert.deepEqual((await cells('row15')).slice(1, 4), [' InTeRrUpTeD ','rejected','unknown']);
+  await cdp.evaluate(`window.absent = freezeDispatch({executions:[{
+    id:'row15',status:'interrupted',receipt:{disposition:'unknown'},dispatch:'observed',
+  }]}); window.absentJSON = JSON.stringify(absent); dashboard.setState(absent);`);
+  assert.deepEqual(await visibleIds(), []);
+  assert.deepEqual(await cdp.evaluate(`[
+    savedDispatch.value === savedSelection, savedDispatch === document.activeElement,
+    savedRow === document.querySelector('[data-execution-id=row15]'),
+    document.querySelector('[role=status]').textContent,
+    document.querySelector('.plaina-dashboard > p:last-child').textContent,
+    ...Array.from(savedDispatch.options, option => option.textContent),
+  ]`), [true,true,true,'Showing 0 of 1 executions','No executions match the filters.',
+    'All dispatch observations','observed','Unknown']);
+  await cdp.evaluate(`window.savedOptions = savedDispatch.innerHTML;
+    window.savedStatusOptions = savedExact.innerHTML;
+    window.invalid = freezeDispatch({executions:[
+      {id:'row15',status:'poison',dispatch:'poison'}, {id:'row15',status:'all',dispatch:'all'},
+    ]}); window.invalidJSON = JSON.stringify(invalid);`);
+  assert.equal(await cdp.evaluate(`(() => {
+    try { dashboard.setState(invalid); return false; } catch (error) { return error instanceof TypeError; }
+  })()`), true);
+  assert.deepEqual(await cdp.evaluate(`[
+    savedOptions === savedDispatch.innerHTML, savedStatusOptions === savedExact.innerHTML,
+    savedDispatch.value === savedSelection, savedDispatch === document.activeElement,
+    savedRow === document.querySelector('[data-execution-id=row15]'),
+    ...Array.from(savedRow.cells).slice(1,4).map(cell => cell.textContent),
+    savedExact.selectedOptions[0].textContent, savedSearch.value, savedGroup.value,
+  ]`), [true,true,true,true,true,'interrupted','unknown','observed','interrupted','ROW','finished']);
+  await selectOption('Exact dispatch observation', 'observed');
+  assert.deepEqual(await visibleIds(), ['row15'], 'Accepted rows and options remain usable after refusal.');
+  await selectOption('Exact dispatch observation', 'Unknown');
+  await cdp.evaluate('dashboard.setState({executions:[]})');
+  assert.deepEqual(await visibleIds(), []);
+  assert.equal(await cdp.evaluate(`document.querySelector('.plaina-dashboard > p:last-child').textContent`), 'No executions yet.');
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('dd'), cell => cell.textContent)`), ['0','0','0','0','0']);
+  assert.equal(await cdp.evaluate('savedDispatch.value === savedSelection'), true);
+  await cdp.evaluate('dashboard.setState(original)');
+  assert.deepEqual(await visibleIds(), [
+    'row0','row1','row2','row3','row4','row5','row6','row7','row8','row9','row10','row11',
+    'row12','row13','row14','row15','row16','row17','row18','row19','row20','row21','row22','row23',
+    'row24','row25','row26','row27','row28','row29','row30','row31','row32','row33','row34','row35',
+  ]);
+  assert.deepEqual(await cdp.evaluate(`[
+    savedDispatch.value === savedSelection, savedDispatch === document.activeElement,
+    JSON.stringify(original) === originalJSON, JSON.stringify(reordered) === reorderedJSON,
+    JSON.stringify(absent) === absentJSON, JSON.stringify(invalid) === invalidJSON,
+    savedExact.selectedOptions[0].textContent, savedSearch.value, savedGroup.value,
+  ]`), [true,true,true,true,true,true,'interrupted','ROW','finished']);
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+});
+
+test('keeps dispatch filters local to each mount and recovers with pointer and Tab keyboard Clear', async () => {
+  await cdp.evaluate(`dashboard.setState(${JSON.stringify(dispatchSnapshot)});
+    window.firstRoot = document.querySelector('.plaina-dashboard');
+    window.otherContainer = document.createElement('div'); document.querySelector('main').append(otherContainer);
+    window.other = makeDashboard(otherContainer, ${JSON.stringify(dispatchSnapshot)});`);
+  await selectOption('Exact dispatch observation', 'Unknown', 'firstRoot');
+  await selectOption('Execution status', 'Finished', 'firstRoot');
+  await selectOption('Exact execution status', 'interrupted', 'firstRoot');
+  await search('IMPORT');
+  await selectOption('Exact dispatch observation', 'observed', 'otherContainer');
+  assert.deepEqual(await visibleIds('firstRoot'), ['variant-unknown']);
+  assert.deepEqual(await visibleIds('otherContainer'), ['seen','misleading-unknown','variant-observed']);
+  await click('button');
+  assert.equal(await cdp.evaluate(`document.activeElement === (${control('Search executions', 'firstRoot')})`), true);
+  assert.equal(await cdp.evaluate(`(${control('Exact dispatch observation', 'firstRoot')}).selectedOptions[0].textContent`), 'All dispatch observations');
+  assert.deepEqual(await visibleIds('otherContainer'), ['seen','misleading-unknown','variant-observed']);
+  await selectOption('Exact dispatch observation', 'all', 'firstRoot');
+  assert.deepEqual(await visibleIds('firstRoot'), ['literal-all']);
+  // A native select closes with focus intact; Tab must reach Clear in the real tab order.
+  await key('Tab', 9);
+  assert.equal(await cdp.evaluate(`document.activeElement === firstRoot.querySelector('button')`), true);
+  await key(' ', 32);
+  assert.deepEqual(await cdp.evaluate(`[
+    document.activeElement === (${control('Search executions', 'firstRoot')}),
+    (${control('Exact dispatch observation', 'firstRoot')}).selectedOptions[0].textContent,
+    firstRoot.querySelector('[role=status]').textContent,
+  ]`), [true,'All dispatch observations','Showing 20 of 20 executions']);
+  await cdp.evaluate('other.setState({executions:[]})');
+  assert.deepEqual(await visibleIds('otherContainer'), []);
+  assert.equal(await cdp.evaluate(`(${control('Exact dispatch observation', 'otherContainer')}).selectedOptions[0].textContent`), 'observed');
+  assert.equal(await cdp.evaluate(`otherContainer.querySelector('p:last-child').textContent`), 'No executions yet.');
+  await cdp.evaluate(`other.setState({executions:[{id:'arriving',status:'failed',dispatch:' OBSERVED '}]})`);
+  assert.deepEqual(await visibleIds('otherContainer'), ['arriving']);
+  await cdp.evaluate('dashboard.destroy()');
+  assert.deepEqual(await visibleIds('otherContainer'), ['arriving']);
+  assert.equal(await cdp.evaluate('timers.size'), 1);
+  await cdp.evaluate('other.destroy()');
+  assert.equal(await cdp.evaluate('timers.size'), 0);
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+});
+
 const mixedSnapshot = { executions: [
   {id:'success', label:'failed interrupted report', status:'succeeded', receipt:{disposition:'failed'}, dispatch:'interrupted'},
   {id:'failure', label:'Report export', status:'failed', receipt:{disposition:'accepted'}, dispatch:'unknown'},
@@ -636,13 +877,15 @@ test('ticks active elapsed time with a real browser interval and disposes owned 
   await cdp.evaluate('document.querySelector("main").append(oldRoot)');
   await selectOption('Exact execution status', 'failed');
   await selectOption('Execution status', 'Finished');
+  await selectOption('Exact dispatch observation', 'observed');
   await search('retained control');
   await click('button');
   assert.deepEqual(await cdp.evaluate(`[
     clockCalls === callsBeforeDestroy, timers.size, oldSearch.value,
     (${control('Execution status')}).value, (${control('Exact execution status')}).selectedOptions[0].textContent,
+    (${control('Exact dispatch observation')}).selectedOptions[0].textContent,
     oldRoot.querySelector('[role=status]').textContent === oldResult,
-  ]`), [true,0,'retained control','finished','failed',true]);
+  ]`), [true,0,'retained control','finished','failed','observed',true]);
   assert.deepEqual(await cdp.evaluate('effects'), []);
 });
 
@@ -660,6 +903,9 @@ test('renders hostile identity, status, receipt, dispatch and usage strings lite
   await selectOption('Exact execution status', hostile);
   assert.equal((await visibleIds()).length, 1);
   assert.equal(await cdp.evaluate(`(${control('Exact execution status')}).selectedOptions[0].textContent`), hostile);
+  await selectOption('Exact dispatch observation', hostile);
+  assert.equal((await visibleIds()).length, 1);
+  assert.equal(await cdp.evaluate(`(${control('Exact dispatch observation')}).selectedOptions[0].textContent`), hostile);
   assert.equal(await cdp.evaluate(`document.querySelectorAll('main img, main script').length`), 0);
   assert.deepEqual(await cdp.evaluate('effects'), []);
 });
@@ -679,6 +925,9 @@ test('snapshots caller data, accepts frozen state, and rejects invalid refresh a
     mutable.executions[0].label = 'unpublished';
     mutable.executions[0].startedAt = 9999;`);
   await search('copy');
+  await selectOption('Exact dispatch observation', 'Unknown');
+  assert.deepEqual(await visibleIds(), ['copy']);
+  assert.deepEqual(await cdp.evaluate(`Array.from((${control('Exact dispatch observation')}).options, option => option.textContent)`), ['All dispatch observations','Unknown']);
   assert.deepEqual(await cells('copy'), ['copy','running','accepted','unknown','9 s','bytes: 8']);
   assert.deepEqual(await cdp.evaluate(`(() => {
     const bad = [null, {}, {executions:[{id:''}]}, {executions:[
@@ -689,7 +938,10 @@ test('snapshots caller data, accepts frozen state, and rejects invalid refresh a
   assert.deepEqual(await visibleIds(), ['copy']);
   assert.deepEqual(await cells('copy'), ['copy','running','accepted','unknown','9 s','bytes: 8']);
   await cdp.evaluate('dashboard.setState(mutable)');
+  assert.deepEqual(await visibleIds(), [], 'Only an accepted refresh changes the detached dispatch predicate.');
   assert.deepEqual(await cells('copy'), ['unpublishedcopy','running','rejected','observed','1 ms','bytes: 99']);
+  await selectOption('Exact dispatch observation', 'observed');
+  assert.deepEqual(await visibleIds(), ['copy']);
   assert.deepEqual(await cdp.evaluate('effects'), []);
 });
 

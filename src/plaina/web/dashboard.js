@@ -18,6 +18,10 @@ function observation(value) {
   return typeof value === 'string' && value.length > 0 ? value : 'Unknown';
 }
 
+function normalizeDispatch(value) {
+  return typeof value === 'string' && value.trim() ? value.trim().toLowerCase() : 'unknown';
+}
+
 function snapshot(state) {
   if (!state || !Array.isArray(state.executions)) {
     throw new TypeError('Dashboard state must contain an executions array.');
@@ -39,6 +43,7 @@ function snapshot(state) {
       status, exactStatus: normalizeStatus(status), group: group(status),
       localReceipt: receipt === null ? 'No receipt recorded' : observation(disposition),
       dispatch: observation(execution.dispatch),
+      exactDispatch: normalizeDispatch(execution.dispatch),
       startedAt: timestamp(execution.startedAt),
       finishedAt: timestamp(execution.finishedAt),
       hasFinish: execution.finishedAt !== undefined && execution.finishedAt !== null,
@@ -119,9 +124,12 @@ export function mountDashboard({ container, state, now = Date.now }) {
   const exactLabel = element('label', 'Exact execution status');
   const exact = element('select');
   exactLabel.append(exact);
+  const dispatchLabel = element('label', 'Exact dispatch observation');
+  const dispatch = element('select');
+  dispatchLabel.append(dispatch);
   const clear = element('button', 'Clear filters');
   clear.type = 'button';
-  controls.append(searchLabel, filterLabel, exactLabel, clear);
+  controls.append(searchLabel, filterLabel, exactLabel, dispatchLabel, clear);
   const result = element('p');
   result.setAttribute('role', 'status');
   const scroll = element('div', undefined, 'plaina-dashboard-table');
@@ -146,22 +154,27 @@ export function mountDashboard({ container, state, now = Date.now }) {
   const rows = new Map();
   const events = new document.defaultView.AbortController();
 
-  function updateExactOptions() {
-    const selected = exact.value;
-    const statuses = new Set(executions.map(execution => execution.exactStatus));
+  function updateExactOptions(select, values, prefix, title) {
+    const selected = select.value;
+    const observations = new Set(values);
     // Keep an absent selection available until the user chooses another filter.
-    if (selected) statuses.add(selected.slice('status:'.length));
-    const all = element('option', 'All execution statuses');
+    if (selected) observations.add(selected.slice(prefix.length));
+    const all = element('option', title);
     all.value = '';
     const options = [all];
-    for (const status of [...statuses].sort()) {
-      const option = element('option', status === 'unknown' ? 'Unknown' : status);
-      // Prefix every literal status so even a supplied "all" cannot mean All.
-      option.value = `status:${status}`;
+    for (const observation of [...observations].sort()) {
+      const option = element('option', observation === 'unknown' ? 'Unknown' : observation);
+      // Prefix every literal observation so even a supplied "all" cannot mean All.
+      option.value = `${prefix}${observation}`;
       options.push(option);
     }
-    exact.replaceChildren(...options);
-    exact.value = selected;
+    select.replaceChildren(...options);
+    select.value = selected;
+  }
+
+  function updateOptions() {
+    updateExactOptions(exact, executions.map(execution => execution.exactStatus), 'status:', 'All execution statuses');
+    updateExactOptions(dispatch, executions.map(execution => execution.exactDispatch), 'dispatch:', 'All dispatch observations');
   }
 
   function render() {
@@ -205,6 +218,7 @@ export function mountDashboard({ container, state, now = Date.now }) {
         : 'Unknown';
       row.node.hidden = (filter.value !== 'all' && filter.value !== execution.group)
         || (exact.value !== '' && exact.value !== `status:${execution.exactStatus}`)
+        || (dispatch.value !== '' && dispatch.value !== `dispatch:${execution.exactDispatch}`)
         || ![execution.id, execution.label, execution.status].some(value => value.toLowerCase().includes(query));
       if (!row.node.hidden) shown++;
       // Leave already ordered rows in place so refresh does not detach DOM/focus.
@@ -229,14 +243,16 @@ export function mountDashboard({ container, state, now = Date.now }) {
   search.addEventListener('input', render, { signal: events.signal });
   filter.addEventListener('change', render, { signal: events.signal });
   exact.addEventListener('change', render, { signal: events.signal });
+  dispatch.addEventListener('change', render, { signal: events.signal });
   clear.addEventListener('click', () => {
     search.value = '';
     filter.value = 'all';
     exact.value = '';
+    dispatch.value = '';
     render();
     search.focus();
   }, { signal: events.signal });
-  updateExactOptions();
+  updateOptions();
   render();
   container.append(root);
   // Only elapsed cells tick; snapshots and controls remain caller/instance owned.
@@ -249,7 +265,7 @@ export function mountDashboard({ container, state, now = Date.now }) {
     setState(nextState) {
       if (disposed) return;
       executions = snapshot(nextState);
-      updateExactOptions();
+      updateOptions();
       render();
     },
     destroy() {
