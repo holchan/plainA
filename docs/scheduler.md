@@ -130,8 +130,34 @@ A queue/claim error remains visible rather than widening the shutdown scope.
 
 `recover()` is allowed before `start()` while no admission is in progress. Startup
 also recovers interrupted/unknown work, including an unexpired lease from an exited
-host. Recovery over the history budget refuses startup and creates no workers.
-Never reconcile a live worker's attempt merely because another handle sees it.
+host. Recovery consumes and validates every selected adapter recovery source into
+detached local observations before publishing the complete merged history. Existing
+observation order is preserved; newly observed identities follow source order.
+Duplicate identities across recovery and unknown snapshots count once. Existing
+terminal observations remain unchanged. A recovered accepted item becomes unknown
+while retaining its callback value and recorded errors.
+
+The total resulting retained history must fit `max_history`, including existing
+observations absent from the recovery sources. An over-budget read raises
+`SchedulerCapacityError`; malformed records raise `SchedulerError`, and adapter
+read errors or interruptions propagate. Any such failure preserves the complete
+local history as it was before the call: order, IDs, statuses, items, callback
+values and recorded errors. Recovery never truncates or evicts history, claims or
+settles a lease, authorizes retry, or invokes a callback. This is local publication,
+not a transaction spanning separate adapter reads or other queue users.
+
+After a failed explicit `recover()`, the same idle scheduler can recover again
+after the host corrects the read failure or explicitly reconciles enough durable
+attempts to fit the unchanged budget. Alternatively, construct a new scheduler
+with enough capacity for all retained and recovered identities. Confirmed terminal
+local observations can be explicitly forgotten when appropriate. Never reconcile
+a live worker's attempt merely because another handle sees it.
+
+If recovery fails during `start()`, no worker threads are created and history is
+preserved, but the scheduler enters its stopped, nonrestartable lifecycle. Correct
+the underlying failure or capacity issue, then construct a new scheduler to start.
+A successful recovery publishes unknown fences; subsequent startup does not retry
+those effects. Only explicit reconciliation can resolve them.
 
 After checking the external effect and prior-worker/remote quiescence, call
 `reconcile(id, outcome="completed" | "failed" | "queued", evidence={...})`.

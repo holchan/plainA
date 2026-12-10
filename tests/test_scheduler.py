@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import closing
 from fractions import Fraction
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -1104,6 +1106,285 @@ def durable_types():
     # fails the check; qualification must supply the combined dependency tree.
     from plaina.durable_queue import DurableQueue, Limits, QueueError, Record
     return DurableQueue, Limits, QueueError, Record
+
+
+def _queue_sql_preimage(path):
+    """Read raw rows and revision independently of queue projection code."""
+    with closing(sqlite3.connect(path)) as database:
+        database.execute("BEGIN")
+        return (database.execute("SELECT * FROM meta ORDER BY singleton").fetchall(),
+                database.execute("SELECT * FROM items ORDER BY sequence").fetchall())
+
+
+def _persist_unknown_attempt(queue, item_id):
+    claim = queue.claim(expected_revision=queue.snapshot().revision,
+                        claimant="prior-host", now=0, lease_seconds=1)
+    assert [row["id"] for row in claim.items] == [item_id]
+    queue.settle(item_id, expected_revision=claim.revision,
+                 token=claim.items[0]["attempts"][-1]["token"], outcome="unknown",
+                 evidence={"effect": {"receipt": item_id, "outcome": "uncertain"}}, now=0)
+
+
+@pytest.mark.parametrize("operation", ["recover", "start"])
+@pytest.mark.parametrize("retained", [False, True])
+def test_real_recovery_capacity_preserves_complete_history(
+        tmp_path, durable_types, monkeypatch, operation, retained):
+    import plaina.scheduler as module
+
+    DurableQueue, _, _, Record = durable_types
+    calls, threads = [], []
+    effect = tmp_path / "effect.txt"
+    effect.write_bytes(b"original effect\n")
+
+    def callback(item):
+        calls.append(item["id"])
+        effect.write_bytes(b"replayed effect\n")
+
+    def thread_factory(**kwargs):
+        thread = threading.Thread(**kwargs)
+        threads.append(thread)
+        return thread
+
+    monkeypatch.setattr(module, "Thread", thread_factory)
+    with DurableQueue(tmp_path / "queue.db") as queue:
+        queue.enqueue([Record(item_id, {"body": {"parts": [item_id]}})
+                       for item_id in ("first", "second")], expected_revision=0)
+        for item_id in ("first", "second"):
+            _persist_unknown_attempt(queue, item_id)
+        adapter = DurableQueueAdapter(queue, clock=lambda: 1)
+        scheduler = Scheduler(adapter, callback, max_history=2 if retained else 1,
+                              clock=lambda: 1)
+        if retained:
+            scheduler.admit("retained", {"body": {"parts": ["keep"]}})
+        before = scheduler.history()
+        stored = _queue_sql_preimage(queue.path)
+        with pytest.raises(SchedulerCapacityError) as raised:
+            getattr(scheduler, operation)()
+        assert raised.value.code == "history_limit"
+        assert scheduler.history() == before
+        assert _queue_sql_preimage(queue.path) == stored
+        assert scheduler.error is None
+        assert calls == [] and effect.read_bytes() == b"original effect\n"
+        assert threads == [] and not scheduler.started
+
+        # A larger host can observe the entire original store without a claim.
+        larger = Scheduler(adapter, callback, max_history=2, clock=lambda: 1)
+        observed = larger.recover()
+        assert [(row.id, row.status) for row in observed] == [
+            ("first", "unknown"), ("second", "unknown")]
+        assert _queue_sql_preimage(queue.path) == stored
+
+        if operation == "start":
+            assert scheduler.stopping
+            with pytest.raises(SchedulerClosed):
+                scheduler.start()
+            with pytest.raises(SchedulerClosed):
+                scheduler.admit("later", {})
+            assert scheduler.history() == before
+            assert threads == []
+        else:
+            assert not scheduler.stopping
+            # The host verifies the effect and resolves enough real attempts;
+            # recovery itself must neither reconcile nor change the budget.
+            queue.reconcile("first", expected_revision=queue.snapshot().revision,
+                            resolution="completed", evidence={"effect_readback": "present"}, now=1)
+            if retained:
+                assert scheduler.cancel("retained")
+            corrected = _queue_sql_preimage(queue.path)
+            recovered = scheduler.recover()
+            assert [(row.id, row.status) for row in recovered] == [("second", "unknown")]
+            assert [row.id for row in scheduler.history()] == (
+                ["retained", "second"] if retained else ["second"])
+            assert _queue_sql_preimage(queue.path) == corrected
+            scheduler.start()
+            scheduler.stop()
+            assert scheduler.error is None
+            assert scheduler.inspect("second").status == "unknown"
+            assert _queue_sql_preimage(queue.path) == corrected
+        assert calls == [] and effect.read_bytes() == b"original effect\n"
+
+
+@pytest.mark.parametrize("operation", ["recover", "start"])
+@pytest.mark.parametrize("source", ["recover", "snapshot"])
+@pytest.mark.parametrize("fault", ["read", "interrupt", "malformed", "missing_id"])
+def test_real_recovery_read_failure_preserves_prior_identities(
+        tmp_path, durable_types, monkeypatch, operation, source, fault):
+    import plaina.scheduler as module
+
+    DurableQueue, _, _, _ = durable_types
+    ack_error = ConnectionError("admission committed before acknowledgement loss")
+    read_error = KeyboardInterrupt("recovery interrupted") if fault == "interrupt" else ConnectionError(
+        "recovery stream interrupted")
+    calls, threads = [], []
+    effect = tmp_path / "effect.txt"
+    effect.write_bytes(b"original effect\n")
+
+    class LostAdmissionQueue(DurableQueue):
+        def enqueue(self, records, **kwargs):
+            super().enqueue(records, **kwargs)
+            raise ack_error
+
+    class FaultingAdapter(DurableQueueAdapter):
+        broken = True
+
+        def __init__(self, queue):
+            super().__init__(queue, clock=lambda: 1)
+            self.reads = []
+            self.rows = []
+
+        def _read(self, rows, name):
+            for index, row in enumerate(rows):
+                self.reads.append((name, row["id"]))
+                self.rows.append(row)
+                if self.broken and source == name and index == 1:
+                    if fault in {"read", "interrupt"}:
+                        raise read_error
+                    yield None if fault == "malformed" else {"payload": row["payload"]}
+                else:
+                    yield row
+
+        def recover(self):
+            return self._read(super().recover(), "recover")
+
+        def snapshot(self, *, status=None):
+            rows = super().snapshot(status=status)
+            return self._read(rows, "snapshot") if status == "unknown" else rows
+
+    def callback(item):
+        calls.append(item["id"])
+        effect.write_bytes(b"replayed effect\n")
+
+    def thread_factory(**kwargs):
+        thread = threading.Thread(**kwargs)
+        threads.append(thread)
+        return thread
+
+    monkeypatch.setattr(module, "Thread", thread_factory)
+    with LostAdmissionQueue(tmp_path / "queue.db") as queue:
+        adapter = FaultingAdapter(queue)
+        scheduler = Scheduler(adapter, callback, max_history=3, clock=lambda: 1)
+        payload = {"body": {"parts": ["original"]}}
+        with pytest.raises(SchedulerUnknown):
+            scheduler.admit("accepted", payload, queued_at=0)
+        scheduler.reconcile("accepted", outcome="queued")
+        with pytest.raises(SchedulerUnknown):
+            scheduler.admit("retained", {"body": {"parts": ["retained"]}}, queued_at=0)
+        with pytest.raises(ConnectionError):
+            adapter.enqueue({"id": "new", "payload": {"body": {"parts": ["new"]}},
+                             "priority": 0, "queued_at": 0})
+        for item_id in ("accepted", "retained", "new"):
+            _persist_unknown_attempt(queue, item_id)
+        payload["body"]["parts"].append("caller mutation")
+        before = scheduler.history()
+        assert [(row.id, row.status) for row in before] == [
+            ("accepted", "accepted"), ("retained", "unknown")]
+        assert before[0].item["payload"]["body"]["parts"] == ["original"]
+        assert all(row.error is ack_error for row in before)
+        stored = _queue_sql_preimage(queue.path)
+        expected = type(read_error) if fault in {"read", "interrupt"} else SchedulerError
+        with pytest.raises(expected) as raised:
+            getattr(scheduler, operation)()
+        if fault in {"read", "interrupt"}:
+            assert raised.value is read_error
+        assert scheduler.history() == before
+        assert scheduler.error is None
+        assert _queue_sql_preimage(queue.path) == stored
+        assert threads == [] and not scheduler.started
+        assert calls == [] and effect.read_bytes() == b"original effect\n"
+        assert adapter.reads[:2] == [("recover", "accepted"), ("recover", "retained")]
+        if source == "snapshot":
+            assert adapter.reads == [("recover", item_id) for item_id in ("accepted", "retained", "new")] + [
+                ("snapshot", "accepted"), ("snapshot", "retained")]
+
+        adapter.broken = False
+        if operation == "start":
+            assert scheduler.stopping
+            with pytest.raises(SchedulerClosed):
+                scheduler.start()
+            assert scheduler.history() == before
+            assert threads == []
+        else:
+            recovered = scheduler.recover()
+            assert [(row.id, row.status) for row in recovered] == [
+                ("accepted", "unknown"), ("retained", "unknown"), ("new", "unknown")]
+            assert recovered[0].error is ack_error and recovered[1].error is ack_error
+            assert recovered[1] == before[1]
+            assert _queue_sql_preimage(queue.path) == stored
+            published = scheduler.history()
+            # Adapter/caller-owned and returned nested records cannot rewrite
+            # either local history or durable evidence after publication.
+            for row in adapter.rows:
+                row["payload"]["body"]["parts"].append("adapter mutation")
+            for row in recovered:
+                row.item["payload"]["body"]["parts"].append("returned mutation")
+            snapshot = scheduler.history()
+            snapshot[0].item["payload"]["body"]["parts"].append("history mutation")
+            assert scheduler.history() == published
+            scheduler.start()
+            scheduler.stop()
+            assert scheduler.history() == published
+            assert scheduler.error is None
+        assert _queue_sql_preimage(queue.path) == stored
+        assert calls == [] and effect.read_bytes() == b"original effect\n"
+
+
+def test_real_recovery_refuses_during_admission_and_while_started(tmp_path, durable_types):
+    DurableQueue, _, _, _ = durable_types
+    admitting, publish, entered, release = (Event() for _ in range(4))
+    errors, calls = [], []
+    effect = tmp_path / "report.txt"
+
+    class GatedAdapter(DurableQueueAdapter):
+        def enqueue(self, record):
+            admitting.set()
+            assert publish.wait(5)
+            return super().enqueue(record)
+
+    def callback(item):
+        calls.append(item["id"])
+        entered.set()
+        assert release.wait(5)
+        effect.write_bytes(b"new report\n")
+        return {"receipt": "report.txt"}
+
+    with DurableQueue(tmp_path / "queue.db") as queue:
+        scheduler = Scheduler(GatedAdapter(queue), callback)
+
+        def admit():
+            try:
+                scheduler.admit("report", {"body": ["new report"]})
+            except BaseException as error:
+                errors.append(error)
+
+        admission = threading.Thread(target=admit)
+        admission.start()
+        try:
+            assert admitting.wait(5)
+            before = scheduler.history()
+            stored = _queue_sql_preimage(queue.path)
+            with pytest.raises(SchedulerError, match="idle scheduler"):
+                scheduler.recover()
+            assert scheduler.history() == before
+            assert _queue_sql_preimage(queue.path) == stored
+        finally:
+            publish.set()
+            admission.join(5)
+        assert not admission.is_alive() and errors == []
+        scheduler.start()
+        try:
+            assert entered.wait(5)
+            before = scheduler.history()
+            stored = _queue_sql_preimage(queue.path)
+            with pytest.raises(SchedulerError, match="idle scheduler"):
+                scheduler.recover()
+            assert scheduler.history() == before
+            assert _queue_sql_preimage(queue.path) == stored
+            assert calls == ["report"] and not effect.exists()
+        finally:
+            release.set()
+            scheduler.stop()
+        assert scheduler.inspect("report").value == {"receipt": "report.txt"}
+    assert effect.read_bytes() == b"new report\n"
 
 
 def test_persistent_reports_bound_callbacks_queue_and_history(tmp_path, durable_types):
