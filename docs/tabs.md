@@ -54,19 +54,39 @@ The mount snapshots inputs and emits an independent snapshot after each actual
 user change. It never mutates the caller's objects. User actions update the
 local view immediately; `onChange` reports that presentation state, not a durable
 save or execution result. A host can synchronously call `setState` in the callback
-to apply its current governing state. Callback errors are not caught or retried;
-the local change has already occurred. Storage failures and recovery belong to
-the host.
+to apply its current governing state. Synchronous callback errors are caught
+locally: the edit remains usable, an accessible reporting error appears, and
+**Retry tab edit** becomes available. Exception details are not displayed.
+
+Retry reports a fresh detached copy of the exact complete snapshot whose report
+threw, including metadata. It does not repeat activation, close, reopen or move,
+alter closed history, or allocate a tab identity. Repeated throws retain that
+snapshot. A later ordinary changed tab action reports its complete newer state,
+replacing the unconfirmed snapshot if it throws or clearing the error if it
+returns normally. A normal return only clears the reporting error; it does not
+prove acceptance, saving or execution. Focus-only/no-op actions, composition
+recovery and cancelled gestures neither retry nor discard the report. There is
+no automatic retry, persistence or acknowledgement protocol.
+
+A throwing host may already have acted. The host must reconcile its own effects
+before the user explicitly retries; an exception is not proof of refusal or
+rollback. The component only calls the existing synchronous `onChange` callback
+and performs no content loading, fetch, save, run or underlying node execution.
+Promises returned by a host are outside this synchronous reporting contract.
 
 `setState(state)` validates and replaces the open tabs without emitting
 `onChange`. It preserves keyboard focus by ID where possible, falling back to
 the active tab or the reopen control when a focused tab disappears. It does
 not move focus into the component from elsewhere. Mutating an input after
 `setState` has no effect; call `setState` again to render another change.
+A valid replacement silently supersedes and clears an unconfirmed report,
+including a same-state echo or changed override inside `onChange` followed by a
+throw. Invalid replacements leave both the local state and Retry usable.
 
 `destroy()` removes only this mount's DOM and listeners, discards its closed-tab
-history, and leaves existing host content alone. Repeated destruction and later
-`setState` calls have no effect. Multiple mounts have independent state,
+history and unconfirmed report, and leaves existing host content alone. Destruction
+inside a callback prevents any subsequent reporting-status or DOM writes.
+Repeated destruction and later `setState` calls have no effect. Multiple mounts have independent state,
 callbacks, focus handling and history.
 
 ## Mouse arrangement
@@ -93,6 +113,9 @@ composing keys are left alone. A valid authoritative `setState` or `destroy()`
 also cancels the gesture, stopping its animation, capture and temporary listeners.
 Invalid `setState` leaves both accepted state and the usable gesture intact.
 A synchronous host acceptance or override in the drop callback wins silently.
+Explicit Retry during an unfinished drag cancels its preview, capture and
+animation before reporting the retained completed snapshot. A later release
+cannot publish that cancelled gesture.
 
 Mouse arrangement changes only presentation. Complete tab/state metadata and
 host-owned contents remain intact; it performs no save, load, fetch, submission
@@ -191,3 +214,9 @@ guards and recovery, not hardware IME or keyboard-layout conformance.
 Regression checks also retain the lifecycle across unchanged host replacements
 and internal header clicks, then verify recovery on composition end or focus
 departure with the original closed-tab metadata intact.
+Reporting checks use deliberately throwing hosts with real navigation, Delete,
+close/reopen controls, keyboard reorder and mouse drops. They compare complete
+failed/retried snapshots, history, focus, authoritative replacements and callback
+counts, including argument mutation, teardown, retained controls and enclosing
+forms. Expected callback faults are handled locally; uncaught browser errors
+still fail the suite.

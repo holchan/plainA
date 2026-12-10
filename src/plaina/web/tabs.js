@@ -55,6 +55,9 @@ export function mountTabs({ container, state, onChange }) {
   let current = snapshot(state);
   let closed = [];
   let disposed = false;
+  let authorityGeneration = 0;
+  let reportGeneration = 0;
+  let unconfirmed = null;
   let composing = false;
   let replacingHeaders = false;
   let gesture = null;
@@ -73,7 +76,17 @@ export function mountTabs({ container, state, onChange }) {
   reopen.className = 'plaina-tabs-reopen';
   reopen.textContent = 'Reopen closed tab';
   reopen.dataset.action = 'reopen';
-  root.append(list, reopen);
+  const reporting = document.createElement('div');
+  reporting.setAttribute('role', 'alert');
+  reporting.hidden = true;
+  const reportingMessage = document.createElement('span');
+  reportingMessage.textContent = 'Tab edit report is unconfirmed. ';
+  const retry = document.createElement('button');
+  retry.type = 'button';
+  retry.textContent = 'Retry tab edit';
+  retry.dataset.action = 'retry';
+  reporting.append(reportingMessage, retry);
+  root.append(list, reopen, reporting);
   const events = new document.defaultView.AbortController();
 
   function focusedControl() {
@@ -117,7 +130,8 @@ export function mountTabs({ container, state, onChange }) {
     if (focus) {
       const target = [...list.querySelectorAll('button')].find(element =>
         element.dataset.id === focus.id && element.dataset.action === focus.action);
-      const control = focus.action === 'reopen' && !reopen.disabled ? reopen
+      const control = focus.action === 'retry' && unconfirmed ? retry
+        : focus.action === 'reopen' && !reopen.disabled ? reopen
         : target || list.querySelector('[aria-selected="true"]') || reopen;
       control.focus();
       control.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -125,12 +139,36 @@ export function mountTabs({ container, state, onChange }) {
     if (!root.contains(document.activeElement)) composing = false;
   }
 
+  function setReport(proposal) {
+    unconfirmed = proposal;
+    reporting.hidden = !unconfirmed;
+    if (!unconfirmed && document.activeElement === retry) {
+      (list.querySelector('[aria-selected="true"]') || reopen).focus();
+    }
+  }
+
+  function report(next) {
+    // Retain an exact proposal separately from the host's mutable argument.
+    const proposal = structuredClone(next);
+    const authority = authorityGeneration;
+    const attempt = ++reportGeneration;
+    let failed = false;
+    try {
+      onChange(structuredClone(proposal));
+    } catch {
+      // The host may already have acted; this is an unconfirmed report only.
+      failed = true;
+    }
+    // Synchronous authority, a newer report or teardown supersedes this result.
+    if (disposed || authority !== authorityGeneration || attempt !== reportGeneration) return;
+    setReport(failed ? proposal : null);
+  }
+
   function publish(next, focus) {
     cancelGesture();
     current = next;
     render(focus);
-    // The receiver can retain/mutate this value or synchronously call setState.
-    onChange(structuredClone(current));
+    report(current);
   }
 
   function activate(id) {
@@ -296,6 +334,10 @@ export function mountTabs({ container, state, onChange }) {
     if (button.dataset.action === 'activate') activate(button.dataset.id);
     else if (button.dataset.action === 'close') closeTab(button.dataset.id);
     else if (button === reopen) reopenTab();
+    else if (button === retry && unconfirmed) {
+      cancelGesture();
+      report(unconfirmed);
+    }
   }, { signal: events.signal });
 
   root.addEventListener('compositionstart', () => { composing = true; }, { signal: events.signal });
@@ -341,11 +383,13 @@ export function mountTabs({ container, state, onChange }) {
     setState(state) {
       if (disposed) return;
       const next = snapshot(state);
+      authorityGeneration++;
       cancelGesture();
       const openIds = new Set(next.tabs.map(tab => tab.id));
       closed = closed.filter(entry => !openIds.has(entry.tab.id));
       current = next;
       render();
+      setReport(null);
     },
     destroy() {
       if (disposed) return;
@@ -353,6 +397,7 @@ export function mountTabs({ container, state, onChange }) {
       cancelGesture();
       events.abort();
       closed = [];
+      unconfirmed = null;
       root.remove();
     },
   };
