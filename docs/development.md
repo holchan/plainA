@@ -96,11 +96,67 @@ write `$${body}` to request literal `${body}`. Errors do not include input text.
 ## Definition boundary and current limits
 
 The functions remain ordinary reusable leaves. `plaina.definitions.text_definition`
-provides node declarations for Text and Join with pure behavior and no effects.
-Join has empty state; each placed Text instance owns its
+provides node declarations for Text, Join and Template with pure behavior and no
+effects. Join and Template have empty state; each placed Text instance owns its
 independent `{text: string}` state and revision. The direct `text` function only
-preserves the resolved string it receives. Template is available as a direct Python
-function; this adapter does not declare a Template node.
+preserves the resolved string it receives.
+
+Use `text_definition(code, operation="template")` with the same retained `text.py`
+source capture and source/artifact digest pin used for Text and Join. Publication
+through `definition.put` verifies the capture before accepting the declaration;
+`load_leaf` adapts the retained `plaina.text.template` implementation to the ordinary
+Runtime leaf interface. It does not introduce another executor or a node registry.
+
+Template declares these value ports, each with cardinality `one`:
+
+| Port | Direction | Tagged value envelope |
+| --- | --- | --- |
+| `pattern` | Input | `{"kind": "text", "value": "Review: ${body}"}` |
+| `values` | Input | `{"kind": "json", "value": {"body": "Check order."}}` |
+| `value` | Output | `{"kind": "text", "value": "Review: Check order."}` |
+
+Both envelopes require exactly `kind` and `value`. The `values` payload must be a
+JSON object whose members are all strings, including unused members. Supply inputs
+through connected ports with matching declared schemas, or place their tagged
+envelopes under the instance settings keys `pattern` and `values`. Ordinary
+bindings take precedence over settings. There are no implicit input defaults.
+
+For example, create the three declarations using a retained `code` pin:
+
+```python
+text_body = text_definition(code)
+template_body = text_definition(code, operation="template")
+join_body = text_definition(code, operation="join")
+```
+
+Publish each body through `definition.put`. Place a Text with initial state
+`{"text": "Review: ${body}\r\n"}`, a Template with
+settings `{"values": {"kind": "json", "value": {"body": "Check order."}}}`, and a
+Join. Connect Text `value` to Template `pattern`, then Template `value` to Join
+`parts` at order 0. Connect another Text containing `"Ready."` to Join `parts` at
+order 1. With Join's default empty separator, current evaluation returns exactly
+`"Review: Check order.\r\nReady."`. Connect Join `value` to an explicit output
+sink's text input as in `examples/graph.py`; only an explicit `execution.submit`
+on the sink's action port writes output. Publishing, placing, connecting and
+evaluating create no execution records or sink effects.
+
+Template preserves Unicode and CR/LF bytes when encoded as UTF-8. Replacement text
+such as `${another_name}` stays literal after one substitution. Missing or
+case-mismatched names, malformed placeholders and invalid identifiers (even unused
+ones) return sanitized `invalid_result` errors. Missing inputs return `missing_port`;
+malformed tagged values or wrong declared types are refused by Runtime validation
+without conversion. No result is published and downstream sink admission fails.
+Correct a connected Text through `state.compare_set`, or connect valid inputs to
+replace missing/invalid settings, then submit a new explicit command occurrence.
+Replaying the rejected command ID returns its original refusal.
+
+A successful sink submission retains the consumed text and source observations.
+Later Text state edits change current evaluation while the original output and its
+observed revisions remain unchanged. After reopening the workspace, the original
+output remains readable; replaying its command returns the original receipt
+without writing again. A refused source digest does not replace an accepted
+definition or invalidate the existing graph. These boundaries are exercised by
+`tests/test_template_node.py` using FileStore captures and a real workspace.
 
 The runtime binds declared ports, validated state and captured implementation
 source/artifact identity to its `execute(context, inputs)` leaf convention.
