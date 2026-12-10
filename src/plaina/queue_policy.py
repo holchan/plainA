@@ -204,7 +204,9 @@ def definition(code: dict) -> dict:
                          "additionalProperties": False,
                          "properties": {"kind": {"const": "json"}, "value": payload}}}
     return {
-        "ports": [port("request", "in", {"type": "object"}),
+        "ports": [{"id": "run", "direction": "in", "cardinality": "one", "mode": "action",
+                   "type": {"type": "null"}},
+                  port("request", "in", {"type": "object"}),
                   port("plan", "out", {"type": "array", "maxItems": MAX_ITEMS,
                                        "items": {"type": "string", "minLength": 1}})],
         "defaults": {}, "execution": {"behavior": "pure", "effects": []},

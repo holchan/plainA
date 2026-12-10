@@ -2,14 +2,24 @@
 
 from dataclasses import FrozenInstanceError
 from copy import deepcopy
+from contextlib import closing
 from fractions import Fraction
+import hashlib
 from itertools import count, permutations
+import json
+from pathlib import Path
+import sqlite3
 
 import pytest
 
+from plaina import node_library, queue_policy
+from plaina.api import validate_record
+from plaina.runtime import open_workspace
+from plaina.sources import FileStore
 from plaina.queue_policy import (
     MAX_ITEMS, ClaimError, Item, Policy, definition, execute, order, plan, release,
 )
+from test_runtime import add, binding, command, definition as publish_leaf, edit, page, put, saved
 
 
 def test_adjacent_priorities_beyond_float_precision():
@@ -415,3 +425,274 @@ def test_declaration_exposes_a_pure_leaf_and_detaches_binding():
     assert body["execution"] == {"behavior": "pure", "effects": []}
     assert body["implementation"]["code"]["source"]["object"] == "capture"
     assert body["implementation"]["code"]["entrypoint"] == "execute"
+    assert body["ports"][0] == {"id": "run", "direction": "in", "mode": "action",
+                                "cardinality": "one", "type": {"type": "null"}}
+    assert [port["id"] for port in body["ports"]] == ["run", "request", "plan"]
+    assert body["defaults"] == {}
+    assert body["state"] == {"schema": {"type": "object", "additionalProperties": False},
+                             "initial": {}}
+
+
+def retained_code(runtime, root, module):
+    """Capture the actual installed bytes through the public FileStore commands."""
+    assert isinstance(runtime.sources, FileStore)
+    artifact = runtime.describe()["artifact_sha256"]
+    assert artifact is not None, "Run these integration tests against an installed wheel"
+    path = Path(module.__file__)
+    data = path.read_bytes()
+    file = command(runtime, "file.reference", {"owner": root, "path": str(path)})["refs"]["file"]
+    capture = command(runtime, "source.capture", {"file": file})["refs"]["capture"]
+    observed = runtime.read({"kind": "capture", "capture": capture})
+    assert observed["value"] == {"kind": "text", "value": data.decode("utf-8")}
+    assert observed["sources"][0]["sha256"] == hashlib.sha256(data).hexdigest()
+    return {"source": capture, "sha256": hashlib.sha256(data).hexdigest(),
+            "entrypoint": "unused", "artifact_sha256": artifact}
+
+
+def execution_records(runtime):
+    # Read canonical persisted records independently of submission receipts/hints.
+    with closing(sqlite3.connect(runtime.workspace.database)) as db:
+        return {key: json.loads(body) for key, body in db.execute(
+            "SELECT id, body FROM objects WHERE kind='execution' ORDER BY id")}
+
+
+def rational_request(action="drain", empty=False):
+    return {"items": [
+        {"id": "z", "priority": {"numerator": 1, "denominator": 2},
+         "queued_at": {"numerator": 1, "denominator": 3}, "sequence": 3, "eligible": not empty},
+        {"id": "blocked", "priority": 100, "queued_at": 0, "sequence": 0, "eligible": False},
+        {"id": "a", "priority": 0, "queued_at": 0, "sequence": 3, "eligible": not empty},
+        {"id": "first", "priority": 0, "queued_at": 0, "sequence": 2, "eligible": not empty},
+        {"id": "low", "priority": -2, "queued_at": 0, "sequence": 4, "eligible": not empty}],
+        "now": {"numerator": 1, "denominator": 3},
+        "aging_seconds": {"numerator": 2, "denominator": 3},
+        "max_items": 10, "action": action, "batch_size": 2}
+
+
+def planner_graph(runtime, data, sentinel):
+    root = page(runtime)
+    body = definition(retained_code(runtime, root, queue_policy))
+    planner = put(runtime, body)
+    codec = retained_code(runtime, root, node_library)
+    consumer_body = node_library.node_definition(codec, "encode_json")
+    # Narrow the generic JSON consumer to this array envelope. Runtime requires
+    # structurally equal schemas for a binding, even for valid JSON subtypes.
+    consumer_body["ports"][0]["type"] = deepcopy(body["ports"][-1]["type"])
+    consumer = put(runtime, consumer_body)
+    sink = publish_leaf(runtime, runtime.sources, '''
+from pathlib import Path
+def execute(context, inputs):
+    path = context.runtime.inspect(context.instance)["body"]["settings"]["path"]
+    with Path(path).open("a", encoding="utf-8", newline="") as stream:
+        stream.write(inputs["input"]["value"]["value"] + "\\n")
+    return {}
+''', [{"id": "run", "direction": "in", "cardinality": "one", "mode": "action",
+       "type": {"type": "null"}},
+      {**deepcopy(consumer_body["ports"][-1]), "id": "input", "direction": "in"}],
+        "explicit", ["local_commit"])
+    nodes = edit(runtime, root, [add("planner", planner, {"request": {"kind": "json", "value": data}}),
+        add("consumer", consumer), add("sink", sink, {"path": str(sentinel)}),
+        binding(("planner", "plan"), ("consumer", "input")),
+        binding(("consumer", "value"), ("sink", "input"))])["refs"]
+    return root, nodes, planner, codec, body
+
+
+def connect_request(runtime, root, data, codec, planner_body):
+    body = node_library.node_definition(codec, "decode_json")
+    body["ports"][-1]["type"] = deepcopy(planner_body["ports"][1]["type"])
+    decoder = put(runtime, body)
+    edit(runtime, root, [add("corrected-request", decoder,
+        {"input": {"kind": "text", "value": json.dumps(data)}}),
+        binding(("corrected-request", "value"), ("planner", "request"))])
+    return decoder
+
+
+def capture_command(runtime, node, identity):
+    return {"id": identity, "op": "execution.submit", "args": {
+        "target": {"node": node, "port": "run"},
+        "expected_definition": runtime.inspect(node)["body"]["definition"]["revision"],
+        "inputs": {}, "parent": None}}
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize(("action", "first_ids", "later_ids", "encoded", "later_encoded"), [
+    ("next", ["first"], ["late"], '["first"]', '["late"]'),
+    ("batch", ["first", "a"], ["late", "a"], '["first","a"]', '["late","a"]'),
+    ("drain", ["first", "a", "z", "low"], ["late", "a", "z", "low", "first"],
+     '["first","a","z","low"]', '["late","a","z","low","first"]'),
+])
+def test_explicit_plan_retains_inputs_across_edits_reopen_and_command_replay(
+        tmp_path, action, first_ids, later_ids, encoded, later_encoded, empty):
+    data = rational_request(action, empty)
+    original_request = deepcopy(data)
+    if empty:
+        first_ids, encoded = [], "[]"
+    sentinel = tmp_path / "effect.txt"
+    sentinel.write_bytes(b"untouched\n")
+    workspace = tmp_path / "workspace"
+    with open_workspace(workspace) as runtime:
+        root, nodes, planner, codec, body = planner_graph(runtime, data, sentinel)
+        expected_output = {"value": {"kind": "json", "value": first_ids},
+                           "sources": [{"kind": "definition", **planner}]}
+        assert runtime.evaluate({"node": nodes["planner"], "port": "plan"}) == expected_output
+        assert runtime.evaluate({"node": nodes["consumer"], "port": "value"})["value"] == {
+            "kind": "text", "value": encoded}
+        assert execution_records(runtime) == {}
+        assert sentinel.read_bytes() == b"untouched\n"
+
+        original_command = capture_command(runtime, nodes["planner"], "plan-first")
+        receipt = runtime.invoke(original_command)
+        assert receipt["error"] is None, receipt
+        records = execution_records(runtime)
+        assert len(records) == 1
+        first = records[receipt["refs"]["execution"]["object"]]
+        validate_record("Execution", first)
+        assert first["target"] == {"node": nodes["planner"], "port": "run"}
+        assert first["status"] == "succeeded" and first["dispatch"] == "not_dispatched"
+        assert first["error"] is None and first["parent"] is None
+        assert first["inputs"] == {"request": {
+            "value": {"kind": "json", "value": original_request}, "sources": []}}
+        assert first["outputs"] == {"plan": expected_output}
+        assert saved(runtime, receipt, "plan") == expected_output
+        closure = runtime.inspect(first["closure"])["body"]
+        assert closure["nodes"][nodes["planner"]["object"]]["definition"] == body
+        assert runtime.read({"kind": "capture", "capture": body["implementation"]["code"]["source"]})[
+            "value"]["value"].encode("utf-8") == Path(queue_policy.__file__).read_bytes()
+        assert sentinel.read_bytes() == b"untouched\n"
+
+        corrected = rational_request(action)
+        corrected["items"][2]["priority"] = 5
+        corrected["items"][3]["priority"] = -10
+        corrected["items"].append({"id": "late", "priority": 7, "queued_at": corrected["now"],
+                                   "sequence": 5, "eligible": True})
+        decoder = connect_request(runtime, root, corrected, codec, body)
+        expected_input = {"value": {"kind": "json", "value": corrected},
+                          "sources": [{"kind": "definition", **decoder}]}
+        later_output = {"value": {"kind": "json", "value": later_ids},
+                        "sources": [{"kind": "definition", **decoder}, {"kind": "definition", **planner}]}
+        assert runtime.evaluate({"node": nodes["planner"], "port": "plan"}) == later_output
+        assert runtime.evaluate({"node": nodes["consumer"], "port": "value"})["value"] == {
+            "kind": "text", "value": later_encoded}
+        assert execution_records(runtime) == records
+        later = runtime.invoke(capture_command(runtime, nodes["planner"], "plan-later"))
+        assert later["error"] is None, later
+        later_record = runtime.inspect(later["refs"]["execution"])["body"]
+        assert later_record["status"] == "succeeded"
+        assert later_record["dispatch"] == "not_dispatched"
+        assert later_record["inputs"] == {"request": expected_input}
+        assert later_record["outputs"] == {"plan": later_output}
+        # Caller mutations and later graph inputs cannot rewrite captured evidence.
+        data["items"].clear()
+        expected_input["sources"].clear()
+        assert runtime.inspect(later["refs"]["execution"])["body"] == later_record
+        assert runtime.inspect(receipt["refs"]["execution"])["body"] == first
+        assert saved(runtime, receipt, "plan") == expected_output
+        before_reopen = execution_records(runtime)
+        assert len(before_reopen) == 2
+        assert sentinel.read_bytes() == b"untouched\n"
+
+    with open_workspace(workspace) as runtime:
+        assert execution_records(runtime) == before_reopen
+        assert saved(runtime, receipt, "plan") == expected_output
+        assert runtime.inspect(receipt["refs"]["execution"])["body"] == first
+        assert runtime.invoke(original_command) == receipt
+        assert runtime.evaluate({"node": nodes["planner"], "port": "plan"}) == later_output
+        assert execution_records(runtime) == before_reopen
+        assert sentinel.read_bytes() == b"untouched\n"
+
+
+def test_scratch_sink_writes_only_when_explicitly_submitted(tmp_path):
+    sentinel = tmp_path / "effect.txt"
+    sentinel.write_bytes(b"untouched\n")
+    with open_workspace(tmp_path / "workspace") as runtime:
+        _, nodes, _, _, _ = planner_graph(runtime, rational_request(), sentinel)
+        assert execution_records(runtime) == {}
+        assert sentinel.read_bytes() == b"untouched\n"
+        receipt = runtime.invoke(capture_command(runtime, nodes["sink"], "explicit-sink"))
+        assert receipt["error"] is None, receipt
+        records = execution_records(runtime)
+        assert len(records) == 1
+        execution = records[receipt["refs"]["execution"]["object"]]
+        assert execution["target"] == {"node": nodes["sink"], "port": "run"}
+        assert execution["status"] == "succeeded" and execution["dispatch"] == "observed"
+        assert sentinel.read_bytes() == b'untouched\n["first","a","z","low"]\n'
+
+
+@pytest.mark.parametrize("invalid", ["duplicate", "future", "denominator", "item_limit", "selection_limit"])
+def test_invalid_explicit_request_has_no_plan_or_effect_and_can_be_corrected(tmp_path, invalid):
+    data = rational_request()
+    if invalid == "duplicate":
+        data["items"][1]["id"] = "a"  # Also validate ineligible items.
+    elif invalid == "future":
+        data["items"][1]["queued_at"] = 1
+    elif invalid == "denominator":
+        data["aging_seconds"]["denominator"] = 0
+    elif invalid == "item_limit":
+        data["max_items"] = 4
+    else:
+        data["batch_size"] = MAX_ITEMS + 1
+    sentinel = tmp_path / "effect.txt"
+    sentinel.write_bytes(b"untouched\n")
+    with open_workspace(tmp_path / "workspace") as runtime:
+        root, nodes, _, codec, body = planner_graph(runtime, data, sentinel)
+        for node, port in ((nodes["planner"], "plan"), (nodes["consumer"], "value")):
+            failure = runtime.evaluate({"node": node, "port": port})
+            validate_record("Failure", failure)
+            assert failure["error"]["code"] == "invalid_result"
+            assert "value" not in failure
+        assert execution_records(runtime) == {}
+        receipt = runtime.invoke(capture_command(runtime, nodes["planner"], "invalid-plan"))
+        assert receipt["error"] is None, receipt  # Acceptance is not success.
+        failed = runtime.inspect(receipt["refs"]["execution"])["body"]
+        assert failed["status"] == "failed" and failed["dispatch"] == "not_dispatched"
+        assert failed["error"]["code"] == "interrupted"
+        assert failed["outputs"] is None
+        assert "error" in saved(runtime, receipt, "plan")
+        assert len(execution_records(runtime)) == 1
+        assert sentinel.read_bytes() == b"untouched\n"
+        connect_request(runtime, root, rational_request(), codec, body)
+        corrected = runtime.invoke(capture_command(runtime, nodes["planner"], "corrected-plan"))
+        assert corrected["error"] is None, corrected
+        assert runtime.inspect(corrected["refs"]["execution"])["body"]["status"] == "succeeded"
+        assert saved(runtime, corrected, "plan")["value"] == {
+            "kind": "json", "value": ["first", "a", "z", "low"]}
+        assert runtime.inspect(receipt["refs"]["execution"])["body"] == failed
+        assert len(execution_records(runtime)) == 2
+        assert sentinel.read_bytes() == b"untouched\n"
+
+
+def test_old_value_only_declaration_keeps_topology_after_new_publication_and_reopen(tmp_path):
+    with open_workspace(tmp_path) as runtime:
+        root = page(runtime)
+        code = retained_code(runtime, root, queue_policy)
+        old_body = definition(code)
+        old_body["ports"] = [port for port in old_body["ports"] if port["id"] != "run"]
+        old = put(runtime, old_body)
+        node = edit(runtime, root, [add("old", old, {
+            "request": {"kind": "json", "value": rational_request()}})])["refs"]["old"]
+        current = put(runtime, definition(code))
+        assert current != old
+    with open_workspace(tmp_path) as runtime:
+        assert runtime.inspect(old["ref"])["body"] == old_body
+        assert runtime.inspect(node)["body"]["definition"] == old
+        assert runtime.evaluate({"node": node, "port": "plan"})["value"] == {
+            "kind": "json", "value": ["first", "a", "z", "low"]}
+        refused = runtime.invoke(capture_command(runtime, node, "old-run"))
+        assert refused["error"]["code"] == "missing_port"
+        assert execution_records(runtime) == {}
+
+
+def test_planner_source_digest_mismatch_is_refused_before_publication(tmp_path):
+    with open_workspace(tmp_path) as runtime:
+        root = page(runtime)
+        code = retained_code(runtime, root, queue_policy)
+        actual = code["sha256"]
+        code["sha256"] = "0" * 64
+        rejected = runtime.invoke({"id": "wrong-source", "op": "definition.put",
+                                   "args": {"body": definition(code)}})
+        assert rejected["error"]["code"] == "integrity_error"
+        assert rejected["refs"] == {}
+        assert execution_records(runtime) == {}
+        code["sha256"] = actual
+        put(runtime, definition(code))
+        assert execution_records(runtime) == {}
