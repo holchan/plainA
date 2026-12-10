@@ -13,8 +13,9 @@ import pytest
 
 from plaina import math_nodes
 from plaina.api import ApiError
-from plaina.math_nodes import calculate, math_definition
+from plaina.math_nodes import calculate, math_definition, sum_values
 from plaina.runtime import open_workspace
+from plaina.sources import FileStore
 from test_runtime import add, binding, command, definition, edit, page, port, put, saved, submit
 
 
@@ -62,11 +63,269 @@ def host(tmp_path):
         yield runtime, root, code
 
 
+def numeric_producers(host, values):
+    runtime, root, code = host
+    assert isinstance(runtime.sources, FileStore)
+    schema = math_definition(code, "add")["ports"][1]["type"]
+    source = '''
+def execute(context, inputs):
+    state = context.runtime.read({"kind": "state_current", "instance": context.instance})
+    return {"value": {"value": {"kind": "json", "value": state["value"]["value"]["number"]},
+                      "sources": state["sources"]}}
+'''
+    file = command(runtime, "file.create", {"owner": root, "relative_path": "numbers.py",
+        "content": source, "encoding": "utf-8", "immutable": True})["refs"]["file"]
+    capture = command(runtime, "source.capture", {"file": file})["refs"]["capture"]
+    producer = put(runtime, {"ports": [port("value", schema=schema)], "defaults": {},
+        "state": {"schema": {"type": "object", "required": ["number"],
+            "additionalProperties": False, "properties": {"number": {"type": "number"}}},
+            "initial": {"number": 0}},
+        "execution": {"behavior": "pure", "effects": []},
+        "implementation": {"kind": "python", "code": {
+            **code, "source": capture, "sha256": hashlib.sha256(source.encode()).hexdigest(),
+            "entrypoint": "execute"}}})
+    # Both placement and connection storage order differ from binding order a,c,b.
+    refs = edit(runtime, root, [add(key, producer, initial={"number": value})
+        for key, value in zip(("a", "b", "c"), (values[0], values[2], values[1]))])["refs"]
+    edit(runtime, root, [binding(("b", "value"), ("sum", "values"), 30),
+        binding(("a", "value"), ("sum", "values"), 10),
+        binding(("c", "value"), ("sum", "values"), 20)])
+    return refs
+
+
 def place(host, operation):
     runtime, root, code = host
     definition = put(runtime, math_definition(code, operation))
     node = edit(runtime, root, [add(operation, definition)])["refs"][operation]
     return node, definition
+
+
+@pytest.mark.parametrize("values,expected", [
+    ([], 0), ([7], 7), ([-2.5], -2.5), ([4, 4, -3], 5),
+    ([-7, -12, 5], -14), ([2**200 + 1, 3, -(2**200)], 4),
+    ([2**200 + 1, 3], 2**200 + 4), ([3] * 1024, 3072),
+    ([1e16, -1e16, 1], 1.0), ([1e16, 1, -1e16], 0.0),
+])
+def test_sum_values_exact_answers_order_types_and_unchanged_inputs(values, expected):
+    original = values.copy()
+    result = sum_values(values)
+    assert result == expected
+    assert type(result) is type(expected)
+    assert values == original
+
+
+def test_sum_values_exact_rational_oracle_for_mixed_binary_floats():
+    # These representable fractions have no rounding at intermediate boundaries.
+    result = sum_values([-3.625, 2, 1.75, -0.125])
+    assert Fraction(result) == Fraction(-29, 8) + 2 + Fraction(7, 4) - Fraction(1, 8)
+    assert type(result) is float
+
+
+class IntegerSubclass(int):
+    pass
+
+
+class FloatSubclass(float):
+    pass
+
+
+class ListSubclass(list):
+    pass
+
+
+@pytest.mark.parametrize("invalid", [True, False, None, "private-operand-7351", [], {},
+    Decimal("7351.25"), Fraction(7351, 4), IntegerSubclass(7351), FloatSubclass(7351.25),
+    float("nan"), float("inf"), float("-inf")])
+def test_sum_values_refuses_invalid_members_without_payload_or_mutation(invalid):
+    values = [11, invalid, 13]
+    original = values.copy()
+    with pytest.raises(ApiError) as failure:
+        sum_values(values)
+    assert failure.value.error == {
+        "code": "invalid_command", "message": (
+            "right must be finite" if type(invalid) is float else
+            "right must be an integer or float, excluding booleans"),
+        "refs": [], "evidence": [],
+    }
+    assert all(value is before for value, before in zip(values, original))
+
+
+@pytest.mark.parametrize("invalid", [None, True, "123", (1, 2), {1, 2}, {},
+    ListSubclass([1, 2]), iter([1, 2]), [1] * 1025])
+def test_sum_values_requires_a_bounded_builtin_list(invalid):
+    with pytest.raises(ApiError) as failure:
+        sum_values(invalid)
+    assert failure.value.error == {"code": "invalid_command",
+        "message": "values must be a list of at most 1024 numbers", "refs": [], "evidence": []}
+    if type(invalid) is list:
+        assert invalid == [1] * 1025
+
+
+@pytest.mark.parametrize("values,message", [
+    ([1e308, 1e308, -1e308], "Arithmetic result is nonfinite; use smaller operands"),
+    ([10**400, 0.5, -(10**400)], "Arithmetic overflow; use smaller operands"),
+    ([0.5, 10**400], "Arithmetic overflow; use smaller operands"),
+])
+def test_sum_values_refuses_intermediate_overflow_without_partial_total(values, message):
+    original = values.copy()
+    with pytest.raises(ApiError) as failure:
+        sum_values(values)
+    assert failure.value.error == {
+        "code": "invalid_result", "message": message, "refs": [], "evidence": []}
+    assert values == original
+
+
+def test_sum_definition_and_empty_runtime_fold(host):
+    runtime, _, code = host
+    original = deepcopy(code)
+    node, ref = place(host, "sum")
+    body = runtime.inspect(ref["ref"])["body"]
+    assert code == original
+    assert body["ports"] == [port("run", "in", action=True),
+        port("values", "in", schema=math_definition(code, "add")["ports"][1]["type"], many=True),
+        port("value", schema=math_definition(code, "add")["ports"][1]["type"])]
+    assert body["implementation"]["code"] == {**code, "entrypoint": "execute_sum"}
+    assert body["execution"] == {"behavior": "pure", "effects": []}
+    assert body["state"] == {
+        "schema": {"type": "object", "additionalProperties": False}, "initial": {}}
+    assert body["defaults"] == {}
+    cursor = runtime.inspect(node)["cursor"]
+    assert runtime.evaluate({"node": node, "port": "value"})["value"] == tagged(0)
+    assert runtime.changes(cursor)["changes"] == []
+    receipt = submit(runtime, node, "empty-sum")
+    execution = runtime.inspect(receipt["refs"]["execution"])["body"]
+    assert execution["inputs"] == {"values": {"value": tagged([]), "sources": []}}
+    assert saved(runtime, receipt)["value"] == tagged(0)
+    assert type(saved(runtime, receipt)["value"]["value"]) is int
+    with pytest.raises(ApiError) as failure:
+        calculate("sum", 1, 2)
+    assert failure.value.error["code"] == "invalid_declaration"
+
+
+@pytest.mark.parametrize("values,expected,changed,updated", [
+    ([2**60 + 1, -7, 3], 1152921504606846973, 8, 1152921504606846978),
+    ([1e16, -1e16, 1], 1.0, 2, 2.0),
+    ([1e16, 1, -1e16], 0.0, 0, 1e16),
+])
+def test_sum_order_provenance_consumers_and_durable_occurrences(host, tmp_path,
+        values, expected, changed, updated):
+    runtime, root, code = host
+    node, _ = place(host, "sum")
+    refs = numeric_producers(host, values)
+    consumer, _ = place(host, "greater_than")
+    edit(runtime, root, [binding(("sum", "value"), ("greater_than", "left"))])
+    # An effectful downstream consumer provides a real sink boundary.
+    sink_path = tmp_path / "sink.txt"
+    schema = math_definition(code, "add")["ports"][1]["type"]
+    sink = definition(runtime, runtime.sources, '''
+from pathlib import Path
+def execute(context, inputs):
+    path = context.runtime.inspect(context.instance)["body"]["settings"]["sink"]
+    with Path(path).open("a", encoding="utf-8") as stream:
+        stream.write(str(inputs["input"]["value"]["value"]) + "\\n")
+    return {"value": inputs["input"]}
+''', [port("run", "in", action=True), port("input", "in", schema=schema),
+        port("value", schema=schema)], "explicit", ["local_commit"])
+    sink_node = edit(runtime, root, [add("sink", sink, {"sink": str(sink_path)}),
+        binding(("sum", "value"), ("sink", "input"))])["refs"]["sink"]
+    source_observations = [runtime.evaluate({"node": refs[key], "port": "value"})
+                           for key in ("a", "c", "b")]
+    cursor = runtime.inspect(root)["cursor"]
+    current = runtime.evaluate({"node": node, "port": "value"})
+    assert current["value"] == tagged(expected)
+    assert type(current["value"]["value"]) is type(expected)
+    for observation in source_observations:
+        for source in observation["sources"]:
+            assert source in current["sources"]
+    assert runtime.changes(cursor)["changes"] == []
+    assert not sink_path.exists()
+    receipt = submit(runtime, node, "original-sum")
+    original_body = runtime.inspect(receipt["refs"]["execution"])["body"]
+    assert original_body["status"] == "succeeded"
+    assert original_body["dispatch"] == "not_dispatched"
+    assert original_body["inputs"]["values"]["value"] == tagged([tagged(v) for v in values])
+    for observation in source_observations:
+        for source in observation["sources"]:
+            assert source in original_body["inputs"]["values"]["sources"]
+    original = saved(runtime, receipt)
+    assert original == current
+    over = submit(runtime, consumer, "compare-total", {"right": tagged(expected - 1)})
+    assert saved(runtime, over)["value"] == tagged(True)
+    for source in original["sources"]:
+        assert source in saved(runtime, over)["sources"]
+    command(runtime, "state.compare_set", {"instance": refs["b"], "expected_revision": "s0",
+        "value": {"number": changed}})
+    assert saved(runtime, receipt) == original
+    fresh = submit(runtime, node, "updated-sum")
+    assert saved(runtime, fresh)["value"] == tagged(updated)
+    assert saved(runtime, fresh)["sources"] != original["sources"]
+    assert not sink_path.exists()
+    submit(runtime, sink_node, "explicit-sink")
+    assert sink_path.read_text() == str(updated) + "\n"
+    workspace = runtime.workspace.path
+    runtime.close()
+    with open_workspace(workspace) as reopened:
+        cursor = reopened.inspect(root)["cursor"]
+        assert submit(reopened, node, "original-sum") == receipt
+        assert submit(reopened, node, "updated-sum") == fresh
+        assert saved(reopened, receipt) == original
+        assert reopened.inspect(receipt["refs"]["execution"])["body"] == original_body
+        assert saved(reopened, fresh)["value"] == tagged(updated)
+        assert reopened.changes(cursor)["changes"] == []
+        assert sink_path.read_text() == str(updated) + "\n"
+
+
+def test_sum_runtime_overflow_publishes_nothing_and_corrected_explicit_work_succeeds(host):
+    runtime, _, _ = host
+    node, _ = place(host, "sum")
+    refs = numeric_producers(host, [1e308, 1e308, -1e308])
+    failed = submit(runtime, node, "overflow-sum")
+    body = runtime.inspect(failed["refs"]["execution"])["body"]
+    assert body["status"] == "failed"
+    assert body["dispatch"] == "not_dispatched"
+    assert body["outputs"] is None
+    assert body["error"] == {"code": "invalid_result",
+        "message": "Arithmetic result is nonfinite; use smaller operands", "refs": [], "evidence": []}
+    assert saved(runtime, failed)["error"]["code"] == "execution_unsuccessful"
+    command(runtime, "state.compare_set", {"instance": refs["c"], "expected_revision": "s0",
+        "value": {"number": -1e308}})
+    valid = submit(runtime, node, "corrected-sum")
+    assert saved(runtime, valid)["value"] == tagged(-1e308)
+    assert runtime.inspect(failed["refs"]["execution"])["body"] == body
+
+
+@pytest.mark.parametrize("invalid", [True, None, "private-operand-7351"])
+def test_sum_bad_producer_publishes_no_result_and_corrected_state_can_run(host, invalid):
+    runtime, root, code = host
+    node, _ = place(host, "sum")
+    schema = math_definition(code, "sum")["ports"][1]["type"]
+    # Trusted source can violate its declaration; use real output validation.
+    producer = definition(runtime, runtime.sources, '''
+def execute(context, inputs):
+    state = context.runtime.read({"kind": "state_current", "instance": context.instance})
+    return {"value": {"value": {"kind": "json", "value": state["value"]["value"]["number"]},
+                      "sources": state["sources"]}}
+''', [port("value", schema=schema)], state={
+        "schema": {"type": "object", "required": ["number"],
+                   "additionalProperties": False, "properties": {"number": {}}},
+        "initial": {"number": invalid}})
+    upstream = edit(runtime, root, [add("bad", producer),
+        binding(("bad", "value"), ("sum", "values"))])["refs"]["bad"]
+    cursor = runtime.inspect(root)["cursor"]
+    assert runtime.evaluate({"node": node, "port": "value"})["error"]["code"] == "invalid_result"
+    rejected = runtime.invoke({"id": "bad-producer-sum", "op": "execution.submit", "args": {
+        "target": {"node": node, "port": "run"},
+        "expected_definition": runtime.inspect(node)["body"]["definition"]["revision"],
+        "inputs": {}, "parent": None}})
+    assert rejected["disposition"] == "rejected"
+    assert rejected["error"]["code"] == "invalid_result"
+    assert rejected["refs"] == {}
+    assert "private-operand-7351" not in str(rejected)
+    assert runtime.changes(cursor)["changes"] == []
+    command(runtime, "state.compare_set", {"instance": upstream,
+        "expected_revision": "s0", "value": {"number": 17}})
+    corrected = submit(runtime, node, "corrected-producer-sum")
+    assert saved(runtime, corrected)["value"] == tagged(17)
 
 
 @pytest.mark.parametrize("operation,left,right,expected", CASES)
