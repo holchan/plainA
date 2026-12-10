@@ -57,7 +57,10 @@ export function mountTabs({ container, state, onChange }) {
   let disposed = false;
   let composing = false;
   let replacingHeaders = false;
+  let gesture = null;
+  let suppressClick = false;
   const document = container.ownerDocument;
+  const window = document.defaultView;
   const root = document.createElement('div');
   root.className = 'plaina-tabs';
   const list = document.createElement('div');
@@ -123,6 +126,7 @@ export function mountTabs({ container, state, onChange }) {
   }
 
   function publish(next, focus) {
+    cancelGesture();
     current = next;
     render(focus);
     // The receiver can retain/mutate this value or synchronously call setState.
@@ -136,13 +140,131 @@ export function mountTabs({ container, state, onChange }) {
 
   function moveTab(id, offset) {
     const index = current.tabs.findIndex(tab => tab.id === id);
-    const destination = index + offset;
+    moveTo(id, index + offset);
+  }
+
+  function moveTo(id, destination) {
+    const index = current.tabs.findIndex(tab => tab.id === id);
     if (index < 0 || destination < 0 || destination >= current.tabs.length) return;
+    if (index === destination) return;
     const tabs = [...current.tabs];
     const [tab] = tabs.splice(index, 1);
     tabs.splice(destination, 0, tab);
     publish({ ...current, tabs }, { action: 'activate', id });
   }
+
+  function cancelGesture() {
+    const previous = gesture;
+    if (!previous) return;
+    gesture = null;
+    previous.events.abort();
+    window.cancelAnimationFrame(previous.frame);
+    previous.marker?.remove();
+    list.classList.remove('plaina-tabs-dragging');
+    if (list.hasPointerCapture(previous.pointerId)) list.releasePointerCapture(previous.pointerId);
+  }
+
+  function insideStrip(x, y) {
+    const box = list.getBoundingClientRect();
+    return x >= box.left && x < box.left + list.clientWidth
+      && y >= box.top && y < box.top + list.clientHeight;
+  }
+
+  function previewInsertion() {
+    const { x, y, id, marker } = gesture;
+    marker.hidden = !insideStrip(x, y);
+    const headers = [...list.querySelectorAll('[role="tab"]')]
+      .filter(header => header.dataset.id !== id);
+    const index = headers.findIndex(header => {
+      const box = header.getBoundingClientRect();
+      return x < box.left + box.width / 2;
+    });
+    gesture.destination = index < 0 ? headers.length : index;
+    const next = headers[gesture.destination];
+    const boundary = next ? next.parentElement.getBoundingClientRect().left
+      : list.querySelector('.plaina-tabs-item:last-of-type').getBoundingClientRect().right;
+    marker.style.left = `${boundary - list.getBoundingClientRect().left + list.scrollLeft}px`;
+  }
+
+  function scrollDuringDrag(time) {
+    if (!gesture?.dragging) return;
+    const box = list.getBoundingClientRect();
+    const elapsed = Math.min(time - (gesture.time ?? time), 32);
+    gesture.time = time;
+    if (insideStrip(gesture.x, gesture.y)) {
+      const edge = Math.min(32, list.clientWidth / 4);
+      const left = Math.max(0, 1 - (gesture.x - box.left) / edge);
+      const right = Math.max(0, 1 - (box.left + list.clientWidth - gesture.x) / edge);
+      // scrollLeft is clamped by the browser to this strip's actual bounds.
+      list.scrollLeft += (right - left) * elapsed * 0.6;
+      previewInsertion();
+    }
+    gesture.frame = window.requestAnimationFrame(scrollDuringDrag);
+  }
+
+  list.addEventListener('pointerdown', event => {
+    if (gesture || event.defaultPrevented || composing || event.pointerType !== 'mouse'
+        || !event.isPrimary || event.button !== 0 || event.altKey || event.ctrlKey
+        || event.metaKey || event.shiftKey || event.getModifierState('AltGraph')) return;
+    const header = event.target.closest('[role="tab"]');
+    if (!header || !list.contains(header)) return;
+    const listeners = new window.AbortController();
+    gesture = { id: header.dataset.id, pointerId: event.pointerId,
+      startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY,
+      dragging: false, events: listeners, frame: 0 };
+    const options = { signal: listeners.signal };
+    window.addEventListener('pointermove', move => {
+      if (move.pointerId !== gesture.pointerId) return;
+      if (!(move.buttons & 1)) { cancelGesture(); return; }
+      gesture.x = move.clientX;
+      gesture.y = move.clientY;
+      if (!gesture.dragging) {
+        if (Math.hypot(gesture.x - gesture.startX, gesture.y - gesture.startY) < 5) return;
+        gesture.dragging = true;
+        suppressClick = true;
+        list.setPointerCapture(gesture.pointerId);
+        list.classList.add('plaina-tabs-dragging');
+        gesture.marker = document.createElement('span');
+        gesture.marker.className = 'plaina-tabs-insertion';
+        gesture.marker.setAttribute('aria-hidden', 'true');
+        list.append(gesture.marker);
+        gesture.frame = window.requestAnimationFrame(scrollDuringDrag);
+      }
+      move.preventDefault();
+      previewInsertion();
+    }, options);
+    window.addEventListener('pointerup', up => {
+      if (up.pointerId !== gesture.pointerId) return;
+      const { id, dragging } = gesture;
+      let destination;
+      if (dragging && insideStrip(up.clientX, up.clientY)) {
+        gesture.x = up.clientX;
+        gesture.y = up.clientY;
+        previewInsertion();
+        destination = gesture.destination;
+      }
+      cancelGesture();
+      if (destination !== undefined) moveTo(id, destination);
+    }, options);
+    const cancelPointer = signal => {
+      if (signal.pointerId === gesture.pointerId) cancelGesture();
+    };
+    window.addEventListener('pointercancel', cancelPointer, options);
+    list.addEventListener('lostpointercapture', cancelPointer, options);
+    window.addEventListener('dragstart', drag => drag.preventDefault(), options);
+    window.addEventListener('keydown', key => {
+      if (key.key !== 'Escape' || key.defaultPrevented || composing || key.isComposing
+          || key.keyCode === 229 || key.altKey || key.ctrlKey || key.metaKey || key.shiftKey
+          || key.getModifierState('AltGraph')) return;
+      key.preventDefault();
+      cancelGesture();
+    }, options);
+  }, { signal: events.signal });
+
+  // Capture can retarget the trailing click, and rendering can replace its header.
+  // Keep suppression through cancellation, but never consume the next separate press.
+  root.addEventListener('pointerdown', () => { suppressClick = false; },
+    { capture: true, signal: events.signal });
 
   function closeTab(id) {
     const index = current.tabs.findIndex(tab => tab.id === id);
@@ -163,6 +285,12 @@ export function mountTabs({ container, state, onChange }) {
   }
 
   root.addEventListener('click', event => {
+    if (suppressClick && event.detail > 0) {
+      suppressClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     const button = event.target.closest('button');
     if (!button || !root.contains(button)) return;
     if (button.dataset.action === 'activate') activate(button.dataset.id);
@@ -213,6 +341,7 @@ export function mountTabs({ container, state, onChange }) {
     setState(state) {
       if (disposed) return;
       const next = snapshot(state);
+      cancelGesture();
       const openIds = new Set(next.tabs.map(tab => tab.id));
       closed = closed.filter(entry => !openIds.has(entry.tab.id));
       current = next;
@@ -221,6 +350,7 @@ export function mountTabs({ container, state, onChange }) {
     destroy() {
       if (disposed) return;
       disposed = true;
+      cancelGesture();
       events.abort();
       closed = [];
       root.remove();

@@ -69,6 +69,36 @@ history, and leaves existing host content alone. Repeated destruction and later
 `setState` calls have no effect. Multiple mounts have independent state,
 callbacks, focus handling and history.
 
+## Mouse arrangement
+
+Press a header with the primary mouse button, without modifiers, then move at
+least five CSS pixels to begin arranging tabs. A shorter press/release keeps
+ordinary click activation. Close/Reopen controls, other mouse buttons, touch/pen,
+an already cancelled press and an active composition lifecycle do not start a
+reorder. The keyboard shortcuts below remain the accessible alternative.
+
+During a drag, an insertion marker advances as the pointer crosses visible
+header midpoints. The accepted order and `onChange` stay unchanged until release.
+Dragging near either horizontal edge scrolls that strip within its actual bounds,
+so initially hidden headers can become drop targets. Release inside the same
+strip to move the dragged header to the indicated position. A changed order
+emits one snapshot, retains the active ID even for an inactive dragged header,
+and focuses the dragged header by stable ID. Returning to the original position
+emits nothing. The drag's trailing click cannot activate or close a header; a
+separate ordinary click still works.
+
+Release outside the strip, press unmodified Escape, or cancel/lose pointer capture
+to discard the preview. Escape already consumed by the host, modified Escape and
+composing keys are left alone. A valid authoritative `setState` or `destroy()`
+also cancels the gesture, stopping its animation, capture and temporary listeners.
+Invalid `setState` leaves both accepted state and the usable gesture intact.
+A synchronous host acceptance or override in the drop callback wins silently.
+
+Mouse arrangement changes only presentation. Complete tab/state metadata and
+host-owned contents remain intact; it performs no save, load, fetch, submission
+or execution. Closing a dragged tab records its new index, and reopen restores
+that position and metadata through the existing history.
+
 ## Close, reopen and keyboard use
 
 - Clicking a header activates it. Selecting the active header again emits no
@@ -123,8 +153,8 @@ current index; reopen restores that position using the clamped-index rule above.
 History exists only for closes performed in this mount. `setState` retains that
 history, dropping entries whose IDs are already open to prevent duplicates.
 External removals are not recorded as closes. Remount to start a different
-workspace with empty history. Reload/restart restoration, tab creation, rename,
-drag reordering and global reopen shortcuts are not supplied. Closing/reopening
+workspace with empty history. Reload/restart restoration, tab creation, rename
+and global reopen shortcuts are not supplied. Closing/reopening
 a header never deletes, reloads or executes its underlying content; retain that
 content by stable tab ID in the host. Tab panel DOM and any `aria-controls`
 relationships belong to the host, so the component creates no placeholder panels.
@@ -140,10 +170,16 @@ node --test tests/browser/test_tabs.mjs
 Chrome/Edge are discovered at common locations, or set `PLAINA_BROWSER` to an
 explicit Chromium executable. Missing prerequisites fail rather than skip.
 The suite owns an ephemeral loopback server, temporary browser profile and hidden
-headless process. It drives real clicks and keys and reads selection, focus,
+headless process. It drives real mouse press/move/release sequences, clicks and
+keys and reads selection, focus,
 callback snapshots, literal titles, atomic non-JSON rejection and independent
 mount behavior. Reorder checks include synchronous host overrides and actual
-header/scroll geometry in a constrained-width strip. Set
+header/scroll geometry in a constrained-width strip, including initially offscreen
+mouse drop targets in both directions. Pointer tests verify silent previews,
+thresholds, no-op returns, outside release, Escape, authoritative replacements,
+complete Unicode snapshots, frozen inputs and retained DOM after teardown.
+Pointercancel/lostcapture lifecycle signals are injected separately; movement
+and drop targeting use Chromium mouse hit testing. Set
 `PLAINA_COMPONENT_ASSETS` to an installed `plaina/web` directory to serve those
 exact JS/CSS bytes instead; missing resources fail without a checkout fallback.
 These are component checks, not a complete workspace host or assistive-technology

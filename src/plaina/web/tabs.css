@@ -7,6 +7,7 @@
 }
 
 .plaina-tabs .plaina-tabs-list {
+  position: relative;
   display: flex;
   min-width: 0;
   overflow-x: auto;
@@ -30,10 +31,26 @@
 }
 
 .plaina-tabs [role="tab"] {
+  user-select: none;
   max-width: 20rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.plaina-tabs .plaina-tabs-dragging,
+.plaina-tabs .plaina-tabs-dragging button {
+  cursor: grabbing;
+}
+
+.plaina-tabs .plaina-tabs-insertion {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  margin-left: -2px;
+  background: #245894;
+  pointer-events: none;
 }
 
 .plaina-tabs [aria-selected="true"] {
