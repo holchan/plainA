@@ -2,7 +2,8 @@
 
 `plaina.graph_clipboard` copies selected canvas nodes and their internal edges,
 then pastes them with fresh node/edge identities and an explicit position offset.
-It also deletes selected presentation nodes together with every incident wire.
+It also deletes selected presentation nodes together with every incident wire,
+or removes exact selected wires while retaining all nodes.
 These are synchronous Python data transformations. The caller owns the graph,
 clipboard, ID allocation and publication of an accepted edit. These operations never
 save, execute nodes, invoke graph callbacks, access the system clipboard,
@@ -109,10 +110,49 @@ assert history.redo() == deleted.graph
 assert len(graph["nodes"]) == 2  # Input remains unchanged.
 ```
 
+`delete_edges(graph, selected_edge_ids)` accepts a built-in list of unique,
+existing edge IDs and returns the same `DeleteResult`. `removed_node_ids` is
+always `()`, and `removed_edge_ids` lists the selected IDs in source edge order,
+regardless of selection order. Only the exact selected wires are removed: one
+parallel wire can be removed independently, as can a self edge or part of a cycle.
+Selection uses the edge namespace even when a node has the same ID. Every node,
+port, value, coordinate, graph field and surviving edge/endpoint attribute remains
+unchanged, in source order. An empty selection returns detached unchanged data;
+selecting all edges retains all nodes and graph metadata.
+
+For an undoable wire edit, using the original `graph` above:
+
+```python
+from plaina.graph_clipboard import delete_edges
+
+wire_history = EditHistory(graph)
+removed = delete_edges(graph, ["content"])
+assert removed.removed_node_ids == ()
+assert removed.removed_edge_ids == ("content",)
+assert removed.graph["nodes"] == graph["nodes"]
+assert removed.graph["edges"] == []
+assert wire_history.record(graph, removed.graph, label="Remove content wire")
+assert len(wire_history) == 1
+assert wire_history.undo() == graph
+assert wire_history.redo() == removed.graph
+```
+
+Edge deletion validates the complete graph and selection before returning,
+including unselected records and empty selections. Non-list JSON selections or
+more than 5,000 IDs raise `invalid_selection`; malformed IDs raise `invalid_id`,
+duplicates raise `duplicate_selection`, and absent edge IDs raise
+`unknown_selection`. Codec errors retain their serialization categories (for
+example, `unsupported_type` for a tuple or custom object and `byte_limit` for an
+oversized selection). Malformed unselected endpoints raise `invalid_endpoint`.
+No IDs are ignored and no graph data is repaired. Refusal mutates neither input
+and returns no partial edit. Correct the selection and retry before recording it.
+This operation takes no allocator, reads no referenced sources and invokes no
+callbacks or execution.
+
 Call `record` only after deletion succeeds; a rejected deletion adds no history
 entry. Undo and redo restore presentation snapshots without executing nodes or
 reversing external effects. Deletion does not delete Runtime instances,
-definitions, referenced files or execution evidence. This API supplies no browser
+definitions, Runtime Bindings, referenced files or execution evidence. This API supplies no browser
 Delete-key wiring or workspace publication.
 
 ## Graph shape and bounds
@@ -145,7 +185,7 @@ Frozen result wrappers contain caller-editable graphs/maps.
 Each complete input and output graph is limited to 1,048,576 compact UTF-8 JSON
 bytes, 32 container levels and 100,000 key/value occurrences using
 `plaina.serialization`. Selection and offset data use the same codec bounds;
-selections contain at most 1,000 node IDs.
+node selections contain at most 1,000 IDs and edge selections at most 5,000 IDs.
 Graphs allow at most 1,000 nodes, 5,000 edges and 256 ports per node. IDs contain
 1–256 UTF-8 bytes without C0 controls or DEL. Coordinates and offsets are finite
 numbers in canvas units within ±1,000,000,000, excluding booleans. Shifted
@@ -183,7 +223,7 @@ python -m pytest tests/test_graph_clipboard.py tests/test_edit_history.py tests/
 ```
 
 Tests use independent expected graph records for copy, JSON roundtrip, paste and
-recopy; partial/empty/complete deletion; incoming/outgoing boundary edges; offsets;
+recopy; partial/empty/complete node and edge deletion; incoming/outgoing boundary edges; offsets;
 cycles, self and parallel edges; preserved
 ports, values and attributes; collisions and allocator failures; hostile objects;
 finite size/depth/count limits; and independent nested mutation checks. Deletion
