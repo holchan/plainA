@@ -28,7 +28,10 @@ a no-op. `before` must equal the current history state; a different value
 raises `EditHistoryError` with code `stale_before`. This check prevents a stale
 view from overwriting a newer local edit. Equality ignores object key insertion
 order, preserves list order and distinguishes scalar types (`True`, `1` and
-`1.0` are distinct). `undo()` and `redo()` return `None` at their respective
+`1.0` are distinct). Built-in floating `0.0` and `-0.0` are distinct at every
+nested location; same-sign zeros and equal finite nonzero floats remain equal.
+This equality rule applies to stale-before checks, records, group previews,
+commits and no-op coalescing. `undo()` and `redo()` return `None` at their respective
 ends. `current`, `edits`, and all snapshot results are fresh copies; mutating
 inputs or returned snapshots never changes the retained history.
 
@@ -44,6 +47,18 @@ Snapshots may be any strict JSON value. This module does not enforce a graph
 schema, calculate node deletions or repair connections. The caller supplies
 complete before/after snapshots, including removed nodes and their incident
 connections, so undo restores them together.
+
+A sign-only edit is reversible even though Python's `==` equates the zeros:
+
+```python
+from math import copysign
+
+zeros = EditHistory({"value": 0.0})
+assert zeros.record({"value": 0.0}, {"value": -0.0}, label="zero sign")
+assert copysign(1.0, zeros.undo()["value"]) == 1.0
+assert copysign(1.0, zeros.redo()["value"]) == -1.0
+assert (zeros.undo_count, zeros.redo_count) == (1, 0)
+```
 
 ## Grouping a drag
 
@@ -112,6 +127,9 @@ JSON syntax and escaping count. Equal snapshots count again in each transition;
 there is no deduplication discount. Undo/redo only moves the cursor, leaving
 `retained_bytes` unchanged. Empty history reports zero. Group previews count
 only when their one final transition commits.
+
+At the root, a transition between `0.0` and `-0.0` costs seven bytes
+(`b'0.0'` plus `b'-0.0'`), plus any UTF-8 label bytes.
 
 For example, numeric snapshots have costs equal to their decimal JSON lengths:
 
