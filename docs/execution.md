@@ -47,6 +47,24 @@ detached JSON. Capture/copy mutable inputs explicitly before submitting when
 later edits must not affect a run. Results are not automatically logged or
 serialized; handle their potentially sensitive contents accordingly.
 
+Both `wait` and `wait_any` accept `timeout=None` for indefinite observation, or a
+finite nonnegative built-in `int` or `float` in seconds. Booleans, numeric
+subclasses, negative values, NaN, infinity and other types raise `ValueError`,
+even when the selected job is already terminal. This deliberately replaces
+`wait`'s previous inconsistent acceptance of invalid values. Correct the timeout
+and observe again; validation does not change retained records or callback work.
+With a valid timeout, unknown or forgotten IDs still raise `KeyError`.
+
+Each call uses one monotonic observation budget across all wakes. Actual condition
+waits are capped at the platform's `threading.TIMEOUT_MAX`; large finite budgets
+such as `1e100` and `10**1000` can observe completion without overflow or converting
+the huge integer to a float. Zero polls current terminal state and raises
+`TimeoutError` for unfinished work. An observation timeout leaves work running;
+a later valid wait retrieves the original result, value and exception objects.
+Observation never invokes, retries, cancels or forgets a callback. A callback can
+retrieve an already terminal result from its executor, but waiting on unfinished
+work there raises `RuntimeError` to prevent a bounded-pool deadlock.
+
 ### Consume independent results in the foreground
 
 Use `wait_any` to handle a ready independent result while another selected
@@ -86,9 +104,7 @@ caller's selection order wins. This does not establish physical callback
 completion order. Independent waiters can receive the same `JobResult`, value
 and exception objects. No observer claims a job or invokes/retries a callback.
 
-`timeout=None` waits indefinitely. A finite nonnegative `int` or `float` timeout
-in seconds (excluding booleans) supplies one total observation budget across
-all wakes; invalid timeouts raise `ValueError`, even for already terminal work.
+The timeout contract above also applies to the whole `wait_any` selection.
 An expired budget raises `TimeoutError` without changing selected jobs. A
 corrected selection or later wait can still retrieve the original results.
 Unselected completion cannot satisfy the wait. Selected completion or

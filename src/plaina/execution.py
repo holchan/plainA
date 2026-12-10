@@ -103,26 +103,16 @@ class JobExecutor:
         with self._condition:
             return tuple(self._jobs.values())
 
-    def wait(self, job_id: str, timeout: float | None = None) -> JobResult:
+    def wait(self, job_id: str, timeout: int | float | None = None) -> JobResult:
         """Return a terminal snapshot, or raise TimeoutError without cancellation.
 
         A worker cannot wait for unfinished work in its own executor: bounded
         pools cannot guarantee capacity for recursively submitted work.
         """
-        with self._condition:
-            result = self._jobs[job_id]
-            if result.status in _TERMINAL:
-                return result
-            if current_thread() in self._threads:
-                raise RuntimeError("A callback cannot wait for its own executor")
-            if not self._condition.wait_for(
-                    lambda: job_id not in self._jobs or
-                    self._jobs[job_id].status in _TERMINAL, timeout):
-                raise TimeoutError("Job is not terminal")
-            return self._jobs[job_id]
+        return self._wait((job_id,), timeout, "Job is not terminal")
 
     def wait_any(self, job_ids: list[str] | tuple[str, ...],
-                 timeout: float | None = None) -> JobResult:
+                 timeout: int | float | None = None) -> JobResult:
         """Observe one retained terminal result in caller selection order.
 
         Freeze a nonempty, unique list/tuple of IDs, bounded by max_jobs. Check
@@ -139,6 +129,11 @@ class JobExecutor:
             raise ValueError("job_ids must contain nonempty string IDs")
         if len(set(selected)) != len(selected):
             raise ValueError("job_ids must be unique")
+        return self._wait(selected, timeout, "No selected job is terminal")
+
+    def _wait(self, selected: tuple[str, ...], timeout: int | float | None,
+              timeout_message: str) -> JobResult:
+        """Observe retained records under one validated monotonic budget."""
         if timeout is not None and (
                 type(timeout) not in (int, float) or timeout < 0 or
                 (type(timeout) is float and not isfinite(timeout))):
@@ -157,7 +152,7 @@ class JobExecutor:
                 if timeout is not None:
                     elapsed = monotonic() - started
                     if elapsed >= timeout:
-                        raise TimeoutError("No selected job is terminal")
+                        raise TimeoutError(timeout_message)
                     # Respect the platform wait limit, even for very large ints.
                     remaining = (TIMEOUT_MAX if timeout > elapsed + TIMEOUT_MAX
                                  else timeout - elapsed)
