@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from fractions import Fraction
 from itertools import count
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -46,6 +47,175 @@ def stored_rows(path):
     with closing(sqlite3.connect(path)) as db:
         return (tuple(db.execute("SELECT * FROM meta ORDER BY singleton")),
                 tuple(db.execute("SELECT * FROM items ORDER BY sequence")))
+
+
+def stored_image(path):
+    """Include schema and format identity as well as every retained row."""
+    with closing(sqlite3.connect(path)) as db:
+        schema = tuple(db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY name"))
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        application = db.execute("PRAGMA application_id").fetchone()[0]
+    return version, application, schema, stored_rows(path)
+
+
+def test_cancel_non_head_preserves_exact_rows_order_and_detached_snapshot(tmp_path):
+    path, effect = tmp_path / "q", tmp_path / "effect.txt"
+    effect.write_bytes(b"original external observation")
+    assert effect.read_bytes() == b"original external observation"
+    with DurableQueue(path) as queue:
+        assert stored_image(path)[0] == 2
+        queue.enqueue([
+            Record("head", {}, priority=2),
+            Record("withdraw", "\u00e9", priority=Fraction(1, 2), queued_at=Fraction(1, 3)),
+            Record("tail", {}, priority=-1),
+        ], expected_revision=0)
+        before = queue.snapshot()
+        meta, rows = stored_rows(path)
+        encoded = (b'{"id":"withdraw","payload":"\xc3\xa9","priority":'
+                   b'{"numerator":1,"denominator":2},"queued_at":'
+                   b'{"numerator":1,"denominator":3}}')
+        assert rows[1] == ("withdraw", 1, encoded, "queued", b"[]")
+        assert queue.cancel("withdraw", expected_revision=1) == 2
+        assert stored_rows(path) == (
+            ((1, 2, 3, meta[0][3]),),
+            (rows[0], ("withdraw", 1, encoded, "cancelled", b"[]"), rows[2]))
+        expected = tuple(dict(item, state="cancelled") if item["id"] == "withdraw" else item
+                         for item in before.items)
+        assert queue.snapshot().items == expected
+        assert before.revision == 1
+        assert before.items[1]["state"] == "queued" and before.items[1]["attempts"] == []
+        assert effect.read_bytes() == b"original external observation"
+    with DurableQueue(path) as queue:
+        assert queue.snapshot().items == expected
+        image = stored_image(path)
+        for _ in range(2):
+            assert queue.cancel("withdraw", expected_revision=2) == 2
+            assert stored_image(path) == image
+        reject("stale_revision", lambda: queue.cancel("withdraw", expected_revision=1))
+        reject("duplicate_identity", lambda: queue.enqueue(
+            [Record("withdraw", {})], expected_revision=2))
+        reject("item_not_editable", lambda: queue.reprioritize(
+            "withdraw", priority=1, expected_revision=2))
+        reject("reconciliation_required", lambda: queue.reconcile(
+            "withdraw", expected_revision=2, resolution="retry", now=1,
+            evidence={"effect": "absent"}))
+        assert stored_image(path) == image
+        assert queue.enqueue([Record("new", {}, priority=-2)], expected_revision=2) == 3
+        assert queue.snapshot().items[-1]["sequence"] == 3
+        claimed = lease(queue, 3, now=1, batch_size=4)
+        assert [item["id"] for item in claimed.items] == ["head", "tail", "new"]
+        assert lease(queue, claimed.revision, now=1).items == ()
+        assert queue.snapshot().items[1] == expected[1]
+        assert before.items[1]["state"] == "queued" and before.items[1]["attempts"] == []
+    assert effect.read_bytes() == b"original external observation"
+
+
+@pytest.mark.parametrize("budget", ["items", "bytes"])
+def test_cancel_retains_admission_capacity(tmp_path, budget):
+    path = tmp_path / "q"
+    encoded = b'{"id":"a","payload":"\xc3\xa9","priority":0,"queued_at":0}'
+    limits = Limits(max_items=3 if budget == "items" else 4,
+                    max_payload_bytes=3 * len(encoded) if budget == "bytes" else 4096)
+    with DurableQueue(path, limits=limits) as queue:
+        queue.enqueue([Record(name, "\u00e9") for name in ("a", "b", "c")], expected_revision=0)
+        assert queue.cancel("b", expected_revision=1) == 2
+    with DurableQueue(path) as queue:
+        assert queue.limits == limits
+        image = stored_image(path)
+        assert sum(len(row[2]) for row in image[3][1]) == 3 * len(encoded)
+        reject("item_budget" if budget == "items" else "payload_budget",
+               lambda: queue.enqueue([Record("d", "\u00e9")], expected_revision=2))
+        assert stored_image(path) == image
+
+
+@pytest.mark.parametrize("first", ["cancel", "claim", "race"])
+def test_cancel_and_claim_have_one_revision_winner(tmp_path, first):
+    path = tmp_path / "q"
+    with DurableQueue(path) as queue, DurableQueue(path) as other:
+        revision = queue.enqueue([Record("target", {}, priority=2), Record("other", {})],
+                                 expected_revision=0)
+        barrier = Barrier(2)
+
+        def act(action):
+            if first == "race":
+                barrier.wait(timeout=10)
+            try:
+                return (queue.cancel("target", expected_revision=revision) if action == "cancel"
+                        else lease(other, revision, now=0))
+            except QueueError as error:
+                return error.code
+
+        if first == "race":
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                cancelled, claimed = list(pool.map(act, ("cancel", "claim")))
+        elif first == "cancel":
+            cancelled, claimed = act("cancel"), act("claim")
+        else:
+            claimed, cancelled = act("claim"), act("cancel")
+        assert (cancelled, claimed).count("stale_revision") == 1
+        # Inspect the committed result before correcting any stale request.
+        snapshot = queue.snapshot()
+        assert snapshot.revision == 2
+        image = stored_image(path)
+        if cancelled == "stale_revision":
+            assert claimed.revision == 2
+            assert [item["id"] for item in claimed.items] == ["target"]
+            assert snapshot.items[0] == claimed.items[0]
+            assert snapshot.items[0]["state"] == "leased"
+            reject("item_not_editable", lambda: queue.cancel("target", expected_revision=2))
+            assert stored_image(path) == image  # Includes the exact lease token and attempt BLOB.
+        else:
+            assert cancelled == 2 and claimed == "stale_revision"
+            assert snapshot.items[0]["state"] == "cancelled"
+            assert snapshot.items[0]["attempts"] == []
+        assert [item["id"] for item in lease(other, 2, now=0, batch_size=2).items] == ["other"]
+
+
+@pytest.mark.parametrize("outcome", ["leased", "completed", "failed", "unknown", "expired"])
+def test_cancel_refuses_all_attempted_states_and_explicit_retry(tmp_path, outcome):
+    path = tmp_path / "q"
+    with DurableQueue(path) as queue:
+        queue.enqueue([Record("work", {})], expected_revision=0)
+        claimed = lease(queue, 1, now=0)
+        revision = claimed.revision
+        if outcome not in {"leased", "expired"}:
+            revision = queue.settle("work", expected_revision=revision, token=token(claimed.items[0]),
+                outcome=outcome, evidence={"observed": outcome}, now=1)
+        before = queue.snapshot()
+    with DurableQueue(path) as queue:
+        assert queue.snapshot() == before
+        image = stored_image(path)
+        reject("item_not_editable", lambda: queue.cancel("work", expected_revision=revision))
+        assert stored_image(path) == image
+        if outcome in {"leased", "completed"}:
+            return
+        revision = queue.reconcile("work", expected_revision=revision, resolution="retry",
+            evidence={"effect": "absent", "worker": "quiescent"}, now=10)
+        retried = queue.snapshot()
+        assert retried.items[0]["state"] == "queued"
+        assert retried.items[0]["attempts"] == [dict(before.items[0]["attempts"][0],
+            reconciliation={"resolution": "retry", "at": 10,
+                            "evidence": {"effect": "absent", "worker": "quiescent"}})]
+    with DurableQueue(path) as queue:
+        assert queue.snapshot() == retried
+        image = stored_image(path)
+        reject("item_not_editable", lambda: queue.cancel("work", expected_revision=revision))
+        assert stored_image(path) == image
+
+
+@pytest.mark.parametrize("identity, code", [
+    ("absent", "missing_item"), ("", "invalid_identity"), (True, "invalid_identity"),
+    (None, "invalid_identity"), (1, "invalid_identity"), ("bad\n", "invalid_identity"),
+    ("\ud800", "invalid_identity"), ("\u00e9" * 129, "invalid_identity"),
+    ("x" * 257, "invalid_identity"), ("bad\x7f", "invalid_identity"),
+])
+def test_cancel_validates_identity_without_any_change(tmp_path, identity, code):
+    path = tmp_path / "q"
+    with DurableQueue(path) as queue:
+        queue.enqueue([Record("a", {})], expected_revision=0)
+        image = stored_image(path)
+        reject(code, lambda: queue.cancel(identity, expected_revision=1))
+        assert stored_image(path) == image
 
 
 def test_reprioritize_preserves_records_snapshots_sequence_and_exact_claim_order(tmp_path):
@@ -817,3 +987,240 @@ def test_expired_worker_may_record_uncertainty_and_reconciliation_retains_it(tmp
         attempt = queue.snapshot().items[0]["attempts"][0]
         assert attempt["evidence"] == {"transport": "timeout"}
         assert attempt["reconciliation"]["resolution"] == "failed"
+
+
+@pytest.mark.parametrize("expected, code", [
+    (0, "stale_revision"), (1, "stale_revision"), (3, "stale_revision"),
+    (None, "invalid_revision"), (True, "invalid_revision"), (1.0, "invalid_revision"),
+    ("2", "invalid_revision"), (IntSubclass(2), "invalid_revision"),
+    (-1, "invalid_revision"), (2**63, "invalid_revision"),
+])
+def test_cancel_checks_revision_even_on_repeat(tmp_path, expected, code):
+    path = tmp_path / "q"
+    with DurableQueue(path) as queue:
+        queue.enqueue([Record("a", {})], expected_revision=0)
+        assert queue.cancel("a", expected_revision=1) == 2
+        image = stored_image(path)
+        reject(code, lambda: queue.cancel("a", expected_revision=expected))
+        assert stored_image(path) == image
+
+
+def test_cancel_counter_exhaustion_rolls_back_and_noop_needs_no_counter(tmp_path):
+    path = tmp_path / "q"
+    with DurableQueue(path) as queue:
+        queue.enqueue([Record("a", {}), Record("b", {})], expected_revision=0)
+        queue.cancel("a", expected_revision=1)
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("UPDATE meta SET revision=?,next_sequence=?", (2**63 - 1, 2**63 - 1))
+            db.commit()
+        image = stored_image(path)
+        assert queue.cancel("a", expected_revision=2**63 - 1) == 2**63 - 1
+        assert stored_image(path) == image
+        reject("counter_exhausted", lambda: queue.cancel("b", expected_revision=2**63 - 1))
+        assert stored_image(path) == image
+        reject("counter_exhausted", lambda: queue.enqueue(
+            [Record("c", {})], expected_revision=2**63 - 1))
+        assert stored_image(path) == image
+
+
+def test_cancel_native_refusal_rolls_back_state_before_revision_publication(tmp_path):
+    path = tmp_path / "q"
+    with DurableQueue(path) as queue:
+        queue.enqueue([Record("a", {}), Record("b", {})], expected_revision=0)
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TRIGGER reject_revision BEFORE UPDATE OF revision ON meta "
+                       "BEGIN SELECT RAISE(ABORT, 'injected storage refusal'); END")
+            db.commit()
+        image = stored_image(path)
+        reject("storage_error", lambda: queue.cancel("b", expected_revision=1))
+        assert stored_image(path) == image
+    with DurableQueue(path) as queue:
+        assert stored_image(path) == image
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("DROP TRIGGER reject_revision")
+            db.commit()
+        assert queue.cancel("b", expected_revision=1) == 2
+    reject("closed", lambda: queue.cancel("b", expected_revision=2))
+
+
+def create_version_one_store(path):
+    """Author the original schema and noncanonical evidence without queue writers."""
+    limits = {"max_items": 12, "max_record_bytes": 2048, "max_payload_bytes": 20000,
+              "max_evidence_bytes": 1024, "max_attempts": 4, "max_lease_seconds": 120}
+    states = ("queued", "leased", "completed", "failed", "unknown", "queued")
+    expected_items = []
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
+                   "revision INTEGER NOT NULL, next_sequence INTEGER NOT NULL, limits BLOB NOT NULL)")
+        db.execute("CREATE TABLE items(id TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE, "
+                   "record BLOB NOT NULL, state TEXT NOT NULL CHECK(state IN "
+                   "('queued','leased','completed','failed','unknown')), attempts BLOB NOT NULL)")
+        db.execute("INSERT INTO meta VALUES(1,37,19,?)",
+                   (json.dumps(limits, indent=2).encode("utf-8"),))
+        for index, state in enumerate(states):
+            identity = "eligible" if index == 0 else f"history-{index}"
+            record = {"id": identity, "payload": {"text": "caf\u00e9", "input": [index, None]},
+                      "priority": {"numerator": -2, "denominator": 4},
+                      "queued_at": {"numerator": 1, "denominator": 3}}
+            attempts = []
+            if index:
+                attempt_state = "failed" if index == 5 else state
+                reconciliation = ({"resolution": "retry", "at": 12,
+                    "evidence": {"effect": "absent", "worker": "quiescent", "note": "\u00e9"}}
+                    if index == 5 else None)
+                attempts = [{"token": f"original-token-{index}", "claimant": "original-owner",
+                    "claimed_at": 1, "expires_at": 11, "updated_at": 2,
+                    "state": attempt_state, "evidence": None if state == "leased" else
+                    {"observation": attempt_state, "bytes": "\u00e9"},
+                    "reconciliation": reconciliation}]
+            # Whitespace, UTF-8 and unreduced rationals must survive byte-for-byte.
+            db.execute("INSERT INTO items VALUES(?,?,?,?,?)", (
+                identity, index + 7, json.dumps(record, ensure_ascii=False, indent=1).encode("utf-8"),
+                state, json.dumps(attempts, ensure_ascii=False, indent=2).encode("utf-8")))
+            expected_items.append(dict(record, priority=Fraction(-1, 2), queued_at=Fraction(1, 3),
+                                       sequence=index + 7, state=state, attempts=attempts))
+        db.execute("PRAGMA application_id=1346457905")  # Original PAQ1 identity.
+        db.execute("PRAGMA user_version=1")
+        db.commit()
+    return Limits(**limits), tuple(expected_items)
+
+
+def test_version_one_upgrade_preserves_original_bytes_and_all_observations(tmp_path):
+    path, effect = tmp_path / "q", tmp_path / "effect.txt"
+    effect.write_bytes(b"unchanged effect sentinel")
+    assert effect.read_bytes() == b"unchanged effect sentinel"
+    limits, expected = create_version_one_store(path)
+    original = stored_image(path)
+    assert original[:2] == (1, 0x50415131)
+    with DurableQueue(path, limits=limits) as queue:
+        assert queue.limits == limits
+        assert queue.snapshot().revision == 37
+        assert queue.snapshot().items == expected
+        migrated = stored_image(path)
+        assert migrated[:2] == (2, original[1])
+        assert migrated[3] == original[3]
+        assert "'cancelled'" in next(row[3] for row in migrated[2] if row[1] == "items")
+        assert [row["item"]["id"] for row in queue.recovery(now=12).items] == [
+            "history-1", "history-4"]
+        assert stored_image(path) == migrated
+    with DurableQueue(path) as queue:
+        assert queue.snapshot().items == expected
+        assert stored_image(path) == migrated  # Version 2 reopen is unchanged.
+        assert queue.cancel("eligible", expected_revision=37) == 38
+        old_meta, old_rows = original[3]
+        row = old_rows[0]
+        assert stored_rows(path) == (((1, 38, 19, old_meta[0][3]),),
+            ((row[0], row[1], row[2], "cancelled", row[4]),) + old_rows[1:])
+        retained = queue.snapshot()
+    with DurableQueue(path) as queue:
+        assert queue.snapshot() == retained
+        assert queue.snapshot().items[1:] == expected[1:]
+        assert queue.snapshot().items[0]["attempts"] == []
+    assert effect.read_bytes() == b"unchanged effect sentinel"
+
+
+@pytest.mark.parametrize("schema", [
+    "CREATE VIEW retained_view AS SELECT id,state FROM items",
+    "CREATE INDEX retained_index ON items(state)",
+    "CREATE TRIGGER retained_guard BEFORE UPDATE OF state ON items "
+    "BEGIN SELECT RAISE(ABORT, 'retained state guard'); END",
+    "CREATE TRIGGER retained_guard BEFORE UPDATE OF revision ON meta "
+    "BEGIN SELECT RAISE(ABORT, 'retained revision guard'); END",
+], ids=["view", "index", "item-trigger", "meta-trigger"])
+def test_version_one_extra_schema_objects_are_refused_intact(tmp_path, schema):
+    path = tmp_path / "q"
+    create_version_one_store(path)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute(schema)
+        db.commit()
+    original, file_bytes = stored_image(path), path.read_bytes()
+    assert original[0] == 1
+    # Establish that each native trigger really enforces a retained constraint.
+    if schema.startswith("CREATE TRIGGER"):
+        with closing(sqlite3.connect(path)) as db:
+            with pytest.raises(sqlite3.IntegrityError, match="retained .* guard"):
+                db.execute("UPDATE items SET state='leased' WHERE id='eligible'"
+                           if "ON items" in schema else "UPDATE meta SET revision=38")
+        assert stored_image(path) == original
+        assert path.read_bytes() == file_bytes
+    reject("unsupported_format", lambda: DurableQueue(path))
+    assert stored_image(path) == original
+    assert path.read_bytes() == file_bytes
+
+
+@pytest.mark.parametrize("failure_statement", ["DROP TABLE items", "PRAGMA user_version=2"])
+def test_version_one_migration_late_failure_rolls_back_schema_version_and_bytes(
+        tmp_path, monkeypatch, failure_statement):
+    path = tmp_path / "q"
+    limits, expected = create_version_one_store(path)
+    original = stored_image(path)
+    connect = sqlite3.connect
+    executed = []
+
+    class FailingConnection:
+        """Delegate native SQLite work, then fail at a specified migration boundary."""
+
+        def __init__(self, *args, **kwargs):
+            self.db = connect(*args, **kwargs)
+
+        @property
+        def row_factory(self):
+            return self.db.row_factory
+
+        @row_factory.setter
+        def row_factory(self, value):
+            self.db.row_factory = value
+
+        def __getattr__(self, name):
+            return getattr(self.db, name)
+
+        def execute(self, statement, *args):
+            result = self.db.execute(statement, *args)
+            executed.append(statement)
+            if statement == failure_statement:
+                error = sqlite3.OperationalError("injected late migration refusal")
+                error.sqlite_errorcode = sqlite3.SQLITE_IOERR
+                raise error
+            return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", FailingConnection)
+        reject("storage_error", lambda: DurableQueue(path))
+    assert any(sql.startswith("INSERT INTO items_v2 SELECT") for sql in executed)
+    assert "DROP TABLE items" in executed
+    assert stored_image(path) == original
+    with DurableQueue(path, limits=limits) as queue:
+        assert queue.snapshot().revision == 37
+        assert queue.snapshot().items == expected
+        assert stored_image(path)[0] == 2
+        assert stored_rows(path) == original[3]
+
+
+@pytest.mark.parametrize("damage, code", [
+    ("mismatched_limits", "limits_mismatch"), ("invalid_limits", "invalid_store"),
+    ("malformed_limits", "invalid_store"), ("missing_limits", "invalid_store"),
+    ("foreign_application", "unsupported_format"), ("unsupported_version", "unsupported_format"),
+    ("foreign_table", "unsupported_format"),
+])
+def test_version_one_refusals_preserve_complete_store_preimage(tmp_path, damage, code):
+    path = tmp_path / "q"
+    create_version_one_store(path)
+    with closing(sqlite3.connect(path)) as db:
+        if damage == "invalid_limits":
+            db.execute("UPDATE meta SET limits=?", (b'{"max_items":0}',))
+        elif damage == "malformed_limits":
+            db.execute("UPDATE meta SET limits=?", (b'not JSON',))
+        elif damage == "missing_limits":
+            db.execute("DELETE FROM meta")
+        elif damage == "foreign_application":
+            db.execute("PRAGMA application_id=123")
+        elif damage == "unsupported_version":
+            db.execute("PRAGMA user_version=99")
+        elif damage == "foreign_table":
+            db.execute("CREATE TABLE workspace(id TEXT)")
+        db.commit()
+    original, file_bytes = stored_image(path), path.read_bytes()
+    reject(code, lambda: DurableQueue(path, **(
+        {"limits": Limits(max_items=3)} if damage == "mismatched_limits" else {})))
+    assert stored_image(path) == original
+    assert path.read_bytes() == file_bytes

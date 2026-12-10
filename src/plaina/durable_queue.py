@@ -22,9 +22,14 @@ from .serialization import (
 )
 
 _APPLICATION_ID = 0x50415131
-_VERSION = 1
+_VERSION = 2
 _MAX_COUNTER = 2**63 - 1
-_STATES = {"queued", "leased", "completed", "failed", "unknown"}
+_STATES = {"queued", "leased", "completed", "failed", "unknown", "cancelled"}
+_ITEM_COLUMNS = (
+    "(id TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE, "
+    "record BLOB NOT NULL, state TEXT NOT NULL CHECK(state IN "
+    "('queued','leased','completed','failed','unknown','cancelled')), attempts BLOB NOT NULL)"
+)
 _UNSET = object()
 
 
@@ -165,23 +170,35 @@ class DurableQueue:
                 db.execute("CREATE TABLE meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
                            "revision INTEGER NOT NULL, next_sequence INTEGER NOT NULL, "
                            "limits BLOB NOT NULL)")
-                db.execute("CREATE TABLE items(id TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE, "
-                           "record BLOB NOT NULL, state TEXT NOT NULL CHECK(state IN "
-                           "('queued','leased','completed','failed','unknown')), attempts BLOB NOT NULL)")
+                db.execute("CREATE TABLE items" + _ITEM_COLUMNS)
                 db.execute("INSERT INTO meta VALUES(1,0,0,?)", (_encode(asdict(self.limits), 4096),))
                 db.execute(f"PRAGMA application_id={_APPLICATION_ID}")
                 db.execute(f"PRAGMA user_version={_VERSION}")
             else:
-                if (version != _VERSION or application != _APPLICATION_ID
+                if (version not in (1, _VERSION) or application != _APPLICATION_ID
                         or tables != {"meta", "items"}):
                     raise QueueError("unsupported_format")
                 row = db.execute("SELECT limits FROM meta WHERE singleton=1").fetchone()
+                if row is None:
+                    raise QueueError("invalid_store")
                 try:
                     self._limits = Limits(**decode_json(row[0]))
                 except (TypeError, SerializationError, QueueError):
                     raise QueueError("invalid_store") from None
                 if limits is not None and limits != self.limits:
                     raise QueueError("limits_mismatch")
+                if version == 1:
+                    # Rebuilding items can drop attached indexes and triggers.
+                    # Only the original two-table schema is supported for upgrade.
+                    if len(schema) != 2:
+                        raise QueueError("unsupported_format")
+                    # Copy BLOBs directly: migration must not reserialize evidence.
+                    # DDL and the published version share this writer transaction.
+                    db.execute("CREATE TABLE items_v2" + _ITEM_COLUMNS)
+                    db.execute("INSERT INTO items_v2 SELECT id,sequence,record,state,attempts FROM items")
+                    db.execute("DROP TABLE items")
+                    db.execute("ALTER TABLE items_v2 RENAME TO items")
+                    db.execute(f"PRAGMA user_version={_VERSION}")
 
     @property
     def limits(self) -> Limits:
@@ -351,6 +368,19 @@ class DurableQueue:
             if size - len(row["record"]) + len(body) > self.limits.max_payload_bytes:
                 raise QueueError("payload_budget")
             db.execute("UPDATE items SET record=? WHERE id=?", (body, item_id))
+            return self._advance(db, revision)
+
+    def cancel(self, item_id: str, *, expected_revision: int) -> int:
+        """Withdraw retained work only before its first claim; release no capacity."""
+        item_id = _identifier(item_id)
+        with self._transaction(write=True) as db:
+            revision = self._revision(db, expected_revision)
+            item = self._item(db.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone())
+            if item["attempts"] or item["state"] not in {"queued", "cancelled"}:
+                raise QueueError("item_not_editable")
+            if item["state"] == "cancelled":
+                return revision
+            db.execute("UPDATE items SET state='cancelled' WHERE id=?", (item_id,))
             return self._advance(db, revision)
 
     def _expiry(self, now: Fraction, lease_seconds: int | Fraction) -> Fraction:
