@@ -260,6 +260,11 @@ def test_callback_can_use_queue_apis_without_holding_the_queue_lock():
         cancelled = executor.submit(lambda: pytest.fail("Cancelled callback ran"))
         assert executor.cancel(cancelled)
         nested = executor.submit(join, ["nested", "work"])
+        assert executor.wait_any([nested, cancelled], 0) is executor.inspect(cancelled)
+        with pytest.raises(KeyError):
+            executor.wait_any([cancelled, "missing"], 0)
+        with pytest.raises(RuntimeError, match="wait"):
+            executor.wait_any([job_id, nested], 0)
         with pytest.raises(RuntimeError, match="wait"):
             executor.wait(nested, 0)
         with pytest.raises(RuntimeError, match="join"):
@@ -346,6 +351,324 @@ def test_invalid_callbacks_and_missing_ids_have_visible_errors():
             with pytest.raises(KeyError):
                 operation("missing")
         assert executor.jobs() == ()
+
+
+@pytest.mark.parametrize(("error", "status"), [
+    (None, "completed"),
+    (ValueError("independent failure"), "failed"),
+    (OutcomeUnknown("independent unknown effect"), "unknown"),
+])
+def test_wait_any_observes_later_independent_effect_before_first_finishes(tmp_path, error, status):
+    rendezvous = Barrier(3)
+    release_first, release_later = Event(), Event()
+    payload = object()
+
+    def first_callback():
+        rendezvous.wait(5)
+        assert release_first.wait(5)
+        (tmp_path / "first.txt").write_text("first settled once", encoding="utf-8")
+
+    def later_callback():
+        rendezvous.wait(5)
+        assert release_later.wait(5)
+        with (tmp_path / "later.txt").open("a", encoding="utf-8") as stream:
+            stream.write("independent effect\n")
+        if error is not None:
+            raise error
+        return payload
+
+    with JobExecutor(concurrency=2) as executor, ThreadPoolExecutor(3) as observers:
+        try:
+            first = executor.submit(first_callback)
+            later = executor.submit(later_callback)
+            rendezvous.wait(5)
+            entered = [Event() for _ in range(3)]
+
+            def observe(ready):
+                # Holding the real condition across entry lets the host establish
+                # that the waiter released it to block before triggering effects.
+                with executor._condition:
+                    ready.set()
+                    return executor.wait_any([first, later], 5)
+
+            futures = [observers.submit(observe, ready) for ready in entered]
+            assert all(ready.wait(5) for ready in entered)
+            with executor._condition:
+                release_later.set()
+            result = executor.wait_any([first, later], 5)
+            assert result.id == later
+            assert result.status == status
+            assert result.value is (payload if error is None else None)
+            assert result.error is error
+            assert all(future.result(5) is result for future in futures)
+            assert executor.wait(later, 0) is result
+            assert executor.inspect(later) is result
+            assert executor.wait_any((later,), 0) is result
+            assert executor.inspect(first).status == "running"
+            assert not (tmp_path / "first.txt").exists()
+            assert (tmp_path / "later.txt").read_text(encoding="utf-8") == "independent effect\n"
+        finally:
+            release_first.set()
+            release_later.set()
+    assert (tmp_path / "first.txt").read_text(encoding="utf-8") == "first settled once"
+    assert (tmp_path / "later.txt").read_text(encoding="utf-8") == "independent effect\n"
+
+
+def test_wait_any_terminal_ties_follow_selection_order_and_retain_identity():
+    values = [object(), object(), object()]
+    with JobExecutor(concurrency=3) as executor:
+        ids = [executor.submit(lambda value: value, value) for value in values]
+        results = [executor.wait(job_id, 5) for job_id in ids]
+        for order in ([2, 0, 1], [1, 2, 0], [0, 1, 2]):
+            selection = tuple(ids[index] for index in order)
+            assert executor.wait_any(selection, 0) is results[order[0]]
+            assert executor.wait_any(list(selection), 0.0) is results[order[0]]
+        assert all(result.value is value for result, value in zip(results, values))
+        assert all(actual is original for actual, original in zip(executor.jobs(), results))
+
+
+@pytest.mark.parametrize("timeout", [None, 5, 1e100, 10 ** 1000])
+def test_wait_any_freezes_selection_and_accepts_large_finite_timeout(timeout):
+    entered, release, observing = Event(), Event(), Event()
+
+    def callback():
+        entered.set()
+        assert release.wait(5)
+        return "original result"
+
+    with JobExecutor() as executor, ThreadPoolExecutor(1) as observer:
+        try:
+            job_id = executor.submit(callback)
+            assert entered.wait(5)
+            selection = [job_id]
+
+            def observe():
+                with executor._condition:
+                    observing.set()
+                    return executor.wait_any(selection, timeout)
+
+            future = observer.submit(observe)
+            assert observing.wait(5)
+            with executor._condition:
+                selection[:] = ["not the original selection"]
+                release.set()
+            result = future.result(5)
+            assert result.id == job_id
+            assert result.value == "original result"
+            assert executor.wait_any([job_id], 0) is result
+        finally:
+            release.set()
+
+
+def test_wait_any_total_timeout_survives_unselected_completion_and_repeated_wakes():
+    rendezvous = Barrier(3)
+    release_selected, release_other, observing, stop = Event(), Event(), Event(), Event()
+    wake_count = []
+    effects = []
+
+    def callback(release, value):
+        rendezvous.wait(5)
+        assert release.wait(5)
+        effects.append(value)
+        return value
+
+    with JobExecutor(concurrency=2) as executor, ThreadPoolExecutor(1) as observer:
+        notifier = None
+        try:
+            selected = executor.submit(callback, release_selected, "selected")
+            other = executor.submit(callback, release_other, "unselected")
+            rendezvous.wait(5)
+            original = executor.inspect(selected)
+
+            def observe():
+                with executor._condition:
+                    observing.set()
+                    return executor.wait_any([selected], 0.2)
+
+            def notify():
+                while not stop.wait(0.01):
+                    with executor._condition:
+                        wake_count.append(1)
+                        executor._condition.notify_all()
+
+            future = observer.submit(observe)
+            assert observing.wait(5)
+            with executor._condition:
+                release_other.set()
+            assert executor.wait(other, 5).value == "unselected"
+            notifier = Thread(target=notify)
+            notifier.start()
+            # The notifier keeps waking the condition until observation ends.
+            # Restarting a timeout on each wake cannot finish within this bound.
+            with pytest.raises(TimeoutError, match="No selected job is terminal"):
+                future.result(2)
+            assert wake_count
+            assert executor.inspect(selected) is original
+            assert effects == ["unselected"]
+            with pytest.raises(TimeoutError):
+                executor.wait_any([selected], 0)
+            assert executor.inspect(selected) is original
+            release_selected.set()
+            assert executor.wait_any([selected], 5).value == "selected"
+        finally:
+            stop.set()
+            release_selected.set()
+            release_other.set()
+            if notifier is not None:
+                notifier.join(5)
+                assert not notifier.is_alive()
+    assert effects == ["unselected", "selected"]
+
+
+@pytest.mark.parametrize("forget", [False, True])
+def test_wait_any_cancel_and_forget_before_observer_reacquires_condition(forget):
+    entered, release, observing = Event(), Event(), Event()
+    effects = []
+
+    def callback():
+        entered.set()
+        assert release.wait(5)
+        effects.append("running")
+
+    with JobExecutor() as executor, ThreadPoolExecutor(1) as observer:
+        try:
+            executor.submit(callback)
+            assert entered.wait(5)
+            first = executor.submit(effects.append, "first")
+            second = executor.submit(effects.append, "second")
+
+            def observe():
+                with executor._condition:
+                    observing.set()
+                    return executor.wait_any([first, second], 5)
+
+            future = observer.submit(observe)
+            assert observing.wait(5)
+            with executor._condition:
+                assert executor.cancel(second)
+                cancelled = executor.inspect(second)
+                if forget:
+                    assert executor.cancel(first)
+                    assert executor.forget(second) is cancelled
+            if forget:
+                # The earlier selected ID is now terminal too. It must not hide
+                # the loss of another selected record before the waiter resumed.
+                with pytest.raises(KeyError) as caught:
+                    future.result(5)
+                assert caught.value.args == (second,)
+                assert executor.wait_any([first], 0).status == "cancelled"
+            else:
+                assert future.result(5) is cancelled
+                assert executor.wait_any([first, second], 0) is cancelled
+                assert cancelled.status == "cancelled"
+            assert effects == []
+        finally:
+            executor.shutdown(wait=False, cancel_pending=True)
+            release.set()
+    assert effects == ["running"]
+
+
+@pytest.mark.parametrize("cancel_pending", [False, True])
+def test_wait_any_during_shutdown_observes_drain_or_preclaim_cancellation(cancel_pending):
+    entered, release, observing = Event(), Event(), Event()
+    effects = []
+
+    def callback():
+        entered.set()
+        assert release.wait(5)
+        effects.append("running")
+
+    with JobExecutor() as executor, ThreadPoolExecutor(1) as observer:
+        try:
+            running = executor.submit(callback)
+            assert entered.wait(5)
+            pending = executor.submit(effects.append, "pending")
+
+            def observe():
+                with executor._condition:
+                    observing.set()
+                    return executor.wait_any([pending], 5)
+
+            future = observer.submit(observe)
+            assert observing.wait(5)
+            with executor._condition:
+                executor.shutdown(wait=False, cancel_pending=cancel_pending)
+            assert executor.inspect(running).status == "running"
+            if cancel_pending:
+                result = future.result(5)
+                assert result.status == "cancelled"
+                assert effects == []
+            release.set()
+            result = future.result(5)
+            assert result.status == ("cancelled" if cancel_pending else "completed")
+            assert executor.wait_any([pending], 0) is result
+        finally:
+            release.set()
+    assert effects == (["running"] if cancel_pending else ["running", "pending"])
+
+
+def test_wait_any_rejects_invalid_selection_and_timeouts_without_changing_records():
+    entered, release = Event(), Event()
+    effects = []
+
+    def callback():
+        entered.set()
+        assert release.wait(5)
+        effects.append("running")
+
+    def forbidden_selection():
+        effects.append("iterated refused selection")
+        yield "missing"
+
+    class ListSubclass(list):
+        pass
+
+    class TupleSubclass(tuple):
+        pass
+
+    with JobExecutor(concurrency=2, max_jobs=2) as executor, JobExecutor() as foreign:
+        try:
+            forgotten = executor.submit(lambda: None)
+            executor.wait(forgotten, 5)
+            executor.forget(forgotten)
+            running = executor.submit(callback)
+            assert entered.wait(5)
+            ready = executor.submit(lambda: "retained")
+            result = executor.wait(ready, 5)
+            foreign_id = foreign.submit(lambda: "foreign")
+            foreign.wait(foreign_id, 5)
+            originals = executor.jobs()
+            invalid = [
+                None, ready, {ready}, {ready: True}, iter([ready]), forbidden_selection(),
+                ListSubclass([ready]), TupleSubclass([ready]), [], (),
+                [ready, ready], [ready, ""], [ready, None], [ready, 3], [ready, []],
+                [ready, running, "oversized"],
+            ]
+            for selection in invalid:
+                with pytest.raises(ValueError, match="job_ids"):
+                    executor.wait_any(selection, 0)
+                assert all(a is b for a, b in zip(executor.jobs(), originals, strict=True))
+                assert executor.wait_any([ready], 0) is result
+            for missing in ("missing", forgotten, foreign_id):
+                for selection in ([ready, missing], [missing, ready]):
+                    with pytest.raises(KeyError) as caught:
+                        executor.wait_any(selection, 0)
+                    assert caught.value.args == (missing,)
+                    assert all(a is b for a, b in zip(executor.jobs(), originals, strict=True))
+                    assert executor.wait_any([ready], 0) is result
+            for timeout in (-1, -0.1, True, False, float("nan"), float("inf"),
+                            -float("inf"), "0", [], {}, object(), 1j):
+                with pytest.raises(ValueError, match="timeout"):
+                    executor.wait_any([ready], timeout)
+                assert all(a is b for a, b in zip(executor.jobs(), originals, strict=True))
+                assert executor.wait_any([ready], 0) is result
+            with pytest.raises(Full, match="Retained"):
+                executor.submit(effects.append, "refused")
+            assert effects == []
+        finally:
+            release.set()
+    assert effects == ["running"]
+    assert executor.wait_any([running], 0).status == "completed"
 
 
 def test_foreground_workspace_owns_publication_and_outlives_executor(tmp_path):
