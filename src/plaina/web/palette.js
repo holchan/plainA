@@ -12,7 +12,8 @@ function definitionsSnapshot(state) {
     throw new TypeError('Palette state needs a definitions array and string query.');
   }
   const ids = new Set();
-  const definitions = state.definitions.map(definition => {
+  // Visit holes as undefined so malformed arrays fail before any state adoption.
+  const definitions = Array.from(state.definitions, definition => {
     if (!definition || typeof definition !== 'object' || Array.isArray(definition)
         || typeof definition.id !== 'string' || !definition.id || ids.has(definition.id)
         || typeof definition.title !== 'string' || !definition.title
@@ -21,7 +22,7 @@ function definitionsSnapshot(state) {
     }
     ids.add(definition.id);
     const portIds = new Set();
-    const ports = definition.ports.map(port => {
+    const ports = Array.from(definition.ports, port => {
       if (!port || typeof port !== 'object' || Array.isArray(port)
           || typeof port.id !== 'string' || !port.id || portIds.has(port.id)
           || typeof port.label !== 'string' || !port.label
@@ -31,7 +32,7 @@ function definitionsSnapshot(state) {
       portIds.add(port.id);
       return { id: port.id, label: port.label, direction: port.direction };
     });
-    return { source: definition, title: definition.title, ports };
+    return { id: definition.id, source: definition, title: definition.title, ports };
   });
   return { definitions, query: state.query };
 }
@@ -103,8 +104,9 @@ export function mountPalette({ container, state, onSelect }) {
     }
   }
 
-  function render() {
+  function render(activeId) {
     matches = matchingDefinitions();
+    if (activeId !== undefined) activeIndex = matches.findIndex(definition => definition.id === activeId);
     const shown = !dismissed && matches.length > 0;
     search.setAttribute('aria-expanded', String(shown));
     results.hidden = !shown;
@@ -202,15 +204,42 @@ export function mountPalette({ container, state, onSelect }) {
 
   render();
   return {
-    setState(state) {
+    setState(state, options = {}) {
       if (destroyed) throw new Error('Palette has been destroyed.');
+      if (!options || typeof options !== 'object' || Array.isArray(options)
+          || ![Object.prototype, null].includes(Object.getPrototypeOf(options))
+          || Reflect.ownKeys(options).some(key => key !== 'preserveNavigation')
+          || ('preserveNavigation' in options && typeof options.preserveNavigation !== 'boolean')) {
+        throw new TypeError('Palette options allow only a boolean preserveNavigation.');
+      }
+      const preserveNavigation = options.preserveNavigation === true;
       const next = definitionsSnapshot(state);
+      const preserve = preserveNavigation && next.query === query;
+      const activeId = preserve ? matches[activeIndex]?.id : undefined;
+      const scrollTop = results.scrollTop;
       snapshot = next;
       query = next.query;
       if (search.value !== query) search.value = query;
       activeIndex = -1;
-      dismissed = false;
-      render();
+      if (!preserve) dismissed = false;
+      render(activeId);
+      if (preserve) {
+        results.scrollTop = scrollTop;
+        const active = !dismissed && results.children[activeIndex];
+        if (active) {
+          // Reveal within the list only; refreshing must not scroll the host page.
+          const bounds = active.getBoundingClientRect();
+          const top = results.getBoundingClientRect().top + results.clientTop;
+          const bottom = top + results.clientHeight;
+          // An oversized option spanning the viewport is already revealed.
+          // Keep its visible portion instead of alternating edge alignments.
+          const coversViewport = bounds.top <= top && bounds.bottom >= bottom;
+          if (!coversViewport) {
+            if (bounds.top < top) results.scrollTop += bounds.top - top;
+            else if (bounds.bottom > bottom) results.scrollTop += bounds.bottom - bottom;
+          }
+        }
+      }
     },
     destroy() {
       if (destroyed) return;
