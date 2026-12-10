@@ -203,6 +203,131 @@ def test_active_state_survives_wait_timeout_and_rejects_removal_or_cancellation(
         assert snapshot.status == "running"
 
 
+@pytest.mark.parametrize("timeout", [None, 5, 1e100, 10 ** 1000],
+                         ids=["unbounded", "finite", "large-float", "large-int"])
+@pytest.mark.parametrize(("error", "status"), [
+    (None, "completed"),
+    (ValueError("callback failed"), "failed"),
+    (OutcomeUnknown("reconcile effect"), "unknown"),
+])
+def test_wait_observes_original_result_and_one_effect_with_large_budget(
+        tmp_path, timeout, error, status):
+    entered, release, observing = Event(), Event(), Event()
+    destination = tmp_path / "effect.txt"
+    payload = object()
+
+    def callback():
+        entered.set()
+        assert release.wait(5)
+        with destination.open("ab") as stream:
+            stream.write(b"one effect\n")
+        if error is not None:
+            raise error
+        return payload
+
+    with JobExecutor() as executor, ThreadPoolExecutor(1) as observer:
+        try:
+            job_id = executor.submit(callback)
+            assert entered.wait(5)
+
+            def observe():
+                with executor._condition:
+                    observing.set()
+                    return executor.wait(job_id, timeout)
+
+            future = observer.submit(observe)
+            assert observing.wait(5)
+            # Reacquiring this lock proves the observer entered its wait (or
+            # failed there). The callback cannot settle before the native wait.
+            with executor._condition:
+                assert executor.inspect(job_id).status == "running"
+                assert not destination.exists()
+                release.set()
+            result = future.result(5)
+            assert result is executor.inspect(job_id)
+            assert result is executor.wait(job_id, 0)
+            assert result is executor.wait(job_id, 0.0)
+            assert result.status == status
+            assert result.value is (payload if error is None else None)
+            assert result.error is error
+            assert executor.jobs() == (result,)
+            assert destination.read_bytes() == b"one effect\n"
+        finally:
+            release.set()
+    assert destination.read_bytes() == b"one effect\n"
+
+
+class IntTimeout(int):
+    pass
+
+
+class FloatTimeout(float):
+    pass
+
+
+@pytest.mark.parametrize("timeout", [
+    -1, -0.1, True, False, float("nan"), float("inf"), -float("inf"),
+    "private-timeout-payload", [], {}, object(), 1j, IntTimeout(1), FloatTimeout(1),
+])
+@pytest.mark.parametrize("terminal", [False, True], ids=["running", "terminal"])
+def test_wait_rejects_invalid_budgets_without_changing_snapshots_or_effects(
+        tmp_path, timeout, terminal):
+    entered, release = Event(), Event()
+    destination = tmp_path / "effect.txt"
+    destination.write_bytes(b"before\n")
+    payload = object()
+
+    def callback():
+        entered.set()
+        assert release.wait(5)
+        with destination.open("ab") as stream:
+            stream.write(b"one effect\n")
+        return payload
+
+    with JobExecutor() as executor:
+        try:
+            ready_id = executor.submit(lambda: payload)
+            ready = executor.wait(ready_id, 5)
+            running = executor.submit(callback)
+            assert entered.wait(5)
+            pending = executor.submit(lambda: "pending")
+            originals = executor.jobs()
+            selected = ready_id if terminal else running
+            with pytest.raises(ValueError) as caught:
+                executor.wait(selected, timeout)
+            assert str(caught.value) == "timeout must be None or a finite nonnegative number"
+            assert executor.jobs() == originals
+            assert all(a is b for a, b in zip(executor.jobs(), originals, strict=True))
+            assert destination.read_bytes() == b"before\n"
+            assert executor.wait(ready_id, 0) is ready
+            with pytest.raises(TimeoutError, match="Job is not terminal"):
+                executor.wait(running, 0)
+            assert executor.jobs() == originals
+            assert destination.read_bytes() == b"before\n"
+        finally:
+            release.set()
+        result = executor.wait(running, 5)
+        assert result is executor.inspect(running)
+        assert result.value is payload
+        assert result.error is None
+        assert executor.wait(pending, 5).value == "pending"
+    assert destination.read_bytes() == b"before\none effect\n"
+
+
+@pytest.mark.parametrize("timeout", [None, 0, 1e100, 10 ** 1000],
+                         ids=["unbounded", "poll", "large-float", "large-int"])
+def test_wait_valid_budgets_preserve_missing_and_forgotten_id_errors(timeout):
+    with JobExecutor() as executor:
+        job_id = executor.submit(lambda: "retained")
+        result = executor.wait(job_id, 5)
+        assert executor.forget(job_id) is result
+        for missing in ("missing", job_id):
+            with pytest.raises(KeyError) as caught:
+                executor.wait(missing, timeout)
+            assert caught.value.args == (missing,)
+        assert executor.jobs() == ()
+
+
 @pytest.mark.parametrize("cancel_pending", [False, True])
 def test_shutdown_stops_admission_and_joins_after_observing_real_results(cancel_pending):
     entered, release = Event(), Event()
@@ -257,9 +382,11 @@ def test_callback_can_use_queue_apis_without_holding_the_queue_lock():
         with ThreadPoolExecutor(max_workers=1) as observer:
             snapshot = observer.submit(executor.inspect, job_id).result(5)
         assert snapshot.status == "running"
+        assert executor.wait(completed, None) is terminal_result
         cancelled = executor.submit(lambda: pytest.fail("Cancelled callback ran"))
         assert executor.cancel(cancelled)
         nested = executor.submit(join, ["nested", "work"])
+        assert executor.wait(cancelled, 0) is executor.inspect(cancelled)
         assert executor.wait_any([nested, cancelled], 0) is executor.inspect(cancelled)
         with pytest.raises(KeyError):
             executor.wait_any([cancelled, "missing"], 0)
@@ -267,6 +394,8 @@ def test_callback_can_use_queue_apis_without_holding_the_queue_lock():
             executor.wait_any([job_id, nested], 0)
         with pytest.raises(RuntimeError, match="wait"):
             executor.wait(nested, 0)
+        with pytest.raises(RuntimeError, match="wait"):
+            executor.wait(job_id)
         with pytest.raises(RuntimeError, match="join"):
             executor.shutdown()
         executor.shutdown(wait=False)
@@ -274,6 +403,8 @@ def test_callback_can_use_queue_apis_without_holding_the_queue_lock():
 
     with JobExecutor() as executor:
         try:
+            completed = executor.submit(lambda: "already terminal")
+            terminal_result = executor.wait(completed, 5)
             job_id = executor.submit(callback)
             assert entered.wait(5)
             proceed.set()
@@ -460,7 +591,8 @@ def test_wait_any_freezes_selection_and_accepts_large_finite_timeout(timeout):
             release.set()
 
 
-def test_wait_any_total_timeout_survives_unselected_completion_and_repeated_wakes():
+@pytest.mark.parametrize("api", ["wait", "wait_any"])
+def test_total_timeout_survives_unselected_completion_and_repeated_wakes(api):
     rendezvous = Barrier(3)
     release_selected, release_other, observing, stop = Event(), Event(), Event(), Event()
     wake_count = []
@@ -483,6 +615,8 @@ def test_wait_any_total_timeout_survives_unselected_completion_and_repeated_wake
             def observe():
                 with executor._condition:
                     observing.set()
+                    if api == "wait":
+                        return executor.wait(selected, 0.2)
                     return executor.wait_any([selected], 0.2)
 
             def notify():
@@ -500,7 +634,8 @@ def test_wait_any_total_timeout_survives_unselected_completion_and_repeated_wake
             notifier.start()
             # The notifier keeps waking the condition until observation ends.
             # Restarting a timeout on each wake cannot finish within this bound.
-            with pytest.raises(TimeoutError, match="No selected job is terminal"):
+            message = "Job is not terminal" if api == "wait" else "No selected job is terminal"
+            with pytest.raises(TimeoutError, match=message):
                 future.result(2)
             assert wake_count
             assert executor.inspect(selected) is original
@@ -520,8 +655,9 @@ def test_wait_any_total_timeout_survives_unselected_completion_and_repeated_wake
     assert effects == ["unselected", "selected"]
 
 
+@pytest.mark.parametrize("api", ["wait", "wait_any"])
 @pytest.mark.parametrize("forget", [False, True])
-def test_wait_any_cancel_and_forget_before_observer_reacquires_condition(forget):
+def test_cancel_and_forget_before_observer_reacquires_condition(forget, api):
     entered, release, observing = Event(), Event(), Event()
     effects = []
 
@@ -540,6 +676,8 @@ def test_wait_any_cancel_and_forget_before_observer_reacquires_condition(forget)
             def observe():
                 with executor._condition:
                     observing.set()
+                    if api == "wait":
+                        return executor.wait(second, 5)
                     return executor.wait_any([first, second], 5)
 
             future = observer.submit(observe)
