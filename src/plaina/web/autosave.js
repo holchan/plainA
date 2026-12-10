@@ -21,6 +21,43 @@ function copyState(state) {
   return JSON.parse(text);
 }
 
+function parseEditorState(text) {
+  if (text.length > 65_536 || new TextEncoder().encode(text).length > 65_536) {
+    throw new TypeError('Presentation exceeds JSON limits.');
+  }
+  // Scan strings and container boundaries before JSON.parse discards earlier
+  // members. Sets keep decoded names object-local, including literal __proto__.
+  // JSON.parse still owns syntax; copyState owns the existing JSON value limits.
+  const containers = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const token = text[index];
+    const container = containers.at(-1);
+    if (token === '"') {
+      const start = index;
+      index += 1;
+      while (index < text.length && text[index] !== '"') {
+        if (text[index] === '\\') index += 1;
+        index += 1;
+      }
+      if (index >= text.length) throw new TypeError('Unterminated JSON string.');
+      if (container?.expectName) {
+        const name = JSON.parse(text.slice(start, index + 1));
+        if (container.names.has(name)) throw new TypeError('Duplicate JSON name.');
+        container.names.add(name);
+        container.expectName = false;
+      }
+    } else if (token === '{' || token === '[') {
+      if (containers.length > 8) throw new TypeError('Presentation exceeds JSON limits.');
+      containers.push(token === '{' ? { names: new Set(), expectName: true } : null);
+    } else if (token === '}' || token === ']') {
+      containers.pop();
+    } else if (token === ',' && container) {
+      container.expectName = true;
+    }
+  }
+  return copyState(JSON.parse(text));
+}
+
 function copySnapshot(snapshot) {
   if (!snapshot || (snapshot.revision !== null &&
       (typeof snapshot.revision !== 'string' || !/^[0-9a-f]{32}$/.test(snapshot.revision)))) {
@@ -120,7 +157,7 @@ export function createAutosaveView({
 
   function input() {
     try {
-      state = copyState(JSON.parse(editor.value));
+      state = parseEditorState(editor.value);
       valid = true;
     } catch {
       valid = false;
