@@ -96,6 +96,7 @@ export function mountInspector({ container, state, onChange }) {
   }
   if (typeof onChange !== 'function') throw new TypeError('Inspector onChange callback is required.');
   let current = stateSnapshot(state);
+  let stateGeneration = 0;
   let destroyed = false;
   const document = container.ownerDocument;
   const element = (tag, text) => {
@@ -176,6 +177,7 @@ export function mountInspector({ container, state, onChange }) {
   form.addEventListener('submit', event => {
     event.preventDefault();
     if (destroyed || !current.node) return;
+    const applyGeneration = stateGeneration;
     const parsed = validateInputs();
     if (parsed === null) {
       inputs.focus();
@@ -187,7 +189,10 @@ export function mountInspector({ container, state, onChange }) {
       onChange(updated);
       if (!destroyed && current.node?.id === updated.id) status.textContent = 'Changes proposed.';
     } catch {
-      status.textContent = 'Could not apply changes. Your draft is retained; try again.';
+      // The host may have accepted state or torn down the view before throwing.
+      if (!destroyed && stateGeneration === applyGeneration) {
+        status.textContent = 'Could not apply changes. Your draft is retained; try again.';
+      }
     }
   }, { signal: events.signal });
   reset.addEventListener('click', () => {
@@ -211,6 +216,7 @@ export function mountInspector({ container, state, onChange }) {
       const next = stateSnapshot(nextState);
       const previous = current.node;
       current = next;
+      stateGeneration++;
       render(previous);
     },
     destroy() {

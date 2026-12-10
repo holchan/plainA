@@ -755,3 +755,211 @@ test('invalid host state is rejected atomically and callback failure keeps a vis
     id: 'text-1', label: 'Later accepted', inputs: {later: 2}, x: 42, ports: [{id: 'text', direction: 'in'}],
   }]});
 });
+
+for (const [selection, replacement] of [
+  ['same ID', {node: {id: 'text-1', label: 'Accepted replacement', inputs: {accepted: ['latest', null]},
+    x: 81, ports: [{id: 'latest', direction: 'in'}], revision: 7}}],
+  ['different ID', {node: {id: 'file-2', label: 'Read accepted file', inputs: {path: 'latest.txt'},
+    x: 82, ports: [{id: 'file', direction: 'out'}], revision: 8}}],
+  ['cleared selection', {node: null}],
+]) {
+  test(`accepted ${selection} wins when Apply supplies state then throws`, async () => {
+    const requests = [...networkRequests];
+    await cdp.evaluate(`view.destroy(); window.replacement = ${JSON.stringify(replacement)};
+      view = mountInspector({container: document.querySelector('main'), state: host,
+        onChange: node => {
+          changes.push(node);
+          if (changes.length === 1) {
+            view.setState(replacement);
+            throw Error('private host failure after accepted work');
+          }
+        }, onRun: () => runs++});
+      window.label = document.querySelector('[name="label"]');
+      window.inputs = document.querySelector('[name="inputs"]');`);
+    await edit(labelSelector, 'Superseded proposal');
+    await edit(inputsSelector, '{ "superseded" : [false, 3] }');
+    assert.equal(await cdp.evaluate('changes.length'), 0);
+    if (selection === 'different ID') {
+      await key('Tab');
+      assert.equal(await cdp.evaluate('document.activeElement.textContent'), 'Apply changes');
+      await key('Enter');
+    } else {
+      await click('button[type="submit"]');
+    }
+    assert.deepEqual(await cdp.evaluate('changes'), [{id: 'text-1', label: 'Superseded proposal',
+      inputs: {superseded: [false, 3]}, x: 25, ports: [{id: 'text', direction: 'in'}]}]);
+    assert.deepEqual(await draftState(), {label: replacement.node?.label ?? '',
+      inputs: replacement.node ? JSON.stringify(replacement.node.inputs, null, 2) : '',
+      invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+    assert.deepEqual(await cdp.evaluate(`({hidden: document.querySelector('form').hidden,
+      resetDisabled: document.querySelector('button[type="button"]').disabled,
+      emptyVisible: !document.querySelector('.plaina-inspector > p').hidden})`),
+    {hidden: !replacement.node, resetDisabled: !replacement.node, emptyVisible: !replacement.node});
+    assert.deepEqual(networkRequests, requests, 'Accepted replacement and callback failure do no network work.');
+
+    const latest = replacement.node ?? {id: 'text-3', label: 'New host selection',
+      inputs: {current: true}, x: 83, ports: [{id: 'new', direction: 'in'}], revision: 9};
+    if (!replacement.node) {
+      // A submit on the hidden form cannot restore the superseded selection.
+      await cdp.evaluate(`document.querySelector('form').dispatchEvent(
+        new Event('submit', {bubbles: true, cancelable: true}))`);
+      assert.equal(await cdp.evaluate('changes.length'), 1);
+      await cdp.evaluate(`view.setState({node: ${JSON.stringify(latest)}})`);
+    }
+    await edit(labelSelector, 'Explicit later edit');
+    await edit(inputsSelector, '{ "later" : [1, true] }');
+    assert.equal(await cdp.evaluate('changes.length'), 1);
+    await key('Tab');
+    assert.equal(await cdp.evaluate('document.activeElement.textContent'), 'Apply changes');
+    await key('Enter');
+    assert.deepEqual(await cdp.evaluate('changes[1]'), {...latest,
+      label: 'Explicit later edit', inputs: {later: [1, true]}});
+    assert.deepEqual(await draftState(), {label: 'Explicit later edit', inputs: '{ "later" : [1, true] }',
+      invalid: 'false', error: '', status: 'Changes proposed.', calls: 2, runs: 0});
+    await edit(labelSelector, 'Abandoned later edit');
+    await edit(inputsSelector, '{"abandoned":');
+    await click(resetSelector);
+    assert.deepEqual(await draftState(), {label: latest.label, inputs: JSON.stringify(latest.inputs, null, 2),
+      invalid: 'false', error: '', status: '', calls: 2, runs: 0});
+    await click('button[type="submit"]');
+    assert.deepEqual(await cdp.evaluate('changes[2]'), latest, 'Reset uses literal latest accepted metadata and fields.');
+    assert.equal(await cdp.evaluate('changes.length === 3 && runs === 0 && JSON.stringify(host) === original'), true);
+    assert.deepEqual(networkRequests, requests, 'Later editing, Apply and Reset do no network work.');
+  });
+}
+
+test('unchanged accepted notification before a throw preserves exact drafts and independent mounts', async () => {
+  const requests = [...networkRequests];
+  await cdp.evaluate(`view.destroy();
+    window.otherContainer = document.createElement('aside'); document.body.append(otherContainer);
+    window.otherCalls = [];
+    window.other = mountInspector({container: otherContainer, state: host,
+      onChange: node => otherCalls.push(node)});
+    view = mountInspector({container: document.querySelector('main'), state: host,
+      onChange: node => {
+        changes.push(node);
+        view.setState(JSON.parse(original));
+        throw Error('private failure after unchanged notification');
+      }, onRun: () => runs++});
+    window.label = document.querySelector('main [name="label"]');
+    window.inputs = document.querySelector('main [name="inputs"]');`);
+  await edit('aside [name="label"]', 'Other unsent label');
+  await edit('aside [name="inputs"]', '{ "other" : [false] }');
+  await edit('main [name="label"]', 'Unsent\nlabel');
+  await edit('main [name="inputs"]', '{ "unsent" : [true, null] }\n');
+  await key('Tab');
+  await key('Enter');
+  assert.deepEqual(await draftState(), {label: 'Unsent\nlabel', inputs: '{ "unsent" : [true, null] }\n',
+    invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+  assert.deepEqual(await cdp.evaluate('changes'), [{id: 'text-1', label: 'Unsent\nlabel',
+    inputs: {unsent: [true, null]}, x: 25, ports: [{id: 'text', direction: 'in'}]}]);
+  await click('main button[type="button"]');
+  assert.deepEqual(await draftState(), {label: 'Summarize notes', inputs: acceptedInputsText,
+    invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+  assert.deepEqual(await cdp.evaluate(`({label: otherContainer.querySelector('[name="label"]').value,
+    inputs: otherContainer.querySelector('[name="inputs"]').value,
+    status: otherContainer.querySelector('[role="status"]').textContent, calls: otherCalls.length})`),
+  {label: 'Other unsent label', inputs: '{ "other" : [false] }', status: '', calls: 0});
+  assert.deepEqual(networkRequests, requests);
+});
+
+test('invalid reentrant state and callback argument mutation leave a usable exact retry draft', async () => {
+  const requests = [...networkRequests];
+  await cdp.evaluate(`view.destroy(); window.refuse = true; window.invalidRejected = false;
+    view = mountInspector({container: document.querySelector('main'), state: host,
+      onChange: node => {
+        changes.push(JSON.parse(JSON.stringify(node)));
+        if (refuse) {
+          node.id = 'unauthorized'; node.label = 'Unauthorized label';
+          node.inputs.retry[0] = 'unauthorized'; node.ports[0].id = 'unauthorized'; node.x = -1;
+          try { view.setState({node: {...node, inputs: []}}); }
+          catch (error) { invalidRejected = error instanceof TypeError; }
+          throw Error('private callback detail that must never be displayed');
+        }
+        view.setState({node});
+      }, onRun: () => runs++});
+    window.label = document.querySelector('[name="label"]');
+    window.inputs = document.querySelector('[name="inputs"]');`);
+  await edit(labelSelector, 'Retained\nlabel');
+  await edit(inputsSelector, '{ "retry" : [false, 2] }\n');
+  await key('Tab');
+  await key('Enter');
+  assert.deepEqual(await draftState(), {label: 'Retained\nlabel', inputs: '{ "retry" : [false, 2] }\n',
+    invalid: 'false', error: '', status: 'Could not apply changes. Your draft is retained; try again.',
+    calls: 1, runs: 0});
+  assert.equal(await cdp.evaluate('invalidRejected && JSON.stringify(host) === original'), true);
+  assert.deepEqual(await cdp.evaluate('changes'), [{id: 'text-1', label: 'Retained\nlabel',
+    inputs: {retry: [false, 2]}, x: 25, ports: [{id: 'text', direction: 'in'}]}]);
+  assert.deepEqual(networkRequests, requests);
+  await click(resetSelector);
+  assert.deepEqual(await draftState(), {label: 'Summarize notes', inputs: acceptedInputsText,
+    invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+  await cdp.evaluate('window.refuse = false');
+  await edit(labelSelector, 'Corrected retry');
+  await edit(inputsSelector, '{ "corrected" : [true] }');
+  await click('button[type="submit"]');
+  assert.deepEqual(await cdp.evaluate('changes[1]'), {id: 'text-1', label: 'Corrected retry',
+    inputs: {corrected: [true]}, x: 25, ports: [{id: 'text', direction: 'in'}]});
+  assert.deepEqual(await draftState(), {label: 'Corrected retry', inputs: '{ "corrected" : [true] }',
+    invalid: 'false', error: '', status: 'Changes proposed.', calls: 2, runs: 0});
+  await edit(inputsSelector, '{"abandoned":');
+  await click(resetSelector);
+  assert.deepEqual(await draftState(), {label: 'Corrected retry', inputs: '{\n  "corrected": [\n    true\n  ]\n}',
+    invalid: 'false', error: '', status: '', calls: 2, runs: 0});
+  assert.deepEqual(networkRequests, requests, 'Invalid state, refusal, correction and Reset do no network work.');
+});
+
+for (const throws of [false, true]) {
+  test(`destroy inside Apply prevents all later mutations on ${throws ? 'throwing' : 'normal'} return`, async () => {
+    const requests = [...networkRequests];
+    await cdp.evaluate(`view.destroy();
+      view = mountInspector({container: document.querySelector('main'), state: host,
+        onChange: node => {
+          changes.push(node);
+          view.destroy();
+          window.destroyedDOM = retainedRoot.outerHTML;
+          window.mutations = [];
+          window.observer = new MutationObserver(records => mutations.push(...records));
+          observer.observe(retainedRoot, {subtree: true, childList: true, characterData: true, attributes: true});
+          ${throws ? "throw Error('private teardown failure');" : ''}
+        }, onRun: () => runs++});
+      window.label = document.querySelector('[name="label"]');
+      window.inputs = document.querySelector('[name="inputs"]');
+      window.retainedRoot = document.querySelector('.plaina-inspector');
+      window.retainedStatus = retainedRoot.querySelector('[role="status"]');
+      window.retainedForm = retainedRoot.querySelector('form');`);
+    await edit(labelSelector, 'Final draft');
+    await edit(inputsSelector, '{ "final" : [null, 4] }');
+    if (throws) {
+      await click('button[type="submit"]');
+    } else {
+      await key('Tab');
+      await key('Enter');
+    }
+    assert.deepEqual(await cdp.evaluate(`({mutations: mutations.length,
+      sameDOM: retainedRoot.outerHTML === destroyedDOM, attached: retainedRoot.isConnected,
+      label: label.value, inputs: inputs.value, status: retainedStatus.textContent, calls: changes.length, runs})`),
+    {mutations: 0, sameDOM: true, attached: false, label: 'Final draft',
+      inputs: '{ "final" : [null, 4] }', status: '', calls: 1, runs: 0});
+    assert.deepEqual(await cdp.evaluate('changes'), [{id: 'text-1', label: 'Final draft',
+      inputs: {final: [null, 4]}, x: 25, ports: [{id: 'text', direction: 'in'}]}]);
+    await cdp.evaluate(`view.setState({node: {id: 'later', label: 'Later', inputs: {later: true}}});
+      view.destroy(); document.querySelector('main').append(retainedRoot);
+      // Contain native form submission after teardown; the inspector listener is gone.
+      window.nativeSubmits = 0;
+      retainedForm.addEventListener('submit', event => { nativeSubmits++; event.preventDefault(); });`);
+    assert.equal(await cdp.evaluate('mutations.length'), 0);
+    await edit(labelSelector, 'Detached edit');
+    await edit(inputsSelector, '{"detached":1,"detached":2}');
+    assert.deepEqual(await draftState(), {label: 'Detached edit', inputs: '{"detached":1,"detached":2}',
+      invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+    await key('Tab');
+    await key('Enter');
+    await click(resetSelector);
+    assert.deepEqual(await draftState(), {label: 'Detached edit', inputs: '{"detached":1,"detached":2}',
+      invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+    assert.equal(await cdp.evaluate('nativeSubmits'), 1, 'Reattached Apply is activated but its callback stays inactive.');
+    assert.equal(await cdp.evaluate('mutations.length'), 0, 'Reattached editors and Reset have no active inspector listeners.');
+    assert.deepEqual(networkRequests, requests, 'Teardown and retained controls do no network work.');
+  });
+}
