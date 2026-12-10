@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, beforeEach, test } from 'node:test';
 import { createServer } from 'node:http';
 import { spawn, execFile } from 'node:child_process';
-import { access, cp, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -16,6 +16,7 @@ const run = promisify(execFile);
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 let scratch, target, server, browser, profile, cdp, origin, browserExited;
 let workspace, saveCalls, loadCalls;
+let requestNumber = 0;
 const browserErrors = [];
 
 // Every request runs the installed Python boundary in a fresh process. Only the
@@ -28,7 +29,8 @@ import plaina.view_state as module
 from plaina.workspace import Workspace
 assert pathlib.Path(module.__file__).resolve().is_relative_to(pathlib.Path(sys.argv[1]).resolve())
 root = pathlib.Path(sys.argv[2])
-operation, value = sys.argv[3], json.loads(sys.argv[4])
+operation = sys.argv[3]
+value = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding='utf-8'))
 path = root / '.plaina' / 'view.json'
 if operation == 'init':
     workspace = Workspace(root)
@@ -59,13 +61,38 @@ else:
         result = {'error': 'io'}
 print(json.dumps(result))
 `;
-  const result = await run(python, ['-I', '-B', '-c', script, target, workspace, operation, JSON.stringify(value)],
-    { cwd: scratch, windowsHide: true, timeout: 15_000 });
-  return JSON.parse(result.stdout);
+  // Large valid presentations exceed Windows' command-line argument limit.
+  const request = join(scratch, `store-request-${++requestNumber}.json`);
+  await writeFile(request, JSON.stringify(value));
+  try {
+    const result = await run(python, ['-I', '-B', '-c', script, target, workspace, operation, request],
+      { cwd: scratch, windowsHide: true, timeout: 15_000 });
+    return JSON.parse(result.stdout);
+  } finally {
+    await rm(request);
+  }
 }
 
 const presentation = x => ({ tabs: ['page-notes', 'page-files'], active_tab: 'page-notes',
   selected_node: 'node-text', viewport: { x, y: 48, zoom: 1.25 }, panels: { inspector: true } });
+
+// Complete authored documents: parsing these would silently choose a member.
+const ambiguousDocuments = [
+  ['root viewport', String.raw`{
+  "tabs":["page-notes"], "active_tab":"page-notes", "selected_node":"DUPLICATE_DRAFT_SENTINEL",
+  "viewport":{"x":1,"y":48,"zoom":1.25}, "viewport":{"x":2,"y":48,"zoom":1.25}, "panels":{}
+}`],
+  ['nested x', String.raw`{"tabs":["page-notes"],"active_tab":"page-notes","selected_node":"DUPLICATE_DRAFT_SENTINEL","viewport":{"x":1,"x":2,"y":48,"zoom":1.25},"panels":{}}`],
+  ['escaped x', String.raw`{"tabs":["page-notes"],"active_tab":"page-notes","selected_node":"DUPLICATE_DRAFT_SENTINEL","viewport":{"x":1,"\u0078":2,"y":48,"zoom":1.25},"panels":{}}`],
+  ['escaped panel name', String.raw`{"tabs":["page-notes"],"active_tab":"page-notes","selected_node":"DUPLICATE_DRAFT_SENTINEL","viewport":{"x":1,"y":48,"zoom":1.25},"panels":{"inspector":true,"\u0069nspector":false}}`],
+  ['equal values', String.raw`{"tabs":["page-notes"],"active_tab":"page-notes","selected_node":"DUPLICATE_DRAFT_SENTINEL","viewport":{"x":1,"x":1,"y":48,"zoom":1.25},"panels":{}}`],
+  ['literal __proto__', String.raw`{"tabs":["page-notes"],"active_tab":"page-notes","selected_node":"DUPLICATE_DRAFT_SENTINEL","viewport":{"x":1,"y":48,"zoom":1.25},"panels":{"__proto__":true,"__proto__":false}}`],
+  ['quoted punctuation and backslash', String.raw`{"tabs":["page-notes"],"active_tab":"page-notes","selected_node":"DUPLICATE_DRAFT_SENTINEL","viewport":{"x":1,"y":48,"zoom":1.25},"panels":{"a\"\\,{}:":true,"a\u0022\u005c,{}:":false}}`],
+];
+const correctedText = String.raw`{"tabs": ["page-notes", "page-files"], "active_tab": "page-files", "selected_node": "node-corrected", "viewport": {"x": 43, "y": -12, "zoom": 2}, "panels": {"inspector": false, "__proto__": true}}`;
+const correctedState = { tabs: ['page-notes', 'page-files'], active_tab: 'page-files',
+  selected_node: 'node-corrected', viewport: { x: 43, y: -12, zoom: 2 },
+  panels: { inspector: false, ['__proto__']: true } };
 
 async function persisted() {
   return JSON.parse(await readFile(join(workspace, '.plaina/view.json'), 'utf8'));
@@ -239,10 +266,12 @@ after(async () => {
   assert.deepEqual(browserErrors, [], 'No uncaught browser exceptions');
 });
 
+const effectBytes = Buffer.from([0, 255, 10, 13, 80, 108, 97, 105, 110, 65]);
 let audit, caseNumber = 0;
 beforeEach(async () => {
   workspace = await mkdtemp(join(scratch, 'workspace-'));
   await store('init');
+  await writeFile(join(workspace, 'effect-sentinel.bin'), effectBytes);
   audit = await store('audit');
   saveCalls = [];
   loadCalls = 0;
@@ -251,6 +280,10 @@ beforeEach(async () => {
   await until(() => cdp.evaluate(`location.href === ${JSON.stringify(url)} && document.readyState === 'complete'`), 'Fixture failed to load.');
   await cdp.evaluate(`(async () => {
     const { createAutosaveView } = await import('/autosave.js');
+    window.editorInputEvents = 0;
+    document.addEventListener('input', event => {
+      if (event.target.tagName === 'TEXTAREA') editorInputEvents += 1;
+    });
     window.api = async (operation, value) => {
       const result = await (await fetch('/' + operation, { method: 'POST', body: JSON.stringify(value) })).json();
       if (result.error) throw Object.assign(new Error('Host storage failure'), { code: result.error });
@@ -299,17 +332,22 @@ async function click(selector) {
   await cdp.call('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
 }
 
-async function editText(text) {
-  await click('textarea');
+async function editText(text, selector = 'textarea') {
+  const before = await cdp.evaluate('editorInputEvents');
+  await click(selector);
   await cdp.call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', code: 'KeyA',
     windowsVirtualKeyCode: 65, modifiers: process.platform === 'darwin' ? 4 : 2 });
   await cdp.call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a' });
   await cdp.call('Input.insertText', { text });
+  // Chromium emits several real input events for multiline insertions.
+  return (await cdp.evaluate('editorInputEvents')) - before;
 }
 
 async function unchangedWorkspace() {
   assert.equal(audit.executions, 0);
   assert.deepEqual(await store('audit'), audit, 'Presentation actions must not change any workspace record.');
+  assert.deepEqual(await readFile(join(workspace, 'effect-sentinel.bin')), effectBytes,
+    'Presentation actions must not change effect bytes.');
 }
 
 test('installed assets render edits literally and persist only on an explicit host save', async () => {
@@ -344,6 +382,216 @@ test('explicit save can create a snapshot of unchanged defaults', async () => {
   assert.deepEqual((await persisted()).state, { tabs: [], active_tab: null, selected_node: null,
     viewport: { x: 0, y: 0, zoom: 1 }, panels: {} });
   assert.equal(saveCalls.length, 1);
+});
+
+for (const automatic of [false, true]) {
+  test(`a near-limit saved presentation remains editable in its own formatting via ${automatic ? 'debounce' : 'Save'}`, async () => {
+    const tabs = Array.from({ length: 250 }, (_, index) => String(index).padStart(3, '0') + 't'.repeat(253));
+    const original = { tabs, active_tab: null, selected_node: null,
+      viewport: { x: 0, y: 0, zoom: 1 }, panels: {} };
+    const expected = { tabs, active_tab: null, selected_node: null,
+      viewport: { x: 1, y: 0, zoom: 1 }, panels: {} };
+    const baseline = await store('save', { state: original, expected_revision: null });
+    assert.deepEqual(baseline.state, original, 'The real store must accept the boundary fixture.');
+    const bytes = await readFile(join(workspace, '.plaina/view.json'));
+    assert.ok(bytes.length < 65_536);
+    assert.ok(Buffer.byteLength(JSON.stringify(original)) < 65_536);
+    await cdp.evaluate(`(async () => {
+      view.destroy(); window.view = createView({ snapshot: await api('load') });
+      document.querySelector('main').prepend(view.element);
+    })()`);
+    const text = await cdp.evaluate('view.readDraft().text');
+    assert.equal(text, JSON.stringify(original, null, 2));
+    assert.ok(Buffer.byteLength(text) > 65_536, 'The component formatting exceeds the compact-state budget.');
+    assert.equal(saveCalls.length, 0);
+    await unchangedWorkspace();
+    if (automatic) await click('#enable');
+    await cdp.evaluate(`(() => {
+      const editor = view.element.querySelector('textarea');
+      const start = editor.value.indexOf('"x": 0') + 5;
+      editor.focus(); editor.setSelectionRange(start, start + 1);
+    })()`);
+    const before = await cdp.evaluate('editorInputEvents');
+    await cdp.call('Input.insertText', { text: '1' });
+    assert.equal(await cdp.evaluate('editorInputEvents'), before + 1);
+    assert.deepEqual(await cdp.evaluate('view.readDraft()'), {
+      state: expected, text: JSON.stringify(expected, null, 2), revision: 1,
+      expectedRevision: baseline.revision, dirty: true, error: null,
+    });
+    if (!automatic) {
+      await delay(160);
+      assert.equal(saveCalls.length, 0);
+      assert.deepEqual(await readFile(join(workspace, '.plaina/view.json')), bytes);
+      await click('#save');
+      assert.equal(await cdp.evaluate('saved'), true);
+    }
+    await until(() => cdp.evaluate('!view.readDraft().dirty'), 'The near-limit edit did not save.');
+    const saved = await persisted();
+    assert.deepEqual(saved.state, expected);
+    assert.notEqual(saved.revision, baseline.revision);
+    assert.equal(saveCalls.length, 1);
+    assert.deepEqual(saveCalls[0], { state: expected, expected_revision: baseline.revision, fail: false });
+    await cdp.evaluate(`(async () => {
+      view.destroy(); window.view = createView({ snapshot: await api('load'), autosave: true });
+      document.querySelector('main').prepend(view.element);
+    })()`);
+    assert.deepEqual(await cdp.evaluate('view.readDraft().state'), expected);
+    assert.equal(await cdp.evaluate('view.restore()'), true);
+    await delay(160);
+    assert.deepEqual(await persisted(), saved);
+    assert.equal(saveCalls.length, 1);
+    assert.deepEqual(await cdp.evaluate('host.errors'), []);
+    await unchangedWorkspace();
+  });
+}
+
+for (const [index, [name, text]] of ambiguousDocuments.entries()) {
+  const automatic = index % 2 === 1;
+  test(`duplicate ${name} stays exact and unsaved until corrected via ${automatic ? 'debounce' : 'Save'}`, async () => {
+    assert.equal(await cdp.evaluate('view.requestSave()'), true);
+    const baseline = await persisted();
+    const bytes = await readFile(join(workspace, '.plaina/view.json'));
+    if (automatic) await click('#enable');
+    const oldRevision = await cdp.evaluate('view.readDraft().revision');
+    const inputEvents = await editText(text);
+    assert.ok(inputEvents > 0);
+    assert.deepEqual(await cdp.evaluate('view.readDraft()'), {
+      state: null, text, revision: oldRevision + inputEvents, expectedRevision: baseline.revision,
+      dirty: true, error: { code: 'invalid_state', operation: 'edit' },
+    });
+    assert.deepEqual(await cdp.evaluate('host.errors'),
+      Array(inputEvents).fill({ code: 'invalid_state', operation: 'edit' }));
+    await unchangedWorkspace();
+    await click('#save');
+    assert.equal(await cdp.evaluate('saved'), false);
+    await delay(160);
+    assert.equal(saveCalls.length, 1);
+    assert.equal(loadCalls, 1);
+    assert.deepEqual(await cdp.evaluate('[host.saves.length, host.loads]'), [1, 0]);
+    assert.deepEqual(await readFile(join(workspace, '.plaina/view.json')), bytes);
+    assert.equal((await persisted()).revision, baseline.revision);
+    assert.deepEqual(await cdp.evaluate('view.readDraft()'), {
+      state: null, text, revision: oldRevision + inputEvents, expectedRevision: baseline.revision,
+      dirty: true, error: { code: 'invalid_state', operation: 'save' },
+    });
+    assert.deepEqual(await cdp.evaluate('host.errors.at(-1)'), { code: 'invalid_state', operation: 'save' });
+    assert.doesNotMatch(await cdp.evaluate('document.body.textContent + JSON.stringify(host.errors)'),
+      /DUPLICATE_DRAFT_SENTINEL|viewport|__proto__/);
+    await unchangedWorkspace();
+
+    await editText(correctedText);
+    assert.equal(await cdp.evaluate('view.readDraft().revision'), oldRevision + inputEvents + 1);
+    assert.deepEqual(await cdp.evaluate('view.readDraft().state'), correctedState);
+    assert.equal(await cdp.evaluate('view.readDraft().error'), null);
+    await unchangedWorkspace();
+    if (!automatic) {
+      await delay(160);
+      assert.equal(saveCalls.length, 1);
+      await click('#save');
+      assert.equal(await cdp.evaluate('saved'), true);
+    }
+    await until(() => cdp.evaluate('!view.readDraft().dirty'), 'Corrected document did not save.');
+    const saved = await persisted();
+    assert.deepEqual(saved.state, correctedState);
+    assert.notEqual(saved.revision, baseline.revision);
+    assert.deepEqual(saveCalls[1], { state: correctedState, expected_revision: baseline.revision, fail: false });
+    assert.equal(saveCalls.length, 2);
+    await unchangedWorkspace();
+    await cdp.evaluate(`(async () => {
+      view.destroy(); window.view = createView({ snapshot: await api('load'), autosave: true });
+      document.querySelector('main').prepend(view.element);
+    })()`);
+    assert.deepEqual(await cdp.evaluate('view.readDraft().state'), correctedState);
+    assert.equal(await cdp.evaluate('view.readDraft().expectedRevision'), saved.revision);
+    assert.equal(await cdp.evaluate('view.restore()'), true);
+    await delay(160);
+    assert.equal(saveCalls.length, 2);
+    assert.deepEqual(await persisted(), saved);
+    assert.equal(await cdp.evaluate('Object.getPrototypeOf(view.readDraft().state.panels) === Object.prototype'), true);
+    assert.equal(await cdp.evaluate('Object.prototype.inspector'), undefined);
+    await unchangedWorkspace();
+  });
+}
+
+test('object-local names, JSON-looking strings and escaped punctuation remain valid', async () => {
+  const text = String.raw`{"tabs":["page-notes","{\"x\":1,\"x\":2}"],"active_tab":"page-notes","selected_node":"braces }{, colon : quote \" backslash \\","viewport":{"x":5,"y":48,"zoom":1.25},"panels":{"x":true,"y":false,"__proto__":true,"a\"\\,{}:":false}}`;
+  const expected = { tabs: ['page-notes', '{"x":1,"x":2}'], active_tab: 'page-notes',
+    selected_node: 'braces }{, colon : quote " backslash \\', viewport: { x: 5, y: 48, zoom: 1.25 },
+    panels: { x: true, y: false, ['__proto__']: true, 'a"\\,{}:': false } };
+  await editText(text);
+  assert.deepEqual(await cdp.evaluate('view.readDraft().state'), expected);
+  assert.equal(await cdp.evaluate('view.readDraft().text'), text);
+  assert.deepEqual(await cdp.evaluate('host.errors'), []);
+  await unchangedWorkspace();
+  await click('#save');
+  assert.equal(await cdp.evaluate('saved'), true);
+  assert.deepEqual((await persisted()).state, expected);
+  assert.equal(await cdp.evaluate('view.restore()'), true);
+  assert.deepEqual(await cdp.evaluate('view.readDraft().state'), expected);
+  assert.equal(saveCalls.length, 1);
+  await unchangedWorkspace();
+});
+
+test('editor JSON limits and atomic programmatic edits retain their existing contracts', async () => {
+  const invalidTexts = [
+    'null', '[]', '{"viewport":{"x":1e400}}',
+    '{"a":{"b":{"c":{"d":{"e":{"f":{"g":{"h":{"i":0}}}}}}}}}',
+    '{"items":[' + Array(4096).fill('0').join(',') + ']}',
+    '{"text":"' + 'é'.repeat(33_000) + '"}',
+  ];
+  for (const text of invalidTexts) {
+    const revision = await cdp.evaluate('view.readDraft().revision');
+    await editText(text);
+    assert.deepEqual(await cdp.evaluate('view.readDraft()'), {
+      state: null, text, revision: revision + 1, expectedRevision: null, dirty: true,
+      error: { code: 'invalid_state', operation: 'edit' },
+    });
+    assert.equal(await cdp.evaluate('view.requestSave()'), false);
+  }
+  await editText(correctedText);
+  const draft = await cdp.evaluate('view.readDraft()');
+  const rejected = await cdp.evaluate(`(() => {
+    const deep = {}; let cursor = deep;
+    for (let i = 0; i < 9; i++) { cursor.child = {}; cursor = cursor.child; }
+    const cycle = {}; cycle.self = cycle;
+    return [null, [], {x: Infinity}, {x: NaN}, {x: undefined}, {x: new Date()},
+      {items: Array(4096).fill(0)}, {text: 'é'.repeat(33000)}, deep, cycle].map(value => {
+        try { view.editDraft(value); return false; } catch (error) { return error instanceof TypeError; }
+      });
+  })()`);
+  assert.deepEqual(rejected, Array(10).fill(true));
+  assert.deepEqual(await cdp.evaluate('view.readDraft()'), draft, 'Rejected programmatic values cannot replace the buffer.');
+  assert.equal(saveCalls.length, 0);
+  assert.equal(loadCalls, 1);
+  await unchangedWorkspace();
+});
+
+test('the separate raw-text budget accepts formatting and retains an over-budget draft without publishing', async () => {
+  assert.equal(await cdp.evaluate('view.requestSave()'), true);
+  const baseline = await persisted();
+  const bytes = await readFile(join(workspace, '.plaina/view.json'));
+  const text = correctedText + ' '.repeat(1_048_576 - Buffer.byteLength(correctedText));
+  assert.equal(await editText(text), 1);
+  assert.deepEqual(await cdp.evaluate('view.readDraft().state'), correctedState);
+  assert.equal(await cdp.evaluate('view.readDraft().error'), null);
+  assert.equal(await cdp.evaluate('view.readDraft().text'), text);
+  // Input.insertText appends one byte to the actual editor selection.
+  await cdp.call('Input.insertText', { text: ' ' });
+  assert.deepEqual(await cdp.evaluate('view.readDraft()'), {
+    state: null, text: text + ' ', revision: 2, expectedRevision: baseline.revision,
+    dirty: true, error: { code: 'invalid_state', operation: 'edit' },
+  });
+  await click('#enable');
+  assert.equal(await cdp.evaluate('view.requestSave()'), false);
+  await delay(160);
+  assert.equal(saveCalls.length, 1);
+  assert.equal(loadCalls, 1);
+  assert.deepEqual(await readFile(join(workspace, '.plaina/view.json')), bytes);
+  assert.deepEqual(await persisted(), baseline);
+  assert.deepEqual(await cdp.evaluate('host.errors'), [
+    { code: 'invalid_state', operation: 'edit' }, { code: 'invalid_state', operation: 'save' },
+  ]);
+  await unchangedWorkspace();
 });
 
 test('host-enabled debounce coalesces edits and each later equal edit gets a new persisted revision', async () => {
@@ -437,6 +685,49 @@ test('a queued explicit Save reports failure when a later invalid edit prevents 
   await unchangedWorkspace();
 });
 
+test('late valid acknowledgement cannot save a duplicate draft or its cancelled queued request', async () => {
+  assert.equal(await cdp.evaluate('view.requestSave()'), true);
+  const baseline = await persisted();
+  await cdp.evaluate(`host.holdSave = true; view.editDraft(${JSON.stringify(presentation(10))});
+    window.first = view.requestSave(); void 0`);
+  await until(() => cdp.evaluate('!!host.releaseSave'), 'Save did not reach its barrier.');
+  await click('#enable');
+  await editText(correctedText);
+  await click('#save');
+  await cdp.evaluate('window.queuedSave = saved; void 0');
+  await delay(160); // An automatic request is also due while publication is held.
+  const before = await cdp.evaluate('view.readDraft().revision');
+  const text = ambiguousDocuments[3][1];
+  await editText(text);
+  assert.deepEqual(await cdp.evaluate('view.readDraft()'), {
+    state: null, text, revision: before + 1, expectedRevision: baseline.revision,
+    dirty: true, error: { code: 'invalid_state', operation: 'edit' },
+  });
+  await click('#save');
+  assert.equal(await cdp.evaluate('saved'), false, 'Invalid Save must settle while the older save is still held.');
+  assert.deepEqual(await persisted(), baseline);
+  assert.equal(saveCalls.length, 1, 'Only the baseline has reached storage.');
+  assert.equal(await cdp.evaluate('host.saves.length'), 2, 'One captured valid save is held.');
+  await unchangedWorkspace();
+  await cdp.evaluate('host.releaseSave()');
+  assert.equal(await cdp.evaluate('first'), true);
+  assert.equal(await cdp.evaluate('queuedSave'), false);
+  await delay(160);
+  const saved = await persisted();
+  assert.deepEqual(saved.state, presentation(10));
+  assert.notEqual(saved.revision, baseline.revision);
+  assert.deepEqual(await cdp.evaluate('view.readDraft()'), {
+    state: null, text, revision: before + 1, expectedRevision: saved.revision,
+    dirty: true, error: { code: 'invalid_state', operation: 'save' },
+  });
+  assert.equal(saveCalls.length, 2);
+  assert.equal(loadCalls, 1);
+  assert.deepEqual(await cdp.evaluate('host.errors'), [
+    { code: 'invalid_state', operation: 'edit' }, { code: 'invalid_state', operation: 'save' },
+  ]);
+  await unchangedWorkspace();
+});
+
 test('a newer edit resets the debounce of an automatic follow-up queued during a slow save', async () => {
   await cdp.evaluate(`view.destroy(); window.view = createView({ debounceMs: 1000 });
     document.querySelector('main').prepend(view.element);
@@ -523,6 +814,54 @@ test('injected replacement failure retains both persisted bytes and the editable
 });
 
 for (const recovery of ['requestSave', 'setAutosave']) {
+  test(`duplicate correction after a real write failure stays paused until ${recovery}`, async () => {
+    assert.equal(await cdp.evaluate('view.requestSave()'), true);
+    const baseline = await persisted();
+    const bytes = await readFile(join(workspace, '.plaina/view.json'));
+    await cdp.evaluate(`host.fail = true; view.setAutosave(true); view.editDraft(${JSON.stringify(presentation(42))})`);
+    await until(() => cdp.evaluate('host.errors.length === 1'), 'Write failure was not surfaced.');
+    assert.deepEqual(await cdp.evaluate('host.errors'), [{ code: 'io', operation: 'save' }]);
+    assert.deepEqual(await readFile(join(workspace, '.plaina/view.json')), bytes);
+    await cdp.evaluate('host.fail = false');
+    const before = await cdp.evaluate('view.readDraft().revision');
+    const text = ambiguousDocuments[0][1];
+    const inputEvents = await editText(text);
+    assert.deepEqual(await cdp.evaluate('view.readDraft()'), {
+      state: null, text, revision: before + inputEvents, expectedRevision: baseline.revision,
+      dirty: true, error: { code: 'invalid_state', operation: 'edit' },
+    });
+    assert.equal(await cdp.evaluate('view.requestSave()'), false);
+    await delay(160);
+    assert.equal(saveCalls.length, 2);
+    assert.equal(loadCalls, 1);
+    await unchangedWorkspace();
+    await editText(correctedText);
+    await delay(160);
+    assert.deepEqual(await cdp.evaluate('view.readDraft()'), {
+      state: correctedState, text: correctedText, revision: before + inputEvents + 1, expectedRevision: baseline.revision,
+      dirty: true, error: { code: 'io', operation: 'save' },
+    });
+    assert.equal(saveCalls.length, 2, 'Correction must not unpause a failed save.');
+    assert.deepEqual(await readFile(join(workspace, '.plaina/view.json')), bytes);
+    assert.doesNotMatch(await cdp.evaluate('document.body.textContent + JSON.stringify(host.errors)'),
+      /DUPLICATE_DRAFT_SENTINEL|PRIVATE_TEST_SENTINEL/);
+    await unchangedWorkspace();
+    if (recovery === 'requestSave') {
+      await click('#save');
+      assert.equal(await cdp.evaluate('saved'), true);
+    } else await cdp.evaluate('view.setAutosave(true)');
+    await until(() => cdp.evaluate('!view.readDraft().dirty'), 'Explicit retry did not publish the correction.');
+    const saved = await persisted();
+    assert.deepEqual(saved.state, correctedState);
+    assert.notEqual(saved.revision, baseline.revision);
+    assert.equal(saveCalls.length, 3);
+    assert.deepEqual(saveCalls[2], { state: correctedState, expected_revision: baseline.revision, fail: false });
+    assert.equal(await cdp.evaluate('view.restore()'), true);
+    assert.deepEqual(await cdp.evaluate('view.readDraft().state'), correctedState);
+    assert.deepEqual(await persisted(), saved);
+    await unchangedWorkspace();
+  });
+
   test(`write failure stays paused across invalid and corrected edits until ${recovery}`, async () => {
     assert.equal(await cdp.evaluate('view.requestSave()'), true);
     const bytes = await readFile(join(workspace, '.plaina/view.json'));
@@ -627,5 +966,52 @@ test('disabling autosave and destroying a view cancel scheduled publication', as
   assert.equal(saveCalls.length, 0);
   assert.equal(await cdp.evaluate('view.requestSave()'), false);
   assert.equal(await cdp.evaluate('view.readDraft().dirty'), true, 'Destroying does not save or clear the host-readable buffer.');
+  await unchangedWorkspace();
+});
+
+test('mounted views keep independent drafts and retained destroyed editors cannot publish', async () => {
+  await cdp.evaluate(`view.element.id = 'first'; window.other = createView(); other.element.id = 'second';
+    document.querySelector('main').prepend(other.element)`);
+  await editText(ambiguousDocuments[2][1], '#first textarea');
+  const invalid = await cdp.evaluate('view.readDraft()');
+  await editText(correctedText, '#second textarea');
+  assert.deepEqual(await cdp.evaluate('view.readDraft()'), invalid);
+  assert.deepEqual(await cdp.evaluate('other.readDraft().state'), correctedState);
+  assert.equal(await cdp.evaluate('other.readDraft().revision'), 1);
+  assert.equal(saveCalls.length, 0);
+  assert.equal(loadCalls, 1);
+  await unchangedWorkspace();
+  assert.equal(await cdp.evaluate('other.requestSave()'), true);
+  const saved = await persisted();
+  const bytes = await readFile(join(workspace, '.plaina/view.json'));
+  assert.deepEqual(saved.state, correctedState);
+  assert.deepEqual(await cdp.evaluate('view.readDraft()'), invalid, 'Saving another view cannot settle this draft.');
+  await unchangedWorkspace();
+  await cdp.evaluate(`window.retained = view.element.querySelector('textarea');
+    window.retainedOther = other.element.querySelector('textarea');
+    view.setAutosave(true); other.setAutosave(true)`);
+  await editText(ambiguousDocuments[4][1], '#second textarea');
+  const otherRevision = await cdp.evaluate('other.readDraft().revision');
+  await cdp.evaluate(`view.destroy(); other.destroy();
+    retained.id = 'retained'; retainedOther.id = 'retained-other';
+    document.querySelector('main').prepend(retained, retainedOther)`);
+  await editText(correctedText, '#retained');
+  await editText(correctedText, '#retained-other');
+  // These real input events reach retained DOM elements after listener removal.
+  assert.equal(await cdp.evaluate('view.readDraft().revision'), invalid.revision);
+  assert.equal(await cdp.evaluate('other.readDraft().revision'), otherRevision);
+  assert.equal(await cdp.evaluate('view.readDraft().state'), null);
+  assert.equal(await cdp.evaluate('other.readDraft().state'), null);
+  assert.equal(await cdp.evaluate('view.requestSave()'), false);
+  assert.equal(await cdp.evaluate('other.requestSave()'), false);
+  await cdp.evaluate('view.setAutosave(true); other.setAutosave(true)');
+  await delay(160);
+  assert.equal(saveCalls.length, 1);
+  assert.equal(loadCalls, 1);
+  assert.deepEqual(await readFile(join(workspace, '.plaina/view.json')), bytes);
+  assert.deepEqual(await persisted(), saved);
+  assert.deepEqual(await cdp.evaluate('host.errors'), [
+    { code: 'invalid_state', operation: 'edit' }, { code: 'invalid_state', operation: 'edit' },
+  ]);
   await unchangedWorkspace();
 });

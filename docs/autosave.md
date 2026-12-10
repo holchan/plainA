@@ -61,8 +61,22 @@ the buffer. ViewStateStore remains authoritative for the presentation schema and
 full envelope limits. The textarea also accepts invalid JSON while it is edited,
 but such text cannot be published. Editing does not validate target existence.
 
+At the textarea boundary, raw JSON has a separate 1 MiB (1,048,576 UTF-8 bytes)
+scan budget, allowing indentation and escaped spellings without charging them
+against the existing 65,536-byte compact-state limit. Saved states remain editable
+in the component's own pretty formatting, even when that text exceeds 65,536 bytes.
+ViewStateStore still owns the full persisted-envelope limit. Text is scanned
+before parsing can discard duplicate members. Each object's decoded property
+names must be unique, even when duplicate values are equal. For example, `x`
+and `\u0078` name the same property. This rule applies to root and nested objects;
+the same name in separate objects is valid. Quoted punctuation, escaped quotes
+and backslashes are string contents, and `__proto__` is an ordinary literal name.
+This local check does not replace ViewStateStore's schema validation.
+
 `readDraft()` returns detached `{ state, text, revision, expectedRevision, dirty,
-error }`. Invalid JSON has `state: null` and retains its exact `text`. The local
+error }`. Invalid JSON, including duplicate names, has `state: null`, retains its
+exact `text` for correction, and reports only a sanitized `invalid_state` error.
+It stays dirty without invoking save or load, even with autosave enabled. The local
 numeric `revision` increases on every edit, including equal bytes; it is separate
 from the opaque persisted `expectedRevision`. Only the captured local revision
 becomes saved when a save succeeds. Later edits remain dirty even when their
@@ -78,6 +92,10 @@ The returned Promise waits for this requested follow-up too, and returns `false`
 if an error or cancellation prevents it from saving the requested revision or a
 later one. An invalid current draft returns `false` immediately, even while an
 older valid draft is being saved; success of that older save is a separate outcome.
+Its acknowledgement can advance the expected storage revision, but cannot clear
+a newer duplicate-containing draft's error or dirty state, or publish a cancelled
+follow-up. Correct the document through the editor, then use Save; with autosave
+enabled and no storage failure, the corrected valid edit saves after its debounce.
 
 Enabled autosave resets a single timer after each valid edit, with an interval
 of `debounceMs` milliseconds (default 300; a nonnegative integer up to
@@ -163,6 +181,11 @@ real temporary files. Readback checks the JSON envelope independently. Conflict
 checks publish through a second store caller; write-failure checks inject only
 the replacement syscall. Controlled save/load barriers cover later edits and
 late acknowledgement. Before/after SQL dumps and execution counts prove that
-presentation actions leave seeded workspace records unchanged. The fixture HTTP
-transport is test-owned; it is not a production host, a browser application or a
-power-loss durability guarantee.
+presentation actions leave seeded workspace records unchanged; independent
+binary sentinel readback also checks that effect bytes remain unchanged. Duplicate
+draft checks cover exact retained input, explicit and debounced correction, failed
+storage retries, independent views and retained editors after destruction. Near-limit
+saved documents exercise edits in the component's own formatting through explicit
+Save and debounce, with scratch request files avoiding Windows command-line limits.
+The fixture HTTP transport is test-owned; it is not a production host, a browser
+application or a power-loss durability guarantee.
