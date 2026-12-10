@@ -109,8 +109,9 @@ projection to flat numeric metrics.
 ## Filtering and refresh
 
 Search matches ID, label or status as a case-insensitive literal substring. It
-combines with the **Execution status** group selector and the separate **Exact
-execution status** selector using AND: a row must satisfy all three predicates.
+combines with the **Execution status** group selector, **Exact execution status**
+and **Exact dispatch observation** selectors using AND: a row must satisfy all
+four predicates.
 For example, exact `failed` excludes succeeded and interrupted executions even
 when their labels or IDs contain `failed`. Receipts and dispatch observations do
 not participate in either status predicate or search.
@@ -124,18 +125,31 @@ distinct from **All execution statuses**. Statuses are literal text, never marku
 or group aliases. The Status cells retain their original supplied spelling and
 whitespace (or the existing `Unknown` display for missing/blank status).
 
-Clear filters resets both selectors and search, restores all rows and focuses
-the search field. All three controls have visible labels and keyboard access.
+Exact dispatch observation defaults to **All dispatch observations**, which adds
+no restriction. Options come from the complete detached supplied snapshot,
+independently of the other filters, in deterministic character order. Dispatch
+strings are trimmed and lowercased for exact matching. Missing, null, non-string,
+empty and whitespace-only values, as well as explicit `unknown`, match **Unknown**.
+Arbitrary nonempty custom Unicode values remain literal observations; `all` is
+distinct from **All dispatch observations**. The Dispatch cells keep their
+existing verbatim text and fallback behavior, including whitespace-only strings.
+Status, receipt, label and ID text never supplies a dispatch match. Dispatch does
+not change execution status classification or summary counts.
+
+Clear filters resets all three selectors and search, restores all rows and focuses
+the search field. All four controls have visible labels and keyboard access.
 The summary counts always cover the full supplied snapshot; **Showing** and the
 no-match explanation describe the result of all active predicates.
 An empty snapshot and a filter with no matches have distinct explanations.
 Caller strings are assigned with `textContent`, including receipt dispositions,
 dispatch observations and metric names.
 
-`setState` preserves search, both selected statuses, focus and the table scroll
-position where the remaining content permits it. If the selected exact status
-disappears, its option stays selected and the filter matches no rows; a later
-snapshot containing that status shows matching rows without another selection.
+`setState` preserves search, both selected statuses, the normalized dispatch
+selection, focus and the table scroll position where the remaining content
+permits it. If a selected exact status or dispatch observation disappears, its
+option stays selected and the filter matches no rows; a later snapshot containing
+that value shows matching rows without another selection, subject to the other
+filters. This also applies while the supplied snapshot is empty.
 A rejected replacement leaves the accepted snapshot, options and filters usable.
 Rows retain DOM identity by execution ID
 and follow the supplied array order. The host controls snapshot ordering and
