@@ -103,8 +103,78 @@ selection can also raise the public `plaina.api.ApiError`). There is no native
 timer service, background scheduling, durable wake, cross-process locking,
 automatic retries or event-history recovery.
 
+## Explicit state checkpoints
+
+`encode_state(state: State) -> bytes` and `decode_state(data: bytes) -> State`
+convert caller-owned planning state to and from strict UTF-8 JSON. They perform
+no file I/O, delivery, timer startup or runtime submission. Decoding returns a
+new validated snapshot; it neither updates an existing state nor loads trigger
+definitions, event hints, clock readings or delivery records.
+
+Wire version 1 has exactly these four required fields:
+
+```json
+{"version":1,"claimed":[],"cancelled":[],"interval_through":[]}
+```
+
+`claimed` is an array of occurrence ID strings. `cancelled` contains
+`[scope, trigger_id]` pairs; `interval_through` contains
+`[scope, trigger_id, nonnegative_integer_slot]` triples. Encode sorts the two
+set fields in Unicode lexicographic order (scope then trigger ID for pairs).
+Progress record order is preserved exactly. Decode accepts any set order but
+rejects duplicate IDs, cancellation pairs and progress keys, even if duplicate
+progress records have different slots. It never merges, truncates or evicts
+history. The same `State` validation and cardinality limits apply. Booleans
+and floats are not integer versions or slots; empty/overlong identities and
+negative slots are invalid. Version 1 preserves Python integer precision;
+other consumers must avoid rounding large slot numbers.
+
+Both functions use [the repository serialization boundary](serialization.md)
+with inclusive fixed budgets: 1,048,576 bytes, three nested JSON container levels
+and 70,000 value occurrences, including object keys. Byte limits include input
+whitespace and output JSON escapes. These budgets are additional to `State`
+limits: a valid in-memory state with long IDs can exceed the checkpoint byte
+budget and is refused in full.
+
+Failures raise `plaina.serialization.SerializationError`, a `ValueError` whose
+`.code` and message contain no supplied payload. `invalid_trigger_state` reports
+wrong shapes, extra/missing fields or invalid state; an unknown integer version
+reports `unsupported_trigger_state_version`. Codec errors retain their codes,
+including `unsupported_type` (decode requires bytes), `invalid_json`,
+`duplicate_key`, `invalid_utf8`, `invalid_unicode`, `non_finite_number`,
+`number_limit`, `byte_limit`, `depth_limit` and `value_limit`. Invalid UTF-8 and
+lone surrogate escapes are rejected without replacement. On refusal, retain
+the existing state and surface the error; do not substitute `State()`.
+
+The host explicitly chooses its storage and load boundary. For example, after
+the earlier plan/claim example:
+
+```python
+from pathlib import Path
+from plaina.serialization import SerializationError
+from plaina.triggers import decode_state, encode_state
+
+checkpoint = Path("planner.json")
+checkpoint.write_bytes(encode_state(next_state))  # Host-owned checkpoint write.
+
+# In a later process, explicitly read and validate before adopting the snapshot.
+# Do not catch a refused load and silently create empty planning state.
+try:
+    restored = decode_state(checkpoint.read_bytes())
+except SerializationError as error:
+    raise RuntimeError(f"Planner checkpoint refused: {error.code}") from None
+state = restored
+```
+
+This simple file example does not promise a crash-safe save transaction. Saving
+a checkpoint separately from a delivery record does **not** establish atomic
+claim/delivery: a crash between the writes can lose work or repeat an effect.
+The host must provide its own atomic storage protocol where that guarantee is
+needed. Restoring a checkpoint submits nothing, and uncertain effects still
+require reconciliation before retrying. There is no automatic recovery policy.
+
 From the repository root, with the package and pytest available, run
-`python -m pytest tests/test_triggers.py tests/test_events.py -q`. The real
+`python -m pytest tests/test_triggers.py tests/test_events.py tests/test_serialization.py -q`. The real
 runtime checks require an installed wheel; see [development](development.md)
 for isolated installation. The trigger tests cover forward/backward time jumps,
 retired proposals, current prefix selection, independent scopes, cancellation,
@@ -112,8 +182,14 @@ duplicate hints and requests, maximum-length Unicode identities and detached
 event evidence. The real runtime scenario observes no writes after editing,
 preview, planning or claiming, then one Unicode line after explicit dispatch and
 no second write after reopen and command replay. The caller retains planner
-state in memory in this scenario; it does not prove durable planner recovery.
-Planning and claiming establish no delivery outcome.
+state through an explicitly written checkpoint and restores it in a fresh
+interpreter. The tests independently observe unchanged sink bytes, effect count
+and persisted execution evidence during restoration and repeated planning.
+Other fresh-process cases verify manual/event dedupe, cancelled scope fences,
+selective resume, backwards clocks and retained interval backlog under each
+missed-run policy. Wire fixtures and rejection cases check schema, Unicode,
+duplicates and resource limits. Planning, claiming and checkpoints establish no
+delivery outcome.
 
 When delivering through `plaina.host`, overload returns 503 while rejection
 cleanup capacity is available. Cleanup runs separately from admitted handlers
