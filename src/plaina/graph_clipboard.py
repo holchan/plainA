@@ -173,6 +173,29 @@ def delete_edges(graph: dict, selected_edge_ids: list[str]) -> DeleteResult:
     return DeleteResult(snapshot, (), tuple(removed_edges))
 
 
+def translate_selection(
+    graph: dict, selected_node_ids: list[str], *, offset: dict,
+) -> dict:
+    """Move selected presentation nodes together, preserving all identities.
+
+    Zero deltas retain the existing axis representation, including signed zero.
+    Validate the complete proposed graph before returning a detached result.
+    """
+    snapshot = _graph_snapshot(graph)
+    identities = _selection(snapshot["nodes"], selected_node_ids, MAX_NODES)
+    delta = _detach(offset)
+    if type(delta) is not dict or delta.keys() != {"x", "y"}:
+        raise ClipboardError("invalid_offset")
+    dx, dy = _coordinate(delta["x"]), _coordinate(delta["y"])
+    for node in snapshot["nodes"]:
+        if node["id"] in identities:
+            if dx != 0:
+                node["x"] = _coordinate(node["x"] + dx)
+            if dy != 0:
+                node["y"] = _coordinate(node["y"] + dy)
+    return _graph_snapshot(snapshot)
+
+
 def copy_selection(graph: dict, selected_node_ids: list[str]) -> CopyResult:
     """Copy selected nodes and internal edges; report crossing edges in graph order."""
     snapshot = _graph_snapshot(graph)

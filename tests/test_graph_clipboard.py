@@ -1,6 +1,9 @@
 """Expected graph records exercise clipboard edits independently of the mapper."""
 
+import builtins
+import io
 import json
+import math
 import subprocess
 import sys
 import uuid
@@ -10,6 +13,7 @@ import pytest
 from plaina.edit_history import EditHistory
 from plaina.graph_clipboard import (
     MAX_EDGES, ClipboardError, copy_selection, delete_edges, delete_selection, paste_selection,
+    translate_selection,
 )
 
 
@@ -489,6 +493,352 @@ def rejects(code, operation, *args, **kwargs):
     assert str(caught.value) == code
 
 
+def translation_graph():
+    return {
+        "viewport": {"x": 7, "y": 9, "zoom": 1.5},
+        "metadata": {"values": [None, False, 0], "reference": {"node": "a"}},
+        "nodes": [
+            {"id": "a", "label": "Text", "x": -10, "y": 20,
+             "ports": [{"id": "out", "label": "Value", "direction": "out",
+                        "metadata": {"x": 8, "values": [None, False, 0]}}],
+             "value": {"reference": {"id": "b", "path": "unresolved.txt"}, "x": 99}},
+            {"id": "b", "label": "Join", "x": 30.5, "y": 40,
+             "ports": [{"id": "in", "label": "Input", "direction": "in"},
+                       {"id": "out", "label": "Value", "direction": "out"}]},
+            {"id": "c", "label": "Capture", "x": 90, "y": 100,
+             "ports": [{"id": "in", "label": "Input", "direction": "in"},
+                       {"id": "out", "label": "Value", "direction": "out"}], "enabled": False},
+        ],
+        "edges": [
+            {"id": "a", "source": {"node": "a", "port": "out", "x": 4},
+             "target": {"node": "b", "port": "in", "values": [None, False, 0]}},
+            {"id": "parallel", "source": {"node": "a", "port": "out"},
+             "target": {"node": "b", "port": "in"}, "metadata": {"reference": "a"}},
+            {"id": "boundary", "source": {"node": "b", "port": "out"},
+             "target": {"node": "c", "port": "in"}},
+            {"id": "back", "source": {"node": "c", "port": "out"},
+             "target": {"node": "b", "port": "in"}},
+            {"id": "loop", "source": {"node": "b", "port": "out"},
+             "target": {"node": "b", "port": "in"}, "value": None},
+        ],
+    }
+
+
+@pytest.mark.parametrize("selected,expected", [
+    (["a", "b"], {
+        "viewport": {"x": 7, "y": 9, "zoom": 1.5},
+        "metadata": {"values": [None, False, 0], "reference": {"node": "a"}},
+        "nodes": [
+            {"id": "a", "label": "Text", "x": -12.5, "y": 17,
+             "ports": [{"id": "out", "label": "Value", "direction": "out",
+                        "metadata": {"x": 8, "values": [None, False, 0]}}],
+             "value": {"reference": {"id": "b", "path": "unresolved.txt"}, "x": 99}},
+            {"id": "b", "label": "Join", "x": 28.0, "y": 37,
+             "ports": [{"id": "in", "label": "Input", "direction": "in"},
+                       {"id": "out", "label": "Value", "direction": "out"}]},
+            {"id": "c", "label": "Capture", "x": 90, "y": 100,
+             "ports": [{"id": "in", "label": "Input", "direction": "in"},
+                       {"id": "out", "label": "Value", "direction": "out"}], "enabled": False},
+        ],
+        "edges": [
+            {"id": "a", "source": {"node": "a", "port": "out", "x": 4},
+             "target": {"node": "b", "port": "in", "values": [None, False, 0]}},
+            {"id": "parallel", "source": {"node": "a", "port": "out"},
+             "target": {"node": "b", "port": "in"}, "metadata": {"reference": "a"}},
+            {"id": "boundary", "source": {"node": "b", "port": "out"},
+             "target": {"node": "c", "port": "in"}},
+            {"id": "back", "source": {"node": "c", "port": "out"},
+             "target": {"node": "b", "port": "in"}},
+            {"id": "loop", "source": {"node": "b", "port": "out"},
+             "target": {"node": "b", "port": "in"}, "value": None},
+        ],
+    }),
+    (["a", "b", "c"], {
+        "viewport": {"x": 7, "y": 9, "zoom": 1.5},
+        "metadata": {"values": [None, False, 0], "reference": {"node": "a"}},
+        "nodes": [
+            {"id": "a", "label": "Text", "x": -12.5, "y": 17,
+             "ports": [{"id": "out", "label": "Value", "direction": "out",
+                        "metadata": {"x": 8, "values": [None, False, 0]}}],
+             "value": {"reference": {"id": "b", "path": "unresolved.txt"}, "x": 99}},
+            {"id": "b", "label": "Join", "x": 28.0, "y": 37,
+             "ports": [{"id": "in", "label": "Input", "direction": "in"},
+                       {"id": "out", "label": "Value", "direction": "out"}]},
+            {"id": "c", "label": "Capture", "x": 87.5, "y": 97,
+             "ports": [{"id": "in", "label": "Input", "direction": "in"},
+                       {"id": "out", "label": "Value", "direction": "out"}], "enabled": False},
+        ],
+        "edges": [
+            {"id": "a", "source": {"node": "a", "port": "out", "x": 4},
+             "target": {"node": "b", "port": "in", "values": [None, False, 0]}},
+            {"id": "parallel", "source": {"node": "a", "port": "out"},
+             "target": {"node": "b", "port": "in"}, "metadata": {"reference": "a"}},
+            {"id": "boundary", "source": {"node": "b", "port": "out"},
+             "target": {"node": "c", "port": "in"}},
+            {"id": "back", "source": {"node": "c", "port": "out"},
+             "target": {"node": "b", "port": "in"}},
+            {"id": "loop", "source": {"node": "b", "port": "out"},
+             "target": {"node": "b", "port": "in"}, "value": None},
+        ],
+    }),
+    ([], {
+        "viewport": {"x": 7, "y": 9, "zoom": 1.5},
+        "metadata": {"values": [None, False, 0], "reference": {"node": "a"}},
+        "nodes": [
+            {"id": "a", "label": "Text", "x": -10, "y": 20,
+             "ports": [{"id": "out", "label": "Value", "direction": "out",
+                        "metadata": {"x": 8, "values": [None, False, 0]}}],
+             "value": {"reference": {"id": "b", "path": "unresolved.txt"}, "x": 99}},
+            {"id": "b", "label": "Join", "x": 30.5, "y": 40,
+             "ports": [{"id": "in", "label": "Input", "direction": "in"},
+                       {"id": "out", "label": "Value", "direction": "out"}]},
+            {"id": "c", "label": "Capture", "x": 90, "y": 100,
+             "ports": [{"id": "in", "label": "Input", "direction": "in"},
+                       {"id": "out", "label": "Value", "direction": "out"}], "enabled": False},
+        ],
+        "edges": [
+            {"id": "a", "source": {"node": "a", "port": "out", "x": 4},
+             "target": {"node": "b", "port": "in", "values": [None, False, 0]}},
+            {"id": "parallel", "source": {"node": "a", "port": "out"},
+             "target": {"node": "b", "port": "in"}, "metadata": {"reference": "a"}},
+            {"id": "boundary", "source": {"node": "b", "port": "out"},
+             "target": {"node": "c", "port": "in"}},
+            {"id": "back", "source": {"node": "c", "port": "out"},
+             "target": {"node": "b", "port": "in"}},
+            {"id": "loop", "source": {"node": "b", "port": "out"},
+             "target": {"node": "b", "port": "in"}, "value": None},
+        ],
+    }),
+], ids=["partial-with-boundary", "all", "empty"])
+def test_translate_preserves_complete_graph_and_records_one_reversible_edit(
+    selected, expected, tmp_path, monkeypatch,
+):
+    effect, reference = tmp_path / "effect.txt", tmp_path / "reference.txt"
+    effect.write_bytes(b"one prior effect\n")
+    reference.write_bytes(b"opaque source\x00\xff")
+    effect_before, reference_before = effect.read_bytes(), reference.read_bytes()
+    original_open, original_io_open = builtins.open, io.open
+    calls = []
+
+    def assert_files_unchanged():
+        # Independent real reads bypass the guarded product-facing open functions.
+        with original_io_open(effect, "rb") as stream:
+            assert stream.read() == effect_before
+        with original_io_open(reference, "rb") as stream:
+            assert stream.read() == reference_before
+
+    def forbidden(*args, **kwargs):
+        calls.append("effect or allocation")
+        pytest.fail("presentation translation invoked an effect or allocated an ID")
+
+    def guard_open(opener):
+        def guarded(file, *args, **kwargs):
+            if str(file) in (str(reference), str(effect), "unresolved.txt"):
+                calls.append("referenced file access")
+                pytest.fail("presentation translation accessed a referenced file")
+            return opener(file, *args, **kwargs)
+        return guarded
+
+    graph = translation_graph()
+    # Only scratch paths vary; author the expected reference separately.
+    graph["effect"] = {"command": ["sentinel", str(effect)], "file": {"path": str(reference)}}
+    expected["effect"] = {"command": ["sentinel", str(effect)], "file": {"path": str(reference)}}
+    before = json.dumps(graph)
+    offset = {"x": -2.5, "y": -3}
+    with monkeypatch.context() as guarded:
+        guarded.setattr(uuid, "uuid4", forbidden)
+        guarded.setattr(subprocess, "Popen", forbidden)
+        guarded.setattr(builtins, "open", guard_open(original_open))
+        guarded.setattr(io, "open", guard_open(original_io_open))
+        for selection in (selected, list(reversed(selected))):
+            selection_before = selection.copy()
+            history = EditHistory(graph)
+            with pytest.raises(ClipboardError, match="^unknown_selection$"):
+                refused = translate_selection(graph, ["a", "missing"], offset=offset)
+                history.record(graph, refused)
+            assert (len(history), history.undo_count, history.redo_count) == (0, 0, 0)
+            assert json.dumps(history.current) == before
+            assert_files_unchanged()
+            result = translate_selection(graph, selection, offset=offset)
+            assert json.dumps(result) == json.dumps(expected)
+            assert history.record(graph, result, label="Move group") is bool(selected)
+            assert len(history) == int(bool(selected))
+            assert_files_unchanged()
+            if selected:
+                assert history.edits[0].label == "Move group"
+                assert json.dumps(history.undo()) == before
+                assert (history.undo_count, history.redo_count) == (0, 1)
+                assert_files_unchanged()
+                assert json.dumps(history.redo()) == json.dumps(expected)
+                assert (history.undo_count, history.redo_count) == (1, 0)
+                assert_files_unchanged()
+            assert json.dumps(graph) == before
+            assert selection == selection_before
+    assert calls == []
+    assert effect.read_bytes() == effect_before and reference.read_bytes() == reference_before
+    assert offset == {"x": -2.5, "y": -3}
+
+
+@pytest.mark.parametrize("selected", [[], ["a", "b"]])
+def test_translation_detaches_nested_values_repeated_results_and_input_aliases(selected):
+    graph = translation_graph()
+    shared = {"values": [None, False, 0]}
+    graph["metadata"] = graph["nodes"][0]["value"] = shared
+    before = json.dumps(graph)
+    first = translate_selection(graph, selected, offset={"x": 1, "y": 2})
+    second = translate_selection(graph, selected, offset={"x": 1, "y": 2})
+    second_before = json.dumps(second)
+    first["metadata"]["values"].append("edit")
+    assert first["nodes"][0]["value"] == {"values": [None, False, 0]}
+    first["nodes"][0]["value"]["values"].clear()
+    first["nodes"][0]["ports"][0]["metadata"]["values"].append("port edit")
+    first["edges"][0]["target"]["values"].clear()
+    first["viewport"]["x"] = 999
+    assert json.dumps(graph) == before
+    assert json.dumps(second) == second_before
+    shared["values"].append("input edit")
+    assert json.dumps(second) == second_before
+
+
+@pytest.mark.parametrize("zero", [0, 0.0, -0.0])
+@pytest.mark.parametrize("axis", ["x", "y"])
+def test_translation_zero_axis_preserves_numeric_type_and_floating_sign(zero, axis):
+    graph = {"nodes": [
+        {"id": "negative", "label": "N", "x": -0.0, "y": -0.0, "ports": []},
+        {"id": "positive", "label": "P", "x": 0.0, "y": 0.0, "ports": []},
+        {"id": "integer", "label": "I", "x": 0, "y": 0, "ports": []},
+    ], "edges": []}
+    other = "y" if axis == "x" else "x"
+    offset = {axis: zero, other: 0.25}
+    result = translate_selection(graph, ["integer", "positive", "negative"], offset=offset)
+    for node, kind, sign in zip(result["nodes"], (float, float, int), (-1, 1, 1)):
+        assert type(node[axis]) is kind
+        assert node[axis] == 0 and math.copysign(1, node[axis]) == sign
+        assert type(node[other]) is float and node[other] == 0.25
+    assert math.copysign(1, graph["nodes"][0][other]) == -1
+
+
+def test_translation_uses_exact_integer_and_ordinary_float_addition_without_rounding():
+    graph = {"nodes": [
+        {"id": "a", "label": "A", "x": 999_999_999, "y": 0.1, "ports": []},
+    ], "edges": []}
+    result = translate_selection(graph, ["a"], offset={"x": -999_999_998, "y": 0.2})
+    assert result == {"nodes": [
+        {"id": "a", "label": "A", "x": 1, "y": 0.30000000000000004, "ports": []},
+    ], "edges": []}
+    assert type(result["nodes"][0]["x"]) is int
+    assert type(result["nodes"][0]["y"]) is float
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_translation_late_coordinate_overflow_is_atomic_and_correction_succeeds(sign):
+    graph = {"nodes": [
+        {"id": "a", "label": "A", "x": 0, "y": 0, "ports": []},
+        {"id": "b", "label": "B", "x": sign * 999_999_999, "y": 0, "ports": []},
+    ], "edges": []}
+    before = json.dumps(graph)
+    prior = translate_selection(graph, ["a", "b"], offset={"x": sign, "y": 0})
+    prior_before = json.dumps(prior)
+    history = EditHistory(graph)
+    with pytest.raises(ClipboardError, match="^invalid_position$") as caught:
+        refused = translate_selection(graph, ["b", "a"], offset={"x": sign * 2, "y": 1})
+        history.record(graph, refused)
+    assert caught.value.code == "invalid_position"
+    assert (len(history), history.undo_count, history.redo_count) == (0, 0, 0)
+    assert json.dumps(history.current) == before
+    assert json.dumps(graph) == before and json.dumps(prior) == prior_before
+    corrected = translate_selection(graph, ["b", "a"], offset={"x": sign, "y": 0})
+    assert json.dumps(corrected) == prior_before
+    assert corrected["nodes"][1]["x"] == sign * 1_000_000_000
+    assert type(corrected["nodes"][1]["x"]) is int
+
+
+@pytest.mark.parametrize("selection,code", [
+    (["missing"], "unknown_selection"), (["a", "a"], "duplicate_selection"),
+    ("a", "invalid_selection"), (None, "invalid_selection"),
+    (("a",), "unsupported_type"), ([True], "invalid_id"), ([""], "invalid_id"),
+    (["bad\n"], "invalid_id"), (["x" * 257], "invalid_id"),
+    (["a"] * 1001, "invalid_selection"), (["x" * 1_048_577], "byte_limit"),
+    ([None] * 100_001, "value_limit"),
+])
+def test_translation_refuses_invalid_selection_without_mutation(selection, code):
+    graph = translation_graph()
+    before, selected_before = json.dumps(graph), json.dumps(selection)
+    rejects(code, translate_selection, graph, selection, offset={"x": 1, "y": 2})
+    assert json.dumps(graph) == before and json.dumps(selection) == selected_before
+
+
+@pytest.mark.parametrize("selected", [[], ["a", "b"]])
+@pytest.mark.parametrize("offset,code", [
+    (None, "invalid_offset"), ([], "invalid_offset"), ({}, "invalid_offset"),
+    ({"x": 1}, "invalid_offset"), ({"x": 0, "y": 0, "extra": 0}, "invalid_offset"),
+    ({"x": True, "y": 0}, "invalid_position"),
+    ({"x": 0, "y": "1"}, "invalid_position"),
+    ({"x": 1_000_000_001, "y": 0}, "invalid_position"),
+    ({"x": 0, "y": -1_000_000_001}, "invalid_position"),
+    ({"x": float("nan"), "y": 0}, "non_finite_number"),
+    ({"x": 0, "y": float("inf")}, "non_finite_number"),
+    ({"x": float("-inf"), "y": 0}, "non_finite_number"),
+    ({"x": (1,), "y": 0}, "unsupported_type"),
+    ({"x": "x" * 1_048_577, "y": 0}, "byte_limit"),
+    ({"x": [None] * 100_001, "y": 0}, "value_limit"),
+])
+def test_translation_validates_offset_even_for_empty_selection(selected, offset, code):
+    graph = translation_graph()
+    before, offset_before = json.dumps(graph), json.dumps(offset)
+    rejects(code, translate_selection, graph, selected, offset=offset)
+    assert json.dumps(graph) == before and json.dumps(offset) == offset_before
+
+
+def test_translation_inclusive_codec_depth_value_and_byte_budgets():
+    graph = {"nodes": [], "edges": [], "metadata": None}
+    nested = None
+    for _ in range(31):
+        nested = [nested]
+    graph["metadata"] = nested  # Root plus 31 lists is exactly 32 containers.
+    assert translate_selection(graph, [], offset={"x": 0, "y": 0}) == graph
+    graph["metadata"] = [nested]
+    rejects("depth_limit", translate_selection, graph, [], offset={"x": 0, "y": 0})
+    rejects("depth_limit", translate_selection, translation_graph(), [[nested]],
+            offset={"x": 0, "y": 0})
+    rejects("depth_limit", translate_selection, translation_graph(), [],
+            offset={"x": [nested], "y": 0})
+    graph["metadata"] = [None] * 99_993  # Root, three keys and three values add seven.
+    assert translate_selection(graph, [], offset={"x": 0, "y": 0}) == graph
+    graph["metadata"].append(None)
+    rejects("value_limit", translate_selection, graph, [], offset={"x": 0, "y": 0})
+
+    graph = {"nodes": [{"id": "a", "label": "A", "x": 9, "y": 0, "ports": []}],
+             "edges": [], "padding": ""}
+    size = len(json.dumps(graph, separators=(",", ":")).encode("utf-8"))
+    graph["padding"] = "p" * (1_048_576 - size)
+    original = json.dumps(graph)
+    assert len(json.dumps(graph, separators=(",", ":")).encode("utf-8")) == 1_048_576
+    prior = translate_selection(graph, ["a"], offset={"x": 0, "y": 0})
+    rejects("byte_limit", translate_selection, graph, ["a"], offset={"x": 1, "y": 0})
+    assert json.dumps(graph) == original and json.dumps(prior) == original
+    corrected = translate_selection(graph, ["a"], offset={"x": -1, "y": 0})
+    assert corrected["nodes"][0]["x"] == 8 and type(corrected["nodes"][0]["x"]) is int
+    assert corrected["padding"] == graph["padding"]
+    graph["padding"] += "p"
+    rejects("byte_limit", translate_selection, graph, [], offset={"x": 0, "y": 0})
+
+
+def test_translation_offset_limits_and_noop_without_nodes():
+    graph = {"nodes": [{"id": "a", "label": "A", "x": 0, "y": 0, "ports": []}],
+             "edges": []}
+    result = translate_selection(graph, ["a"], offset={"x": -1_000_000_000, "y": 1_000_000_000})
+    assert result == {"nodes": [
+        {"id": "a", "label": "A", "x": -1_000_000_000, "y": 1_000_000_000, "ports": []},
+    ], "edges": []}
+    assert translate_selection(result, ["a"], offset={"x": 1_000_000_000, "y": -1_000_000_000}) == graph
+    empty = {"nodes": [], "edges": [], "metadata": [False, None, 0]}
+    detached = translate_selection(empty, [], offset={"x": 1_000_000_000, "y": -1_000_000_000})
+    assert detached == {"nodes": [], "edges": [], "metadata": [False, None, 0]}
+    detached["metadata"].clear()
+    assert empty["metadata"] == [False, None, 0]
+
+
 def test_copy_preserves_records_and_reports_only_crossing_edges_in_source_order():
     graph = source_graph()
     selected = ["join", "text"]  # Selection order does not reorder graph records.
@@ -676,6 +1026,8 @@ def test_malformed_graphs_are_rejected_even_outside_selection_before_id_allocati
     original = json.dumps(graph)
     for selection in ([], ["text"], ["sink", "join", "text"]):
         selected_before = selection.copy()
+        rejects(code, translate_selection, graph, selection, offset={"x": 1, "y": 2})
+        assert json.dumps(graph) == original and selection == selected_before
         history = EditHistory(graph)
         with pytest.raises(ClipboardError, match=f"^{code}$"):
             result = delete_selection(graph, selection)
@@ -777,6 +1129,7 @@ def test_hostile_or_unbounded_node_values_are_rejected_without_interpretation(va
     rejects(code, paste, source_graph(), graph)
     rejects(code, delete_selection, graph, ["sink"])
     rejects(code, delete_edges, graph, [])
+    rejects(code, translate_selection, graph, [], offset={"x": 0, "y": 0})
     assert graph["nodes"][0]["value"] is value
 
 
@@ -788,6 +1141,7 @@ def test_cycles_depth_and_value_counts_have_visible_bounded_failures():
     rejects("cyclic_value", copy_selection, graph, ["text"])
     rejects("cyclic_value", delete_selection, graph, ["sink"])
     rejects("cyclic_value", delete_edges, graph, ["sink-loop"])
+    rejects("cyclic_value", translate_selection, graph, [], offset={"x": 0, "y": 0})
     assert graph["nodes"][0]["value"] is cycle and cycle[0] is cycle
     nested = None
     for _ in range(33):
@@ -830,28 +1184,41 @@ def test_custom_objects_never_run_conversion_copy_iteration_or_execution_hooks()
         rejects("unsupported_type", delete_selection, graph, ["sink"])
         rejects("unsupported_type", delete_edges, graph, ["sink-loop"])
         rejects("unsupported_type", delete_edges, source_graph(), value)
+        rejects("unsupported_type", translate_selection, graph, [], offset={"x": 0, "y": 0})
+        rejects("unsupported_type", translate_selection, source_graph(), value, offset={"x": 0, "y": 0})
+        rejects("unsupported_type", translate_selection, source_graph(), [], offset=value)
         assert graph["nodes"][0]["value"] is value
     rejects("unsupported_type", copy_selection, HostileDict(), [])
     rejects("unsupported_type", delete_selection, HostileDict(), [])
     rejects("unsupported_type", delete_edges, HostileDict(), [])
+    rejects("unsupported_type", translate_selection, HostileDict(), [], offset={"x": 0, "y": 0})
 
 
 def test_graph_port_and_combined_destination_bounds():
     node = {"id": "a", "label": "A", "x": 0, "y": 0, "ports": []}
     graph = {"nodes": [dict(node, id=str(index)) for index in range(1000)], "edges": []}
+    moved = translate_selection(graph, [str(index) for index in reversed(range(1000))],
+                                offset={"x": 1, "y": -1})
+    assert moved == {"nodes": [
+        {"id": str(index), "label": "A", "x": 1, "y": -1, "ports": []}
+        for index in range(1000)], "edges": []}
     assert copy_selection(graph, ["999"]).graph == {
         "nodes": [{"id": "999", "label": "A", "x": 0, "y": 0, "ports": []}], "edges": []}
     rejects("graph_limit", paste, graph, {"nodes": [node], "edges": []})
     graph["nodes"].append(dict(node, id="1000"))
+    rejects("graph_limit", translate_selection, graph, [], offset={"x": 0, "y": 0})
     rejects("graph_limit", copy_selection, graph, [])
     rejects("graph_limit", delete_selection, graph, ["0"])
     rejects("graph_limit", delete_edges, graph, [])
     node["ports"] = [{"id": str(index), "label": "P", "direction": "out"} for index in range(257)]
+    rejects("invalid_ports", translate_selection, {"nodes": [node], "edges": []}, [],
+            offset={"x": 0, "y": 0})
     rejects("invalid_ports", copy_selection, {"nodes": [node], "edges": []}, ["a"])
     rejects("invalid_ports", delete_selection, {"nodes": [node], "edges": []}, ["a"])
     rejects("invalid_ports", delete_edges, {"nodes": [node], "edges": []}, [])
     graph = source_graph()
     graph["edges"] = [dict(graph["edges"][0], id=str(index)) for index in range(5001)]
+    rejects("graph_limit", translate_selection, graph, [], offset={"x": 0, "y": 0})
     rejects("graph_limit", copy_selection, graph, [])
     rejects("graph_limit", delete_selection, graph, ["text"])
 
@@ -875,6 +1242,16 @@ def test_inclusive_coordinate_port_and_edge_bounds_and_combined_edge_limit():
          "target": {"node": "a", "port": "in"}} for index in range(5000)
     ]}
     assert copy_selection(graph, ["a"]).graph == graph
+    moved = translate_selection(graph, ["a"], offset={"x": 1, "y": -1})
+    assert moved["nodes"] == [
+        {"id": "a", "label": "A", "x": -999_999_999, "y": 999_999_999,
+         "ports": [{"id": str(index), "label": "P", "direction": "out"} for index in range(255)]
+                  + [{"id": "in", "label": "Input", "direction": "in"}]},
+    ]
+    assert moved["edges"] == [
+        {"id": str(index), "source": {"node": "a", "port": "0"},
+         "target": {"node": "a", "port": "in"}} for index in range(5000)
+    ]
     shifted = paste({"nodes": [], "edges": []}, graph, offset={"x": 1, "y": -1})
     assert shifted.graph["nodes"][0]["x"] == -999_999_999
     assert shifted.graph["nodes"][0]["y"] == 999_999_999
