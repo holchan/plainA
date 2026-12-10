@@ -1,6 +1,6 @@
 # Arithmetic and comparison nodes
 
-Import `calculate` and `math_definition` from `plaina.math_nodes`. These are
+Import `calculate`, `sum_values` and `math_definition` from `plaina.math_nodes`. These are
 ordinary local Python capabilities with no network, model, file access or mutable
 execution state. Runtime owns activation, input resolution, captured source,
 provenance and saved outputs; this module supplies pure calculations and declarations.
@@ -41,6 +41,32 @@ Failures raise the existing `plaina.api.ApiError`, without operand payloads:
 | `invalid_command` | Wrong operand type or nonfinite input; supply finite numbers. |
 | `invalid_result` | Zero divisor (including `-0.0`), nonfinite result or float conversion overflow; change the operands. |
 
+### Ordered totals
+
+`sum_values(values)` accepts a built-in list of at most **1024** built-in finite
+integers/floats. It starts with integer zero and adds each member from left to
+right, preserving duplicates and leaving the list unchanged. An empty list returns
+integer `0`; integer-only totals remain exact above float precision. Tuples,
+iterators, list/numeric subclasses, booleans, nulls and coercible strings are
+refused with `invalid_command`, as are nonfinite members and lists over the bound.
+
+| Call | Result |
+| --- | --- |
+| `sum_values([])` | `0` (integer) |
+| `sum_values([4, 4, -3])` | `5` |
+| `sum_values([2**60 + 1, 3])` | `1152921504606846980` (exact integer) |
+| `sum_values([1e16, -1e16, 1])` | `1.0` |
+| `sum_values([1e16, 1, -1e16])` | `0.0` |
+
+Float rounding occurs at each addition using Python's mixed numeric semantics;
+this is an ordered fold, with no compensated or reordered summation. Any
+nonfinite intermediate total or integer-to-float conversion overflow raises
+`invalid_result`, even if later values could cancel it. For example,
+`[1e308, 1e308, -1e308]` fails at the second member. No partial total is returned.
+The errors use the same sanitized categories/messages as binary arithmetic and
+never include operand payloads. `calculate` continues to accept only the binary
+operations in its table; use `sum_values` for a list.
+
 Runtime rejects invalid submitted values before acceptance. A calculation error
 after acceptance leaves a failed execution with an error and no published outputs.
 Inspect that execution, correct the inputs and submit a new occurrence. A saved
@@ -58,7 +84,7 @@ callers remain responsible for supplying the intended source, as for any trusted
 Python definition. See [the Runtime guide](runtime.md) for the source contract.
 
 Every operation declares `execution={"behavior": "pure", "effects": []}`, an
-empty object state schema, no defaults and these ports:
+empty object state schema and no defaults. Binary operations have these ports:
 
 | Port | Direction/mode | Cardinality and type |
 | --- | --- | --- |
@@ -66,14 +92,48 @@ empty object state schema, no defaults and these ports:
 | `left`, `right` | Input value | One tagged JSON number each. |
 | `value` | Output value | One tagged JSON number for arithmetic or boolean for comparisons. |
 
+`math_definition(code, "sum")` uses the same `run` action and numeric `value`
+output, replacing `left`/`right` with one input named `values` with cardinality
+`many`. Its type is the existing tagged JSON **number element schema**, not an
+array schema. Connect numeric producer outputs with unique `order` values; Runtime
+sorts by those values, independently of node placement or connection storage
+order. Repeated values and multiple bindings from the same producer are retained.
+An unconnected Sum totals the empty list to integer zero.
+
+The existing many-input ABI passes one Observation to the leaf, for example:
+
+```json
+{"values": {"value": {"kind": "json", "value": [
+  {"kind": "json", "value": 4},
+  {"kind": "json", "value": 4},
+  {"kind": "json", "value": -3}
+]}, "sources": []}}
+```
+
+Runtime supplies combined producer sources in `sources`; the empty list above
+illustrates the shape only. Sum unwraps the tagged elements and calls
+`sum_values`, returning tagged `5`. Use graph bindings: explicit submission of a
+many input is unsupported by Runtime. Connect Sum's `value` to an ordinary Add,
+comparison or other numeric consumer; no custom executor is required.
+
 Numbers travel as `{"kind": "json", "value": 12.5}`; booleans as
 `{"kind": "json", "value": true}`. The closed port schemas validate these
 envelopes, not bare numbers. The Runtime ABI supplies input Observations and
-adds consumed input and definition sources to output Observations. No input
-falls back to zero or an instance setting. Boolean outputs cannot bind directly
+adds consumed input and definition sources to output Observations. Binary inputs
+remain required. Boolean outputs cannot bind directly
 to numeric inputs. Pure outputs with resolved bindings support ordinary current
 evaluation; constructing, connecting or inspecting a graph submits no occurrence.
 Trusted Python declarations are not an OS sandbox.
+
+Current evaluation of Sum creates no execution or downstream sink effect. An
+explicit Play captures the ordered inputs and retains its total and sources.
+Later producer state edits change new evaluations/occurrences; reopening or
+replaying the original command preserves the original result. A producer that
+violates the numeric schema is refused before acceptance. An overflowing fold
+leaves a failed occurrence with no outputs. Correct the producer value or reduce
+the number/magnitude of connected inputs, then submit a new explicit occurrence.
+Replaying the failed command does not retry it with edited values. The 1024-member
+fold bound does not enlarge Runtime's graph or retained-byte limits.
 
 ## Composed calculation
 
@@ -199,4 +259,11 @@ The math suite uses literal answers and exact rational oracles, real source
 captures, definition validation, SQLite executions, command replay, failures and
 a fresh process running the composition above. It reopens the workspace, reads
 the original saved result and verifies a later failed occurrence cannot replace
-it. There are no provider prerequisites or injected runtime implementations.
+it. Ordered Sum tests connect three numeric producers in a different storage
+order, capture the consumed list and propagated sources, compose a comparison,
+and exercise state edits, reopen/replay and explicit sink behavior. There are no
+provider prerequisites or injected runtime implementations. With a shared Python
+dependency environment, build the candidate wheel into a task-owned temporary
+wheel directory, install it with `pip install --no-index --no-deps --target` into
+a separate task-owned temporary target, and set `PYTHONPATH` to that target for
+the tests. Never install the project into the shared environment.

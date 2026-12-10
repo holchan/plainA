@@ -6,7 +6,7 @@ from types import MappingProxyType
 
 from plaina.api import ApiError, detached
 
-__all__ = ["calculate", "math_definition"]
+__all__ = ["calculate", "sum_values", "math_definition"]
 
 _OPERATIONS = MappingProxyType({
     "add": operator.add,
@@ -52,6 +52,25 @@ def calculate(operation: str, left: int | float, right: int | float) -> int | fl
     if type(result) is float and not math.isfinite(result):
         raise ApiError("invalid_result", "Arithmetic result is nonfinite; use smaller operands")
     return result
+
+
+def sum_values(values: list[int | float]) -> int | float:
+    """Fold at most 1024 finite built-in numbers left from integer zero.
+
+    Only a built-in list is accepted. Order, duplicates and Python numeric
+    semantics are preserved, and the caller's list is never modified.
+    """
+    if type(values) is not list or len(values) > 1024:
+        raise ApiError("invalid_command", "values must be a list of at most 1024 numbers")
+    total = 0
+    for value in values:
+        total = calculate("add", total, value)
+    return total
+
+
+def execute_sum(context, inputs):
+    values = [value["value"] for value in inputs["values"]["value"]["value"]]
+    return {"value": {"kind": "json", "value": sum_values(values)}}
 
 
 def _execute(operation, inputs):
@@ -113,17 +132,21 @@ def math_definition(code: dict, operation: str) -> dict:
     installed host artifact SHA256. Only the detached entrypoint is replaced.
     Publication and source/artifact validation belong to Runtime.
     """
-    _operation(operation)
+    if type(operation) is not str or operation != "sum":
+        _operation(operation)
     code = detached(code)
     code["entrypoint"] = "execute_" + operation
+    inputs = ([{"id": "values", "direction": "in", "mode": "value",
+                "cardinality": "many", "type": _value_type("number")}]
+              if operation == "sum" else [
+                  {"id": name, "direction": "in", "mode": "value",
+                   "cardinality": "one", "type": _value_type("number")}
+                  for name in ("left", "right")])
     return {
         "ports": [
             {"id": "run", "direction": "in", "mode": "action",
              "cardinality": "one", "type": {"type": "null"}},
-            {"id": "left", "direction": "in", "mode": "value",
-             "cardinality": "one", "type": _value_type("number")},
-            {"id": "right", "direction": "in", "mode": "value",
-             "cardinality": "one", "type": _value_type("number")},
+            *inputs,
             {"id": "value", "direction": "out", "mode": "value",
              "cardinality": "one",
              "type": _value_type("boolean" if operation in _COMPARISONS else "number")},
