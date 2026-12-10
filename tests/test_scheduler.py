@@ -1,0 +1,1943 @@
+"""Behavioral boundaries for the explicit durable-queue scheduler."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from fractions import Fraction
+import os
+from pathlib import Path
+import subprocess
+import sys
+import textwrap
+from threading import Event, Lock
+import threading
+import time
+
+import pytest
+
+from plaina.execution import OutcomeUnknown
+from plaina.queue_policy import Item, Policy, order
+from plaina.scheduler import (
+    DurableQueueAdapter,
+    Scheduler,
+    SchedulerCapacityError,
+    SchedulerClosed,
+    SchedulerError,
+    SchedulerUnknown,
+)
+
+
+class QueueRefusal(RuntimeError):
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+class QueueDouble:
+    """Thread-safe adapter double; it provides no persistence evidence."""
+
+    def __init__(self, *, max_items=32, interrupted=()):
+        self.max_items = max_items
+        self.items = OrderedDict()
+        self.lock = Lock()
+        for item_id in interrupted:
+            self.items[item_id] = {
+                "id": item_id, "priority": 0, "queued_at": 0, "sequence": 0,
+                "payload": {"value": item_id}, "status": "unknown",
+                "lease": None, "evidence": {"recovered": True},
+            }
+
+    def enqueue(self, record):
+        with self.lock:
+            if len(self.items) >= self.max_items:
+                raise QueueRefusal("capacity", "queue item budget is exhausted")
+            if record["id"] in self.items:
+                raise QueueRefusal("duplicate_identity", "item identity already exists")
+            item = dict(record, status="queued", lease=None, evidence=None)
+            self.items[item["id"]] = item
+            return dict(item)
+
+    def ordered(self, *, now, aging_seconds=30, max_items=None):
+        with self.lock:
+            rows = [dict(item) for item in self.items.values() if item["status"] == "queued"]
+        return order(
+            (Item(row["id"], row["priority"], row["queued_at"], row["sequence"])
+             for row in rows),
+            Fraction(str(now)),
+            Policy(Fraction(str(aging_seconds)), max_items=max(1, len(rows) or 1)),
+        )
+
+    def claim(self, item_id, *, claimant, lease_seconds, now, lease_id):
+        with self.lock:
+            item = self.items[item_id]
+            if item["status"] != "queued":
+                raise QueueRefusal("not_eligible", "item is not available")
+            item["status"] = "leased"
+            item["lease"] = {"id": lease_id, "claimant": claimant,
+                             "expires_at": now + lease_seconds}
+            return dict(item)
+
+    def _settle(self, item_id, *, status, lease_id, evidence):
+        with self.lock:
+            item = self.items[item_id]
+            if item["status"] != "leased" or item["lease"]["id"] != lease_id:
+                raise QueueRefusal("conflict", "lease does not match")
+            item["status"] = status
+            item["evidence"] = evidence
+            item["lease"] = None
+            return dict(item)
+
+    def complete(self, item_id, *, lease_id, evidence=None):
+        return self._settle(item_id, status="completed", lease_id=lease_id, evidence=evidence)
+
+    def fail(self, item_id, *, lease_id, evidence=None):
+        return self._settle(item_id, status="failed", lease_id=lease_id, evidence=evidence)
+
+    def mark_unknown(self, item_id, *, lease_id, evidence=None):
+        return self._settle(item_id, status="unknown", lease_id=lease_id, evidence=evidence)
+
+    def cancel(self, item_id):
+        with self.lock:
+            item = self.items[item_id]
+            if item["status"] != "queued":
+                raise QueueRefusal("not_eligible", "item is already claimed")
+            item["status"] = "cancelled"
+            return dict(item)
+
+    def snapshot(self, *, status=None):
+        with self.lock:
+            return tuple(dict(item) for item in self.items.values()
+                         if status is None or item["status"] == status)
+
+    def recover(self):
+        return self.snapshot(status="unknown")
+
+    def reconcile(self, item_id, *, outcome, evidence=None):
+        with self.lock:
+            item = self.items[item_id]
+            if item["status"] != "unknown":
+                raise QueueRefusal("not_reconcilable", "item is not unknown")
+            item["status"] = outcome
+            item["evidence"] = evidence
+            return dict(item)
+
+
+def test_concurrency_order_and_admission_bounds_are_visible(tmp_path):
+    queue = QueueDouble(max_items=8)
+    entered, release = Event(), Event()
+    lock = Lock()
+    active = maximum = 0
+
+    def callback(item):
+        nonlocal active, maximum
+        with lock:
+            active += 1
+            maximum = max(maximum, active)
+            if active == 2:
+                entered.set()
+        assert release.wait(5)
+        (tmp_path / f'{item["id"]}.txt').write_text(str(item["payload"]["index"]), encoding="utf-8")
+        with lock:
+            active -= 1
+        return item["id"]
+
+    scheduler = Scheduler(queue, callback, concurrency=2, max_history=5,
+                          poll_interval=0.001)
+    ids = [scheduler.admit(f"job-{index}", {"index": index}, sequence=index)
+           for index in range(5)]
+    with pytest.raises(SchedulerCapacityError):
+        scheduler.admit("history-full", {})
+    scheduler.start()
+    try:
+        assert entered.wait(5)
+        assert maximum == 2
+        assert sum(item["status"] == "queued" for item in queue.snapshot()) == 3
+        release.set()
+        results = [scheduler.wait(item_id, 5) for item_id in ids]
+    finally:
+        release.set()
+        scheduler.stop()
+    assert [result.status for result in results] == ["completed"] * 5
+    assert [result.id for result in scheduler.history()] == ids
+    assert maximum == 2
+    assert {path.name: path.read_text(encoding="utf-8") for path in tmp_path.iterdir()} == {
+        f"job-{index}.txt": str(index) for index in range(5)
+    }
+
+
+def test_queue_capacity_refusal_is_distinct_from_history_capacity():
+    queue = QueueDouble(max_items=1)
+    scheduler = Scheduler(queue, lambda item: None, max_history=4)
+    scheduler.admit("one", {})
+    with pytest.raises(QueueRefusal) as caught:
+        scheduler.admit("two", {})
+    assert caught.value.code == "capacity"
+    assert [observation.id for observation in scheduler.history()] == ["one"]
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [(ValueError("bad callback"), "failed"),
+     (OutcomeUnknown("lost acknowledgement"), "unknown"),
+     (TimeoutError("transport timeout"), "unknown"),
+     (KeyboardInterrupt(), "unknown")],
+)
+def test_terminal_outcomes_are_stable_and_unknown_is_not_retried(error, status):
+    queue = QueueDouble()
+    calls = []
+
+    def callback(item):
+        calls.append(item["id"])
+        raise error
+
+    scheduler = Scheduler(queue, callback, poll_interval=0.001)
+    item_id = scheduler.admit("once", {})
+    scheduler.start()
+    try:
+        result = scheduler.wait(item_id, 5)
+        time.sleep(0.02)
+    finally:
+        scheduler.stop()
+    assert result.status == status
+    assert result.id == item_id
+    assert result.error is error
+    assert calls == [item_id]
+    assert queue.items[item_id]["status"] == status
+
+
+def test_lost_settlement_ack_is_unknown_even_when_queue_mutated():
+    class LostSettlementQueue(QueueDouble):
+        def complete(self, item_id, *, lease_id, evidence=None):
+            super().complete(item_id, lease_id=lease_id, evidence=evidence)
+            return None
+
+    queue = LostSettlementQueue()
+    calls = []
+    scheduler = Scheduler(queue, lambda item: calls.append(item["id"]), poll_interval=0.001)
+    item_id = scheduler.admit("lost-settlement", {})
+    scheduler.start()
+    try:
+        result = scheduler.wait(item_id, 5)
+    finally:
+        scheduler.stop()
+    assert calls == [item_id]
+    assert result.status == "unknown"
+    assert isinstance(result.error, SchedulerError)
+    assert queue.items[item_id]["status"] == "completed"
+
+
+def test_malformed_claim_is_fenced_without_dispatching_the_wrong_item():
+    class WrongClaimQueue(QueueDouble):
+        def claim(self, item_id, **kwargs):
+            claimed = super().claim(item_id, **kwargs)
+            claimed["id"] = "different"
+            return claimed
+
+    queue = WrongClaimQueue()
+    calls = []
+    scheduler = Scheduler(queue, lambda item: calls.append(item["id"]), poll_interval=0.001)
+    item_id = scheduler.admit("wrong-claim", {})
+    scheduler.start()
+    try:
+        result = scheduler.wait(item_id, 5)
+    finally:
+        scheduler.stop()
+    assert calls == []
+    assert result.status == "unknown"
+    assert "different item" in str(result.error)
+
+
+def test_stop_cancels_pending_but_joins_running_callback_without_interrupting_it():
+    queue = QueueDouble()
+    entered, release = Event(), Event()
+    effects = []
+
+    def callback(item):
+        entered.set()
+        assert release.wait(5)
+        effects.append(item["id"])
+
+    scheduler = Scheduler(queue, callback, concurrency=1, poll_interval=0.001)
+    first = scheduler.admit("first", {})
+    second = scheduler.admit("second", {})
+    third = scheduler.admit("third", {})
+    scheduler.start()
+    assert entered.wait(5)
+    scheduler.stop(wait=False, cancel_pending=True)
+    assert scheduler.inspect(second).status == "cancelled"
+    assert scheduler.inspect(third).status == "cancelled"
+    assert scheduler.inspect(first).status == "running"
+    release.set()
+    scheduler.stop()
+    assert scheduler.inspect(first).status == "completed"
+    assert effects == [first]
+    with pytest.raises(SchedulerClosed):
+        scheduler.admit("after-stop", {})
+
+
+def test_restart_recovery_requires_reconciliation_before_callback():
+    queue = QueueDouble(interrupted=("old",))
+    calls = []
+    scheduler = Scheduler(queue, lambda item: calls.append(item["id"]) or "ok",
+                          poll_interval=0.001)
+    recovered = scheduler.recover()
+    assert [observation.id for observation in recovered] == ["old"]
+    assert scheduler.inspect("old").status == "unknown"
+    assert calls == []
+    scheduler.reconcile("old", outcome="queued", evidence={"checked": True})
+    scheduler.start()
+    try:
+        assert scheduler.wait("old", 5).status == "completed"
+    finally:
+        scheduler.stop()
+    assert calls == ["old"]
+
+
+def test_construction_and_import_are_explicit_and_side_effect_free():
+    before = {thread.ident for thread in threading.enumerate()}
+    queue = QueueDouble()
+    scheduler = Scheduler(queue, lambda item: None)
+    after = {thread.ident for thread in threading.enumerate()}
+    assert before == after
+    assert not scheduler.started
+    assert queue.snapshot() == ()
+    scheduler.stop()
+
+
+def test_forgetting_terminal_observation_releases_history_capacity():
+    queue = QueueDouble()
+    scheduler = Scheduler(queue, lambda item: None, max_history=1, poll_interval=0.001)
+    item_id = scheduler.admit("first", {})
+    scheduler.start()
+    try:
+        assert scheduler.wait(item_id, 5).status == "completed"
+        scheduler.forget(item_id)
+        second = scheduler.admit("second", {})
+        assert scheduler.wait(second, 5).status == "completed"
+    finally:
+        scheduler.stop()
+
+
+def test_admission_finishing_after_cancel_stop_is_cancelled_and_not_claimed():
+    queue = QueueDouble()
+    entered, release = Event(), Event()
+    original_enqueue = queue.enqueue
+
+    def blocked_enqueue(record):
+        entered.set()
+        assert release.wait(5)
+        return original_enqueue(record)
+
+    queue.enqueue = blocked_enqueue
+    scheduler = Scheduler(queue, lambda item: pytest.fail("cancelled admission was claimed"))
+    result = {}
+    thread = threading.Thread(target=lambda: result.setdefault("id", scheduler.admit("racy", {})))
+    thread.start()
+    assert entered.wait(5)
+    scheduler.stop(wait=False, cancel_pending=True)
+    release.set()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert scheduler.inspect(result["id"]).status == "cancelled"
+
+
+def test_malformed_admission_acknowledgement_is_unknown():
+    class MalformedAdmissionQueue(QueueDouble):
+        def enqueue(self, record):
+            super().enqueue(record)
+            return None
+
+    scheduler = Scheduler(MalformedAdmissionQueue(), lambda item: None)
+    with pytest.raises(SchedulerUnknown):
+        scheduler.admit("ambiguous-admission", {})
+    assert scheduler.inspect("ambiguous-admission").status == "unknown"
+
+
+def test_malformed_claim_becomes_unknown_instead_of_spinning_on_stop():
+    class MalformedClaimQueue(QueueDouble):
+        def claim(self, *args, **kwargs):
+            raise ValueError("adapter contract is malformed")
+
+    scheduler = Scheduler(MalformedClaimQueue(), lambda item: None, poll_interval=0.001)
+    item_id = scheduler.admit("bad-claim", {})
+    scheduler.start()
+    try:
+        assert scheduler.wait(item_id, 5).status == "unknown"
+        assert scheduler.error is None
+    finally:
+        scheduler.stop()
+
+
+def test_reconciliation_refusal_code_remains_a_visible_queue_refusal():
+    queue = QueueDouble()
+    scheduler = Scheduler(queue, lambda item: None)
+    item_id = scheduler.admit("not-reconcilable", {})
+    with pytest.raises(QueueRefusal) as raised:
+        scheduler.reconcile(item_id, outcome="queued")
+    assert raised.value.code == "not_reconcilable"
+
+
+def test_ordering_uses_aging_then_sequence_then_identity():
+    queue = QueueDouble()
+    calls = []
+    scheduler = Scheduler(queue, lambda item: calls.append(item["id"]), clock=lambda: 100)
+    records = [("new-high", 2, 100, 1), ("old", 0, 0, 0),
+               ("z", 2, 100, 0), ("a", 2, 100, 0)]
+    for item_id, priority, queued_at, sequence in records:
+        scheduler.admit(item_id, {}, priority=priority, queued_at=queued_at, sequence=sequence)
+    scheduler.start()
+    scheduler.stop()
+    # Independent calculation: old's age gives 100/30 > 2; the
+    # remaining equal scores sort by sequence, then ID.
+    assert calls == ["old", "a", "z", "new-high"]
+    assert all(row.status == "completed" for row in scheduler.history())
+    assert not scheduler.started
+
+
+@pytest.mark.parametrize("cancel_pending", [False, True])
+def test_stop_captures_preexisting_queue_work_but_excludes_later_external_admission(cancel_pending):
+    entered, release = Event(), Event()
+    queue = QueueDouble()
+    calls = []
+
+    def callback(item):
+        calls.append(item["id"])
+        if item["id"] == "running":
+            entered.set()
+            assert release.wait(5)
+
+    scheduler = Scheduler(queue, callback, poll_interval=0.001)
+    scheduler.admit("running", {})
+    scheduler.start()
+    try:
+        assert entered.wait(5)
+        # Admission through another host is visible in the durable adapter but
+        # has not yet been selected into this scheduler's local observations.
+        record = {"id": "preexisting", "priority": 0, "queued_at": 0,
+                  "sequence": 1, "payload": {}}
+        queue.enqueue(record)
+        scheduler.stop(wait=False, cancel_pending=cancel_pending)
+        queue.enqueue(dict(record, id="later"))
+        release.set()
+        scheduler.stop()
+    finally:
+        release.set()
+        scheduler.stop()
+    assert calls == (["running"] if cancel_pending else ["running", "preexisting"])
+    assert queue.items["preexisting"]["status"] == ("cancelled" if cancel_pending else "completed")
+    assert queue.items["later"]["status"] == "queued"
+
+
+def test_stop_reports_insufficient_history_for_pending_queue_snapshot():
+    queue = QueueDouble()
+    scheduler = Scheduler(queue, lambda item: None, max_history=1)
+    scheduler.admit("local", {})
+    queue.enqueue({"id": "external", "priority": 0, "queued_at": 0,
+                   "sequence": 1, "payload": {}})
+    with pytest.raises(SchedulerCapacityError):
+        scheduler.stop()
+    assert scheduler.stopping
+    assert not scheduler.started
+    assert len(scheduler.history()) == 1
+
+
+def test_admission_reservation_cannot_be_claimed_or_consume_history_twice():
+    published, release, polled, called = Event(), Event(), Event(), Event()
+
+    class PublishedQueue(QueueDouble):
+        def enqueue(self, record):
+            row = super().enqueue(record)
+            published.set()
+            assert release.wait(5)
+            return row
+
+        def ordered(self, **kwargs):
+            rows = super().ordered(**kwargs)
+            if published.is_set():
+                polled.set()
+            return rows
+
+    queue = PublishedQueue()
+    scheduler = Scheduler(queue, lambda item: called.set(), max_history=1, poll_interval=0.001)
+    errors = []
+
+    def admit():
+        try:
+            scheduler.admit("reserved", {})
+        except BaseException as error:
+            errors.append(error)
+
+    scheduler.start()
+    admission = threading.Thread(target=admit)
+    admission.start()
+    try:
+        assert published.wait(5)
+        assert polled.wait(5)
+        assert not called.is_set()
+        assert scheduler.history() == ()
+        with pytest.raises(SchedulerCapacityError):
+            scheduler.admit("over-budget", {})
+        release.set()
+        admission.join(5)
+        assert not admission.is_alive()
+        assert errors == []
+        assert scheduler.wait("reserved", 5).status == "completed"
+        assert len(scheduler.history()) == 1
+    finally:
+        release.set()
+        admission.join(5)
+        scheduler.stop()
+
+
+@pytest.mark.parametrize("cancel_pending", [False, True])
+def test_stop_waits_for_admission_already_in_progress(cancel_pending):
+    published, release, stopped = Event(), Event(), Event()
+    calls, errors = [], []
+
+    class PublishedQueue(QueueDouble):
+        def enqueue(self, record):
+            row = super().enqueue(record)
+            published.set()
+            assert release.wait(5)
+            return row
+
+    scheduler = Scheduler(PublishedQueue(), lambda item: calls.append(item["id"]),
+                          poll_interval=0.001)
+
+    def admit():
+        try:
+            scheduler.admit("late", {})
+        except BaseException as error:
+            errors.append(error)
+
+    def stop():
+        scheduler.stop(cancel_pending=cancel_pending)
+        stopped.set()
+
+    scheduler.start()
+    admission = threading.Thread(target=admit)
+    admission.start()
+    assert published.wait(5)
+    # Establish the fence synchronously; the joining call must then wait for
+    # the admission acknowledgement and any resulting callback/cancellation.
+    scheduler.stop(wait=False, cancel_pending=cancel_pending)
+    stopper = threading.Thread(target=stop)
+    stopper.start()
+    try:
+        assert not stopped.wait(0.05)
+        release.set()
+        admission.join(5)
+        stopper.join(5)
+        assert not admission.is_alive() and not stopper.is_alive()
+        assert errors == []
+        assert stopped.is_set()
+        assert calls == ([] if cancel_pending else ["late"])
+        assert scheduler.inspect("late").status == ("cancelled" if cancel_pending else "completed")
+    finally:
+        release.set()
+        admission.join(5)
+        stopper.join(5)
+        scheduler.stop()
+
+
+def test_cancel_stop_fences_selection_before_the_durable_claim():
+    selected, release = Event(), Event()
+
+    class GatedScheduler(Scheduler):
+        def _execute(self, item_id):
+            selected.set()
+            assert release.wait(5)
+            super()._execute(item_id)
+
+    queue = QueueDouble()
+    calls = []
+    scheduler = GatedScheduler(queue, lambda item: calls.append(item["id"]))
+    scheduler.admit("selected", {})
+    scheduler.start()
+    try:
+        assert selected.wait(5)
+        scheduler.stop(wait=False, cancel_pending=True)
+        assert queue.items["selected"]["status"] == "cancelled"
+        scheduler.forget("selected")
+    finally:
+        release.set()
+        scheduler.stop()
+    assert calls == []
+
+
+def test_cancellation_ack_loss_is_unknown_and_cannot_be_forgotten():
+    class LostCancelQueue(QueueDouble):
+        def cancel(self, item_id):
+            super().cancel(item_id)
+            raise ConnectionError("acknowledgement lost")
+
+    queue = LostCancelQueue()
+    scheduler = Scheduler(queue, lambda item: pytest.fail("unknown work dispatched"))
+    scheduler.admit("cancel", {})
+    with pytest.raises(SchedulerUnknown):
+        scheduler.stop(cancel_pending=True)
+    assert not scheduler.started
+    assert queue.items["cancel"]["status"] == "cancelled"
+    assert scheduler.inspect("cancel").status == "unknown"
+    with pytest.raises(ValueError, match="reconciliation"):
+        scheduler.forget("cancel")
+
+
+def test_missing_cancellation_capability_is_visible_and_never_claims_after_stop():
+    queue = QueueDouble()
+    queue.cancel = None
+    scheduler = Scheduler(queue, lambda item: pytest.fail("stopped work dispatched"))
+    scheduler.admit("pending", {})
+    with pytest.raises(SchedulerError, match="durable cancellation"):
+        scheduler.stop(cancel_pending=True)
+    assert scheduler.inspect("pending").status == "accepted"
+    assert queue.items["pending"]["status"] == "queued"
+
+
+def test_reconciliation_reserves_history_before_mutating_queue():
+    queue = QueueDouble(interrupted=("unknown",))
+    scheduler = Scheduler(queue, lambda item: None, max_history=1)
+    scheduler.admit("fills-history", {})
+    with pytest.raises(SchedulerCapacityError):
+        scheduler.reconcile("unknown", outcome="queued")
+    assert queue.items["unknown"]["status"] == "unknown"
+    scheduler.stop(cancel_pending=True)
+
+
+def test_lost_reconciliation_ack_preserves_unknown_fence():
+    class LostReconcileQueue(QueueDouble):
+        def reconcile(self, *args, **kwargs):
+            super().reconcile(*args, **kwargs)
+            raise ConnectionError("acknowledgement lost")
+
+    queue = LostReconcileQueue(interrupted=("unknown",))
+    scheduler = Scheduler(queue, lambda item: pytest.fail("unknown work dispatched"))
+    scheduler.recover()
+    with pytest.raises(SchedulerUnknown):
+        scheduler.reconcile("unknown", outcome="queued")
+    assert scheduler.inspect("unknown").status == "unknown"
+    assert queue.items["unknown"]["status"] == "queued"
+    scheduler.start()
+    scheduler.stop()
+    assert scheduler.inspect("unknown").status == "unknown"
+
+
+def test_partial_thread_start_failure_joins_every_started_worker(monkeypatch):
+    import plaina.scheduler as module
+
+    workers = []
+
+    def thread_factory(**kwargs):
+        thread = threading.Thread(**kwargs)
+        if workers:
+            def fail_start():
+                raise RuntimeError("thread creation failed")
+            thread.start = fail_start
+        workers.append(thread)
+        return thread
+
+    monkeypatch.setattr(module, "Thread", thread_factory)
+    scheduler = Scheduler(QueueDouble(), lambda item: None, concurrency=2)
+    with pytest.raises(RuntimeError, match="thread creation"):
+        scheduler.start()
+    assert len(workers) == 2
+    assert not any(thread.is_alive() for thread in workers)
+    assert not scheduler.started
+
+
+def test_stop_during_start_joins_threads_published_after_request(monkeypatch):
+    import plaina.scheduler as module
+
+    starting, release, stop_requested, stopped = Event(), Event(), Event(), Event()
+    workers, errors = [], []
+
+    def thread_factory(**kwargs):
+        thread = threading.Thread(**kwargs)
+        original_start = thread.start
+        if workers:
+            def gated_start():
+                starting.set()
+                assert release.wait(5)
+                original_start()
+            thread.start = gated_start
+        workers.append(thread)
+        return thread
+
+    monkeypatch.setattr(module, "Thread", thread_factory)
+    scheduler = Scheduler(QueueDouble(), lambda item: None, concurrency=2)
+
+    def start():
+        try:
+            scheduler.start()
+        except BaseException as error:
+            errors.append(error)
+
+    def stop():
+        stop_requested.set()
+        try:
+            scheduler.stop()
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            stopped.set()
+
+    starter = threading.Thread(target=start)
+    stopper = threading.Thread(target=stop)
+    starter.start()
+    try:
+        assert starting.wait(5)
+        stopper.start()
+        assert stop_requested.wait(5)
+        assert not stopped.wait(0.05)
+    finally:
+        release.set()
+        starter.join(5)
+        if stopper.ident is not None:
+            stopper.join(5)
+        scheduler.stop()
+    assert not starter.is_alive() and not stopper.is_alive()
+    assert errors == []
+    assert len(workers) == 2
+    assert not any(thread.is_alive() for thread in workers)
+    assert not scheduler.started
+
+
+def test_callback_cannot_wait_for_its_own_bounded_scheduler():
+    queue = QueueDouble()
+
+    def callback(item):
+        if item["id"] == "first":
+            with pytest.raises(RuntimeError, match="cannot wait"):
+                scheduler.wait("second")
+            with pytest.raises(RuntimeError, match="cannot join"):
+                scheduler.stop()
+
+    scheduler = Scheduler(queue, callback)
+    scheduler.admit("first", {}, sequence=0)
+    scheduler.admit("second", {}, sequence=1)
+    scheduler.start()
+    scheduler.stop()
+    assert [row.status for row in scheduler.history()] == ["completed", "completed"]
+
+
+@pytest.mark.parametrize("option", ["lease_seconds", "aging_seconds", "poll_interval"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_nonfinite_configuration_is_refused_before_start(option, value):
+    with pytest.raises(ValueError):
+        Scheduler(QueueDouble(), lambda item: None, **{option: value})
+
+
+def test_cold_import_and_workspace_open_do_not_activate_scheduler(tmp_path):
+    script = textwrap.dedent('''
+        import os
+        import sys
+        import threading
+        def forbidden(*args, **kwargs):
+            raise AssertionError("implicit thread or scheduler start")
+        threading.Thread.start = forbidden
+        phase = "import"
+        def audit(event, args):
+            if event in {"subprocess.Popen", "os.system", "socket.__new__", "socket.connect"}:
+                raise AssertionError(event)
+            if phase == "import" and event == "open":
+                path, mode, flags = args
+                if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                    raise AssertionError("import wrote a file")
+        sys.addaudithook(audit)
+        import plaina
+        import plaina.scheduler
+        plaina.scheduler.Scheduler.start = forbidden
+        from plaina.runtime import open_workspace
+        phase = "workspace"
+        with open_workspace(sys.argv[1]):
+            assert len(threading.enumerate()) == 1
+    ''')
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    completed = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(tmp_path / "workspace")],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+@pytest.mark.parametrize("pause_at", ["queue_snapshot", "selection_return"])
+def test_drain_rescans_when_inflight_admission_acknowledges_after_empty_scan(pause_at):
+    admitting, publish, captured, resume, armed = (Event() for _ in range(5))
+    calls, errors = [], []
+
+    def pause():
+        if armed.is_set() and not captured.is_set():
+            captured.set()
+            assert resume.wait(5)
+
+    class GatedQueue(QueueDouble):
+        def enqueue(self, record):
+            admitting.set()
+            assert publish.wait(5)
+            return super().enqueue(record)
+
+        def ordered(self, **kwargs):
+            rows = super().ordered(**kwargs)
+            if pause_at == "queue_snapshot" and threading.current_thread().name.startswith("plaina-scheduler-"):
+                pause()
+            return rows
+
+    class GatedScheduler(Scheduler):
+        def _next_candidate(self):
+            item_id = super()._next_candidate()
+            if pause_at == "selection_return" and item_id is None:
+                pause()
+            return item_id
+
+    queue = GatedQueue()
+    scheduler = GatedScheduler(queue, lambda item: calls.append(item["id"]), poll_interval=0.001)
+
+    def admit():
+        try:
+            scheduler.admit("inflight", {})
+        except BaseException as error:
+            errors.append(error)
+
+    scheduler.start()
+    admission = threading.Thread(target=admit)
+    admission.start()
+    try:
+        assert admitting.wait(5)
+        scheduler.stop(wait=False)
+        armed.set()
+        assert captured.wait(5)
+        publish.set()
+        admission.join(5)
+        assert not admission.is_alive()
+        assert errors == []
+        assert scheduler.inspect("inflight").status == "accepted"
+        resume.set()
+        scheduler.stop()
+        assert calls == ["inflight"]
+        assert queue.items["inflight"]["status"] == "completed"
+        assert scheduler.inspect("inflight").status == "completed"
+        assert not scheduler.started
+    finally:
+        publish.set()
+        resume.set()
+        admission.join(5)
+        scheduler.stop()
+
+
+def test_reconciled_retry_rejects_delayed_settlement_from_previous_attempt():
+    queue = QueueDouble()
+    retrying, release = Event(), Event()
+    leases = []
+
+    def callback(item):
+        leases.append(item["lease"]["id"])
+        if len(leases) == 1:
+            raise OutcomeUnknown("inspect external invocation before retry")
+        retrying.set()
+        assert release.wait(5)
+        return "retry receipt"
+
+    scheduler = Scheduler(queue, callback, poll_interval=0.001)
+    scheduler.admit("same-item", {})
+    scheduler.start()
+    try:
+        assert scheduler.wait("same-item", 5).status == "unknown"
+        scheduler.reconcile("same-item", outcome="queued", evidence={"effect_absent": True})
+        assert retrying.wait(5)
+        with pytest.raises(QueueRefusal) as raised:
+            queue.complete("same-item", lease_id=leases[0], evidence={"late": True})
+        assert raised.value.code == "conflict"
+        assert len(set(leases)) == 2
+        assert queue.items["same-item"]["status"] == "leased"
+        assert scheduler.inspect("same-item").status == "running"
+        release.set()
+        assert scheduler.wait("same-item", 5).value == "retry receipt"
+    finally:
+        release.set()
+        scheduler.stop()
+
+
+@pytest.mark.parametrize("callback_outcome", ["returned", "ambiguous", "failed"])
+def test_callback_evidence_survives_queue_settlement_failure(callback_outcome):
+    settlement_error = ConnectionError("queue acknowledgement lost")
+    callback_error = (OutcomeUnknown("external invocation remote-902")
+                      if callback_outcome == "ambiguous" else ValueError("callback failed"))
+    receipt = {"external_receipt": "remote-902"}
+    calls = []
+
+    class UnavailableSettlementQueue(QueueDouble):
+        def _settle(self, *args, **kwargs):
+            raise settlement_error
+
+    def callback(item):
+        calls.append(item["id"])
+        if callback_outcome != "returned":
+            raise callback_error
+        return receipt
+
+    queue = UnavailableSettlementQueue()
+    scheduler = Scheduler(queue, callback, poll_interval=0.001)
+    scheduler.admit("effect", {})
+    scheduler.start()
+    try:
+        result = scheduler.wait("effect", 5)
+    finally:
+        scheduler.stop()
+    assert result.status == "unknown"
+    assert result.settlement_error is settlement_error
+    if callback_outcome == "returned":
+        assert result.value is receipt
+        assert result.callback_error is None
+        assert result.error is settlement_error
+    else:
+        assert result.callback_error is callback_error
+        assert result.error is callback_error
+    assert calls == ["effect"]
+    assert queue.items["effect"]["status"] == "leased"
+
+
+@pytest.mark.parametrize("readback", ["inspect", "snapshot"])
+@pytest.mark.parametrize("outcome", ["completed", "failed"])
+def test_terminal_readback_releases_history_after_lost_settlement_ack(readback, outcome):
+    settlement_error = ConnectionError("acknowledgement lost after commit")
+    callback_error = ValueError("callback failure receipt")
+    receipt = {"external_receipt": "remote-902"}
+    calls, mutations = [], []
+
+    class LostAckQueue(QueueDouble):
+        def _settle(self, item_id, **kwargs):
+            row = super()._settle(item_id, **kwargs)
+            if item_id == "first":
+                raise settlement_error
+            return row
+
+        def reconcile(self, *args, **kwargs):
+            mutations.append(args[0])
+            return super().reconcile(*args, **kwargs)
+
+    queue = LostAckQueue()
+    if readback == "inspect":
+        def inspect(item_id):
+            with queue.lock:
+                return dict(queue.items[item_id])
+        queue.inspect = inspect
+
+    def callback(item):
+        calls.append(item["id"])
+        if item["id"] == "first" and outcome == "failed":
+            raise callback_error
+        return receipt
+
+    scheduler = Scheduler(queue, callback, max_history=1, poll_interval=0.001)
+    scheduler.admit("first", {})
+    scheduler.start()
+    try:
+        assert scheduler.wait("first", 5).status == "unknown"
+        assert queue.items["first"]["status"] == outcome
+        with pytest.raises(SchedulerCapacityError):
+            scheduler.admit("blocked", {})
+        result = scheduler.reconcile("first", outcome=outcome)
+        assert result.status == outcome
+        assert result.item["status"] == outcome
+        assert result.settlement_error is settlement_error
+        if outcome == "completed":
+            assert result.value is receipt
+        else:
+            assert result.callback_error is callback_error
+        scheduler.forget("first")
+        scheduler.admit("second", {})
+        assert scheduler.wait("second", 5).status == "completed"
+    finally:
+        scheduler.stop()
+    assert calls == ["first", "second"]
+    assert mutations == []
+
+
+@pytest.mark.parametrize("readback", ["inspect", "snapshot", "missing", "malformed"])
+def test_failed_terminal_readback_keeps_unknown_and_exposes_failure(readback):
+    queue = QueueDouble(interrupted=("unknown",))
+    mutations = []
+    scheduler = Scheduler(queue, lambda item: pytest.fail("unknown work dispatched"))
+    scheduler.recover()
+
+    def unavailable(*args, **kwargs):
+        raise ConnectionError("readback unavailable")
+
+    if readback == "inspect":
+        queue.inspect = unavailable
+    elif readback == "snapshot":
+        queue.snapshot = unavailable
+    elif readback == "missing":
+        queue.snapshot = None
+    else:
+        queue.inspect = lambda item_id: {"id": "different", "status": "completed"}
+    queue.reconcile = lambda *args, **kwargs: mutations.append(args[0])
+    with pytest.raises(SchedulerError):
+        scheduler.reconcile("unknown", outcome="completed")
+    assert scheduler.inspect("unknown").status == "unknown"
+    with pytest.raises(ValueError, match="reconciliation"):
+        scheduler.forget("unknown")
+    assert mutations == []
+    scheduler.stop()
+
+
+@pytest.mark.parametrize("failure", ["iteration", "noniterable"])
+def test_terminal_snapshot_consumption_failure_preserves_unknown(failure):
+    queue = QueueDouble(interrupted=("unknown",))
+    scheduler = Scheduler(queue, lambda item: pytest.fail("unknown work dispatched"), max_history=1)
+    scheduler.recover()
+    mutations = []
+    read_error = ConnectionError("snapshot interrupted during read")
+
+    def interrupted_snapshot(**kwargs):
+        yield {"id": "other", "status": "completed"}
+        raise read_error
+
+    queue.snapshot = (interrupted_snapshot if failure == "iteration"
+                      else lambda **kwargs: 42)
+    queue.reconcile = lambda *args, **kwargs: mutations.append(args[0])
+    try:
+        with pytest.raises(SchedulerError) as raised:
+            scheduler.reconcile("unknown", outcome="completed")
+        if failure == "iteration":
+            assert raised.value.__cause__ is read_error
+        else:
+            assert isinstance(raised.value.__cause__, TypeError)
+        assert scheduler.inspect("unknown").status == "unknown"
+        with pytest.raises(SchedulerCapacityError):
+            scheduler.admit("blocked", {})
+        with pytest.raises(ValueError, match="reconciliation"):
+            scheduler.forget("unknown")
+        assert mutations == []
+    finally:
+        scheduler.stop()
+
+
+@pytest.mark.parametrize("row", [
+    {"id": "", "status": "completed"},
+    {"id": "unknown", "status": "queued"},
+    {"id": "unknown", "status": "invalid"},
+    None,
+])
+def test_terminal_snapshot_rejects_malformed_or_unfiltered_records(row):
+    queue = QueueDouble(interrupted=("unknown",))
+    scheduler = Scheduler(queue, lambda item: pytest.fail("unknown work dispatched"))
+    scheduler.recover()
+    mutations = []
+    queue.snapshot = lambda **kwargs: iter((row,))
+    queue.reconcile = lambda *args, **kwargs: mutations.append(args[0])
+    try:
+        with pytest.raises(SchedulerError, match="malformed"):
+            scheduler.reconcile("unknown", outcome="completed")
+        assert scheduler.inspect("unknown").status == "unknown"
+        assert mutations == []
+    finally:
+        scheduler.stop()
+
+
+def test_cancelled_readback_recovers_lost_ack_and_releases_history():
+    acknowledgement_error = ConnectionError("cancellation committed")
+    mutations = []
+
+    class LostCancelQueue(QueueDouble):
+        def cancel(self, item_id):
+            mutations.append(item_id)
+            super().cancel(item_id)
+            raise acknowledgement_error
+
+    queue = LostCancelQueue()
+    scheduler = Scheduler(queue, lambda item: None, max_history=1)
+    scheduler.admit("first", {})
+    with pytest.raises(SchedulerUnknown):
+        scheduler.cancel("first")
+    result = scheduler.reconcile("first", outcome="cancelled")
+    assert result.status == "cancelled"
+    assert result.error is acknowledgement_error
+    scheduler.forget("first")
+    scheduler.admit("second", {})
+    scheduler.start()
+    scheduler.stop()
+    assert scheduler.inspect("second").status == "completed"
+    assert mutations == ["first"]
+
+
+def test_queued_retry_readback_recovers_lost_ack_without_repeating_mutation():
+    mutations, calls = [], []
+    evidence = {"readback": "effect absent", "prior_worker": "stopped"}
+
+    class LostRetryQueue(QueueDouble):
+        def reconcile(self, item_id, **kwargs):
+            mutations.append(item_id)
+            super().reconcile(item_id, **kwargs)
+            raise ConnectionError("retry authorization committed")
+
+    queue = LostRetryQueue(interrupted=("first",))
+    scheduler = Scheduler(queue, lambda item: calls.append(item["id"]))
+    scheduler.recover()
+    with pytest.raises(SchedulerUnknown):
+        scheduler.reconcile("first", outcome="queued", evidence=evidence)
+    result = scheduler.reconcile("first", outcome="queued", evidence=evidence)
+    assert result.status == "accepted"
+    assert isinstance(result.settlement_error, ConnectionError)
+    scheduler.start()
+    scheduler.stop()
+    assert calls == ["first"]
+    assert mutations == ["first"]
+
+
+def test_cancelled_reconciliation_requires_confirmed_cancellation():
+    queue = QueueDouble(interrupted=("uncertain",))
+    scheduler = Scheduler(queue, lambda item: pytest.fail("unknown dispatched"))
+    scheduler.recover()
+    mutations = []
+    queue.reconcile = lambda *args, **kwargs: mutations.append(args)
+    with pytest.raises(SchedulerError, match="confirm cancellation"):
+        scheduler.reconcile("uncertain", outcome="cancelled")
+    assert mutations == []
+    assert scheduler.inspect("uncertain").status == "unknown"
+    scheduler.stop()
+
+
+@pytest.fixture
+def durable_types():
+    # This is the real prerequisite, never a substitute queue. A missing module
+    # fails the check; qualification must supply the combined dependency tree.
+    from plaina.durable_queue import DurableQueue, Limits, QueueError, Record
+    return DurableQueue, Limits, QueueError, Record
+
+
+def test_persistent_reports_bound_callbacks_queue_and_history(tmp_path, durable_types):
+    DurableQueue, Limits, QueueError, _ = durable_types
+    entered, release = Event(), Event()
+    lock = Lock()
+    active = maximum = 0
+    outputs = tmp_path / "reports"
+    outputs.mkdir()
+
+    def callback(item):
+        nonlocal active, maximum
+        with lock:
+            active += 1
+            maximum = max(maximum, active)
+            if active == 2:
+                entered.set()
+        try:
+            assert release.wait(5)
+            (outputs / item["id"]).write_text(item["payload"]["body"], encoding="utf-8")
+            return {"file": item["id"]}
+        finally:
+            with lock:
+                active -= 1
+
+    with DurableQueue(tmp_path / "queue.db", limits=Limits(max_items=6)) as queue:
+        scheduler = Scheduler(DurableQueueAdapter(queue), callback,
+                              concurrency=2, max_history=5)
+        for index in range(5):
+            scheduler.admit(f"report-{index}", {"body": f"Report {index}\n"})
+        with pytest.raises(SchedulerCapacityError):
+            scheduler.admit("history-full", {})
+        scheduler.start()
+        try:
+            assert entered.wait(5)
+            snapshot = queue.snapshot()
+            assert sum(row["state"] == "leased" for row in snapshot.items) == 2
+            assert sum(row["state"] == "queued" for row in snapshot.items) == 3
+            release.set()
+            for index in range(5):
+                assert scheduler.wait(f"report-{index}", 5).status == "completed"
+            scheduler.forget("report-0")
+            scheduler.admit("report-5", {"body": "Report 5\n"})
+            assert scheduler.wait("report-5", 5).status == "completed"
+            scheduler.forget("report-5")
+            with pytest.raises(QueueError) as raised:
+                scheduler.admit("queue-full", {})
+            assert raised.value.code == "item_budget"
+        finally:
+            release.set()
+            scheduler.stop()
+        assert maximum == 2
+    with DurableQueue(tmp_path / "queue.db") as reopened:
+        assert [row["state"] for row in reopened.snapshot().items] == ["completed"] * 6
+    assert {path.name: path.read_text(encoding="utf-8") for path in outputs.iterdir()} == {
+        f"report-{index}": f"Report {index}\n" for index in range(6)}
+
+
+def test_real_prequeued_work_uses_atomic_queue_order_and_store_sequence(tmp_path, durable_types):
+    DurableQueue, _, _, Record = durable_types
+    calls = []
+    with DurableQueue(tmp_path / "queue.db") as queue:
+        queue.enqueue([Record("new-high", {}, priority=2, queued_at=100),
+                       Record("old", {}, queued_at=0),
+                       Record("equal-first", {}, priority=2, queued_at=100),
+                       Record("equal-second", {}, priority=2, queued_at=100)], expected_revision=0)
+        scheduler = Scheduler(DurableQueueAdapter(queue, clock=lambda: 100),
+            lambda item: calls.append(item["id"]), clock=lambda: 100)
+        scheduler.start()
+        scheduler.stop()
+        assert scheduler.error is None
+        assert calls == ["old", "new-high", "equal-first", "equal-second"]
+        with pytest.raises(ValueError, match="sequence"):
+            scheduler.admit("sequence", {}, sequence=99)
+
+
+def test_real_cancellation_survives_reopen_and_joins_running_callback(tmp_path, durable_types):
+    DurableQueue, _, _, _ = durable_types
+    entered, release = Event(), Event()
+    calls = []
+
+    def callback(item):
+        calls.append(item["id"])
+        entered.set()
+        assert release.wait(5)
+
+    with DurableQueue(tmp_path / "queue.db") as queue:
+        scheduler = Scheduler(DurableQueueAdapter(queue), callback)
+        scheduler.admit("running", {})
+        scheduler.start()
+        try:
+            assert entered.wait(5)
+            scheduler.admit("low", {}, priority=0)
+            scheduler.admit("high", {}, priority=5)
+            scheduler.stop(wait=False, cancel_pending=True)
+            assert scheduler.inspect("running").status == "running"
+            assert scheduler.inspect("high").status == "cancelled"
+            assert scheduler.inspect("low").status == "cancelled"
+        finally:
+            release.set()
+            scheduler.stop()
+        assert calls == ["running"]
+    with DurableQueue(tmp_path / "queue.db") as reopened:
+        adapter = DurableQueueAdapter(reopened)
+        assert {row["id"]: row["status"] for row in adapter.snapshot()} == {
+            "running": "completed", "low": "cancelled", "high": "cancelled"}
+        stored = {row["id"]: row for row in reopened.snapshot().items}
+        assert stored["high"]["state"] == "failed"
+        assert stored["high"]["attempts"][-1]["evidence"] == {
+            "scheduler": "cancelled_before_callback"}
+        restarted = Scheduler(adapter, lambda item: calls.append(item["id"]))
+        restarted.start()
+        restarted.stop()
+        assert calls == ["running"]
+
+
+@pytest.mark.parametrize("acknowledgements", ["low_first", "high_first", "high_unknown"])
+def test_real_joined_cancel_exposes_inflight_admission_failures(
+        tmp_path, durable_types, acknowledgements):
+    DurableQueue, _, _, _ = durable_types
+    committed = {item_id: Event() for item_id in ("low", "high")}
+    release = {item_id: Event() for item_id in ("low", "high")}
+    joining = Event()
+    calls, admission_errors, stop_errors = [], {}, []
+    ack_error = ConnectionError("cancellation committed before acknowledgement loss")
+
+    class Queue(DurableQueue):
+        def settle(self, item_id, **kwargs):
+            revision = super().settle(item_id, **kwargs)
+            if (acknowledgements == "high_unknown" and item_id == "high"
+                    and kwargs["evidence"] == {"scheduler": "cancelled_before_callback"}):
+                raise ack_error
+            return revision
+
+    class DelayedAdapter(DurableQueueAdapter):
+        def enqueue(self, record):
+            row = super().enqueue(record)
+            committed[record["id"]].set()
+            assert release[record["id"]].wait(5)
+            return row
+
+    class JoiningScheduler(Scheduler):
+        def _join(self):
+            # Signal after stop's cancellation pass, before waiting for the
+            # two real commits whose acknowledgements have not yet returned.
+            joining.set()
+            super()._join()
+
+    with Queue(tmp_path / "queue.db") as queue:
+        scheduler = JoiningScheduler(DelayedAdapter(queue, clock=lambda: 100),
+            lambda item: calls.append(item["id"]), clock=lambda: 100, concurrency=2)
+
+        def admit(item_id, priority):
+            try:
+                scheduler.admit(item_id, {"body": item_id}, priority=priority)
+            except BaseException as error:
+                admission_errors[item_id] = error
+
+        def stop():
+            try:
+                scheduler.stop()
+            except BaseException as error:
+                stop_errors.append(error)
+
+        admissions = {item_id: threading.Thread(target=admit, args=(item_id, priority))
+                      for item_id, priority in (("low", 0), ("high", 10))}
+        stopper = threading.Thread(target=stop)
+        scheduler.start()
+        try:
+            for item_id, thread in admissions.items():
+                thread.start()
+                assert committed[item_id].wait(5)
+            scheduler.stop(wait=False, cancel_pending=True)
+            stopper.start()
+            assert joining.wait(5)
+            order = ("low", "high") if acknowledgements == "low_first" else ("high", "low")
+            for item_id in order:
+                release[item_id].set()
+                admissions[item_id].join(5)
+                assert not admissions[item_id].is_alive()
+            stopper.join(5)
+            assert not stopper.is_alive()
+            assert stop_errors == [] and calls == []
+            if acknowledgements == "low_first":
+                assert set(admission_errors) == {"low"}
+                refusal = admission_errors["low"]
+                assert refusal.code == "not_eligible"
+                assert "policy head" in str(refusal)
+                assert scheduler.error is refusal
+                assert scheduler.inspect("low").status == "accepted"
+                assert scheduler.inspect("high").status == "cancelled"
+            elif acknowledgements == "high_unknown":
+                assert set(admission_errors) == {"high"}
+                unknown = admission_errors["high"]
+                assert isinstance(unknown, SchedulerUnknown)
+                assert unknown.item_id == "high" and unknown.cause is ack_error
+                assert scheduler.error is unknown
+                assert scheduler.inspect("high").status == "unknown"
+                assert scheduler.inspect("low").status == "cancelled"
+                with pytest.raises(ValueError, match="reconciliation"):
+                    scheduler.forget("high")
+            else:
+                assert admission_errors == {} and scheduler.error is None
+                assert {row.status for row in scheduler.history()} == {"cancelled"}
+        finally:
+            for event in release.values():
+                event.set()
+            for thread in (*admissions.values(), stopper):
+                if thread.ident is not None:
+                    thread.join(5)
+            if scheduler.started:
+                scheduler.stop()
+    with DurableQueue(tmp_path / "queue.db") as reopened:
+        stored = {row["id"]: row for row in reopened.snapshot().items}
+        assert stored["high"]["state"] == "failed"
+        assert len(stored["high"]["attempts"]) == 1
+        assert stored["high"]["attempts"][0]["evidence"] == {
+            "scheduler": "cancelled_before_callback"}
+        if acknowledgements == "low_first":
+            assert stored["low"]["state"] == "queued" and stored["low"]["attempts"] == []
+        else:
+            assert stored["low"]["state"] == "failed"
+            assert len(stored["low"]["attempts"]) == 1
+
+
+def test_real_cancel_readback_after_committed_ack_loss(tmp_path, durable_types):
+    DurableQueue, _, _, _ = durable_types
+    ack_error = ConnectionError("cancellation acknowledgement lost")
+
+    class LostCancelQueue(DurableQueue):
+        def settle(self, item_id, **kwargs):
+            result = super().settle(item_id, **kwargs)
+            if kwargs["evidence"] == {"scheduler": "cancelled_before_callback"}:
+                raise ack_error
+            return result
+
+    with LostCancelQueue(tmp_path / "queue.db") as queue:
+        scheduler = Scheduler(DurableQueueAdapter(queue), lambda item: item["id"], max_history=1)
+        scheduler.admit("first", {})
+        with pytest.raises(SchedulerUnknown):
+            scheduler.cancel("first")
+        assert scheduler.inspect("first").status == "unknown"
+        result = scheduler.reconcile("first", outcome="cancelled")
+        assert result.status == "cancelled" and result.error is ack_error
+        scheduler.forget("first")
+        scheduler.admit("second", {})
+        scheduler.start()
+        scheduler.stop()
+        assert scheduler.inspect("second").value == "second"
+
+
+def test_real_retry_ack_readback_preserves_tokens_and_dispatches_once(tmp_path, durable_types):
+    DurableQueue, _, QueueError, _ = durable_types
+    mutations, tokens = [], []
+    entered, release = Event(), Event()
+    evidence = {"external_readback": "absent", "prior_worker": "stopped"}
+
+    class LostRetryQueue(DurableQueue):
+        def reconcile(self, item_id, **kwargs):
+            mutations.append(item_id)
+            super().reconcile(item_id, **kwargs)
+            raise ConnectionError("retry acknowledgement lost")
+
+    def callback(item):
+        tokens.append(item["lease"]["token"])
+        if len(tokens) == 1:
+            raise OutcomeUnknown("external invocation needs readback")
+        entered.set()
+        assert release.wait(5)
+        return "report receipt"
+
+    with LostRetryQueue(tmp_path / "queue.db") as queue:
+        scheduler = Scheduler(DurableQueueAdapter(queue), callback, max_history=1)
+        scheduler.admit("report", {})
+        scheduler.start()
+        try:
+            assert scheduler.wait("report", 5).status == "unknown"
+            with pytest.raises(SchedulerUnknown):
+                scheduler.reconcile("report", outcome="queued", evidence=evidence)
+            assert queue.snapshot().items[0]["state"] == "queued"
+            assert scheduler.inspect("report").status == "unknown"
+            with pytest.raises(SchedulerError, match="original authorization"):
+                scheduler.reconcile("report", outcome="queued", evidence={"different": True})
+            assert scheduler.reconcile("report", outcome="queued", evidence=evidence).status == "accepted"
+            assert entered.wait(5)
+            with pytest.raises(QueueError) as raised:
+                queue.settle("report", expected_revision=queue.snapshot().revision, token=tokens[0],
+                             outcome="completed", evidence={"late": True}, now=Fraction(str(time.time())))
+            assert raised.value.code == "lease_conflict"
+            assert len(set(tokens)) == 2
+            assert queue.snapshot().items[0]["state"] == "leased"
+            release.set()
+            assert scheduler.wait("report", 5).value == "report receipt"
+        finally:
+            release.set()
+            scheduler.stop()
+    assert mutations == ["report"]
+    assert len(tokens) == 2
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed"])
+def test_real_settlement_readback_retains_callback_evidence(tmp_path, durable_types, outcome):
+    DurableQueue, _, _, _ = durable_types
+    ack_error, callback_error = ConnectionError("settlement committed"), ValueError("report failed")
+    receipt = {"report": "saved"}
+    calls = []
+
+    class LostSettlementQueue(DurableQueue):
+        def settle(self, item_id, **kwargs):
+            result = super().settle(item_id, **kwargs)
+            if item_id == "first":
+                raise ack_error
+            return result
+
+    def callback(item):
+        calls.append(item["id"])
+        if item["id"] == "first" and outcome == "failed":
+            raise callback_error
+        return receipt
+
+    with LostSettlementQueue(tmp_path / "queue.db") as queue:
+        scheduler = Scheduler(DurableQueueAdapter(queue), callback, max_history=1)
+        scheduler.admit("first", {})
+        scheduler.start()
+        try:
+            assert scheduler.wait("first", 5).status == "unknown"
+            result = scheduler.reconcile("first", outcome=outcome)
+            assert result.status == outcome
+            assert result.settlement_error is ack_error
+            if outcome == "completed":
+                assert result.value is receipt
+            else:
+                assert result.callback_error is callback_error
+            scheduler.forget("first")
+            scheduler.admit("second", {})
+            assert scheduler.wait("second", 5).status == "completed"
+        finally:
+            scheduler.stop()
+    assert calls == ["first", "second"]
+
+
+def test_process_exit_after_effect_requires_reconciliation_without_replay(tmp_path, durable_types):
+    DurableQueue, _, _, _ = durable_types
+    script = textwrap.dedent('''
+        import os, sys
+        from pathlib import Path
+        from plaina.durable_queue import DurableQueue
+        from plaina.scheduler import DurableQueueAdapter, Scheduler
+        queue = DurableQueue(sys.argv[1])
+        def callback(item):
+            Path(sys.argv[2]).write_bytes(b"original report\\n")
+            os._exit(23)
+        scheduler = Scheduler(DurableQueueAdapter(queue, clock=lambda: 0), callback,
+                              clock=lambda: 0, lease_seconds=10)
+        scheduler.admit("report", {})
+        scheduler.start()
+        scheduler.stop()
+    ''')
+    db, effect = tmp_path / "queue.db", tmp_path / "report.txt"
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    completed = subprocess.run([sys.executable, "-B", "-c", script, str(db), str(effect)],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
+    assert completed.returncode == 23, completed.stdout + completed.stderr
+    assert effect.read_bytes() == b"original report\n"
+    calls = []
+    with DurableQueue(db) as queue:
+        original = queue.snapshot().items[0]
+        assert original["state"] == "leased"
+        scheduler = Scheduler(DurableQueueAdapter(queue, clock=lambda: 10),
+                              lambda item: calls.append(item["id"]), clock=lambda: 10)
+        scheduler.recover()
+        assert scheduler.inspect("report").status == "unknown"
+        scheduler.start()
+        try:
+            result = scheduler.reconcile("report", outcome="completed",
+                evidence={"file_readback": "original report", "prior_process": "exited"})
+            assert result.status == "completed"
+            scheduler.admit("new-report", {})
+            assert scheduler.wait("new-report", 5).status == "completed"
+        finally:
+            scheduler.stop()
+        persisted = queue.snapshot().items[0]
+        assert persisted["attempts"][0]["token"] == original["attempts"][0]["token"]
+        assert len(persisted["attempts"]) == 1
+        assert persisted["attempts"][0]["reconciliation"]["resolution"] == "completed"
+    assert calls == ["new-report"]
+    assert effect.read_bytes() == b"original report\n"
+
+
+def test_real_unknown_is_never_replayed_on_reopen(tmp_path, durable_types):
+    DurableQueue, _, _, _ = durable_types
+    calls = []
+
+    def callback(item):
+        calls.append(item["id"])
+        raise OutcomeUnknown("inspect remote report receipt")
+
+    with DurableQueue(tmp_path / "queue.db") as queue:
+        scheduler = Scheduler(DurableQueueAdapter(queue), callback)
+        scheduler.admit("uncertain", {})
+        scheduler.start()
+        assert scheduler.wait("uncertain", 5).status == "unknown"
+        scheduler.stop()
+    with DurableQueue(tmp_path / "queue.db") as reopened:
+        restarted = Scheduler(DurableQueueAdapter(reopened), callback)
+        restarted.start()
+        restarted.stop()
+        assert restarted.inspect("uncertain").status == "unknown"
+    assert calls == ["uncertain"]
+
+
+def test_real_claim_reservation_does_not_fence_the_next_policy_item(tmp_path, durable_types):
+    DurableQueue, _, _, _ = durable_types
+    reserved, scanned, release = Event(), Event(), Event()
+
+    class GatedScheduler(Scheduler):
+        def _execute(self, item_id):
+            if item_id == "first":
+                reserved.set()
+                assert release.wait(5)
+            super()._execute(item_id)
+            if item_id == "second":
+                scanned.set()
+
+        def _next_candidate(self):
+            item_id = super()._next_candidate()
+            if item_id is None and reserved.is_set():
+                scanned.set()
+            return item_id
+
+    calls = []
+    with DurableQueue(tmp_path / "queue.db") as queue:
+        scheduler = GatedScheduler(DurableQueueAdapter(queue),
+            lambda item: calls.append(item["id"]), concurrency=2)
+        scheduler.admit("first", {})
+        scheduler.admit("second", {})
+        scheduler.start()
+        try:
+            assert reserved.wait(5)
+            assert scanned.wait(5)
+            release.set()
+            scheduler.stop()
+        finally:
+            release.set()
+            scheduler.stop()
+        assert calls == ["first", "second"]
+        assert [row.status for row in scheduler.history()] == ["completed", "completed"]
+
+
+def test_real_expired_callback_retains_receipt_until_explicit_reconciliation(tmp_path, durable_types):
+    DurableQueue, _, _, _ = durable_types
+    clock = [0]
+    receipt = {"file": "report.txt"}
+
+    def callback(item):
+        clock[0] = 2
+        return receipt
+
+    with DurableQueue(tmp_path / "queue.db") as queue:
+        scheduler = Scheduler(DurableQueueAdapter(queue, clock=lambda: clock[0]), callback,
+                              clock=lambda: clock[0], lease_seconds=1)
+        scheduler.admit("report", {})
+        scheduler.start()
+        try:
+            result = scheduler.wait("report", 5)
+            assert result.status == "unknown"
+            assert result.value is receipt
+            assert result.settlement_error.code == "lease_expired"
+            assert queue.snapshot().items[0]["state"] == "leased"
+            result = scheduler.reconcile("report", outcome="completed", evidence={"file_verified": True})
+            assert result.status == "completed" and result.value is receipt
+        finally:
+            scheduler.stop()
+
+
+def test_real_nonhead_cancellation_refuses_without_mutation(tmp_path, durable_types):
+    DurableQueue, _, _, _ = durable_types
+    with DurableQueue(tmp_path / "queue.db") as queue:
+        scheduler = Scheduler(DurableQueueAdapter(queue), lambda item: None)
+        scheduler.admit("low", {}, priority=0)
+        scheduler.admit("high", {}, priority=10)
+        before = queue.snapshot()
+        with pytest.raises(SchedulerError, match="policy head"):
+            scheduler.cancel("low")
+        assert queue.snapshot() == before
+        assert scheduler.inspect("low").status == "accepted"
+        scheduler.stop(cancel_pending=True)
+        assert [row.status for row in scheduler.history()] == ["cancelled", "cancelled"]
+
+
+def test_real_revision_refusal_leaves_work_accepted_and_stops_visibly(tmp_path, durable_types):
+    DurableQueue, _, _, Record = durable_types
+
+    class RacingQueue(DurableQueue):
+        def claim(self, **kwargs):
+            self.enqueue([Record("external", {}, queued_at=0)],
+                         expected_revision=self.snapshot().revision)
+            return super().claim(**kwargs)
+
+    with RacingQueue(tmp_path / "queue.db") as queue:
+        scheduler = Scheduler(DurableQueueAdapter(queue), lambda item: pytest.fail("claim refused"))
+        scheduler.admit("report", {})
+        scheduler.start()
+        scheduler.stop()
+        assert scheduler.error.code == "stale_revision"
+        assert scheduler.inspect("report").status == "accepted"
+        assert [row["state"] for row in queue.snapshot().items] == ["queued", "queued"]
+        assert [row["attempts"] for row in queue.snapshot().items] == [[], []]
+
+
+def test_real_later_external_head_blocks_drain_visibly_without_claiming_it(tmp_path, durable_types):
+    DurableQueue, _, _, Record = durable_types
+    entered, release = Event(), Event()
+    calls = []
+
+    def callback(item):
+        calls.append(item["id"])
+        entered.set()
+        assert release.wait(5)
+
+    with DurableQueue(tmp_path / "queue.db") as queue:
+        scheduler = Scheduler(DurableQueueAdapter(queue), callback)
+        scheduler.admit("running", {})
+        scheduler.start()
+        try:
+            assert entered.wait(5)
+            scheduler.admit("pending", {})
+            scheduler.stop(wait=False)
+            queue.enqueue([Record("later", {}, priority=10, queued_at=0)],
+                          expected_revision=queue.snapshot().revision)
+            release.set()
+        finally:
+            release.set()
+            scheduler.stop()
+        assert calls == ["running"]
+        assert isinstance(scheduler.error, SchedulerError)
+        assert "shutdown scope" in str(scheduler.error)
+        assert {row["id"]: row["state"] for row in queue.snapshot().items} == {
+            "running": "completed", "pending": "queued", "later": "queued"}
+
+
+def test_real_admission_readback_restores_acceptance_without_reenqueue(tmp_path, durable_types):
+    DurableQueue, _, _, _ = durable_types
+    ack_error = ConnectionError("admission committed before acknowledgement loss")
+    admissions = []
+    output = tmp_path / "reports.txt"
+
+    class LostAdmissionQueue(DurableQueue):
+        def enqueue(self, records, **kwargs):
+            records = tuple(records)
+            admissions.extend(record.id for record in records)
+            result = super().enqueue(records, **kwargs)
+            if records[0].id == "first":
+                raise ack_error
+            return result
+
+    def callback(item):
+        with output.open("a", encoding="utf-8") as stream:
+            stream.write(item["payload"]["body"] + "\n")
+
+    with LostAdmissionQueue(tmp_path / "queue.db") as queue:
+        scheduler = Scheduler(DurableQueueAdapter(queue), callback, max_history=1)
+        with pytest.raises(SchedulerUnknown) as raised:
+            scheduler.admit("first", {"body": "First report"}, priority=3, queued_at=0)
+        assert raised.value.cause is ack_error
+        with DurableQueue(queue.path) as observer:
+            before = observer.snapshot()
+        assert before.items[0]["state"] == "queued"
+        assert before.items[0]["attempts"] == []
+        result = scheduler.reconcile("first", outcome="queued")
+        assert result.status == "accepted" and result.error is ack_error
+        assert queue.snapshot() == before
+        assert not output.exists()
+        scheduler.start()
+        try:
+            assert scheduler.wait("first", 5).status == "completed"
+            scheduler.forget("first")
+            scheduler.admit("second", {"body": "Second report"})
+            assert scheduler.wait("second", 5).status == "completed"
+        finally:
+            scheduler.stop()
+        assert scheduler.error is None
+        assert admissions == ["first", "second"]
+    with DurableQueue(tmp_path / "queue.db") as reopened:
+        assert [len(item["attempts"]) for item in reopened.snapshot().items] == [1, 1]
+        assert [item["state"] for item in reopened.snapshot().items] == ["completed"] * 2
+    assert output.read_text(encoding="utf-8") == "First report\nSecond report\n"
+
+
+@pytest.mark.parametrize("mismatch", ["payload", "priority", "queued_at", "attempts"])
+def test_real_admission_readback_rejects_mismatched_or_attempted_work(tmp_path, durable_types, mismatch):
+    DurableQueue, _, _, Record = durable_types
+    ack_error = ConnectionError("admission acknowledgement lost")
+
+    class LostAdmissionQueue(DurableQueue):
+        def enqueue(self, records, **kwargs):
+            super().enqueue(records, **kwargs)
+            raise ack_error
+
+    with LostAdmissionQueue(tmp_path / "queue.db") as queue, DurableQueue(tmp_path / "other.db") as other:
+        adapter = DurableQueueAdapter(queue)
+        scheduler = Scheduler(adapter, lambda item: pytest.fail("unknown work dispatched"), max_history=1)
+        with pytest.raises(SchedulerUnknown):
+            scheduler.admit("report", {"body": "original"}, priority=3, queued_at=0)
+        if mismatch == "attempts":
+            claims = queue.claim(expected_revision=queue.snapshot().revision,
+                claimant="other-host", now=0, lease_seconds=1)
+            queue.settle("report", expected_revision=claims.revision,
+                token=claims.items[0]["attempts"][-1]["token"], outcome="unknown",
+                evidence={"external": "uncertain"}, now=0)
+            queue.reconcile("report", expected_revision=queue.snapshot().revision,
+                resolution="retry", evidence={"external": "absent", "worker": "stopped"}, now=1)
+        else:
+            # A different real store with the same ID is not proof of admission.
+            record = dict(id="report", payload={"body": "original"}, priority=3, queued_at=0)
+            record[mismatch] = {"body": "different"} if mismatch == "payload" else 2
+            other.enqueue([Record(**record)], expected_revision=0)
+            adapter.queue = other
+        before = adapter.queue.snapshot()
+        with pytest.raises(SchedulerError, match="original unclaimed admission"):
+            scheduler.reconcile("report", outcome="queued", evidence={"retry": "requested"})
+        assert adapter.queue.snapshot() == before
+        assert scheduler.inspect("report").status == "unknown"
+        assert scheduler.inspect("report").error is ack_error
+        with pytest.raises(SchedulerCapacityError):
+            scheduler.admit("blocked", {})
+        with pytest.raises(ValueError, match="reconciliation"):
+            scheduler.forget("report")
+        scheduler.stop()
+
+
+@pytest.mark.parametrize("stage", ["admission", "retry"])
+def test_real_unacknowledged_policy_head_exposes_incomplete_drain(tmp_path, durable_types, stage):
+    DurableQueue, _, _, _ = durable_types
+    calls = []
+    entered, release = Event(), Event()
+    ack_error = ConnectionError("queue commit acknowledgement lost")
+
+    class LostAcknowledgementQueue(DurableQueue):
+        def enqueue(self, records, **kwargs):
+            records = tuple(records)
+            result = super().enqueue(records, **kwargs)
+            if stage == "admission" and records[0].id == "uncertain":
+                raise ack_error
+            return result
+
+        def reconcile(self, item_id, **kwargs):
+            super().reconcile(item_id, **kwargs)
+            raise ack_error
+
+    def callback(item):
+        calls.append(item["id"])
+        if item["id"] == "uncertain":
+            raise OutcomeUnknown("report effect needs readback")
+        entered.set()
+        assert release.wait(5)
+
+    with LostAcknowledgementQueue(tmp_path / "queue.db") as queue:
+        scheduler = Scheduler(DurableQueueAdapter(queue), callback)
+        # Hold the worker so the uncertain head is committed before shutdown.
+        scheduler.admit("running", {})
+        scheduler.start()
+        try:
+            assert entered.wait(5)
+            if stage == "admission":
+                with pytest.raises(SchedulerUnknown):
+                    scheduler.admit("uncertain", {}, priority=10)
+            else:
+                scheduler.admit("uncertain", {}, priority=10)
+                release.set()
+                assert scheduler.wait("uncertain", 5).status == "unknown"
+                with pytest.raises(SchedulerUnknown):
+                    scheduler.reconcile("uncertain", outcome="queued",
+                        evidence={"effect": "absent", "prior_worker": "stopped"})
+            scheduler.admit("ordinary", {})
+            scheduler.stop(wait=False)
+        finally:
+            release.set()
+            scheduler.stop()
+        assert isinstance(scheduler.error, SchedulerError)
+        assert "policy head" in str(scheduler.error)
+        assert scheduler.inspect("uncertain").status == "unknown"
+        assert scheduler.inspect("ordinary").status == "accepted"
+        assert calls == (["running"] if stage == "admission" else ["running", "uncertain"])
+        assert not scheduler.started
+    with DurableQueue(tmp_path / "queue.db") as reopened:
+        stored = {row["id"]: row for row in reopened.snapshot().items}
+        assert stored["ordinary"]["state"] == "queued"
+        assert stored["ordinary"]["attempts"] == []
+        assert stored["uncertain"]["state"] == "queued"
+        assert len(stored["uncertain"]["attempts"]) == (0 if stage == "admission" else 1)
+
+
+def test_real_inflight_admission_ack_loss_invalidates_empty_drain_scan(tmp_path, durable_types):
+    DurableQueue, _, _, _ = durable_types
+    admitting, publish, captured, resume, armed = (Event() for _ in range(5))
+    errors = []
+
+    class GatedQueue(DurableQueue):
+        def enqueue(self, records, **kwargs):
+            admitting.set()
+            assert publish.wait(5)
+            super().enqueue(records, **kwargs)
+            raise ConnectionError("admission committed before acknowledgement loss")
+
+    class GatedScheduler(Scheduler):
+        def _next_candidate(self):
+            candidate = super()._next_candidate()
+            if candidate is None and armed.is_set() and not captured.is_set():
+                captured.set()
+                assert resume.wait(5)
+            return candidate
+
+    with GatedQueue(tmp_path / "queue.db") as queue:
+        scheduler = GatedScheduler(DurableQueueAdapter(queue),
+            lambda item: pytest.fail("unacknowledged work dispatched"), poll_interval=0.001)
+
+        def admit():
+            try:
+                scheduler.admit("inflight", {})
+            except BaseException as error:
+                errors.append(error)
+
+        scheduler.start()
+        admission = threading.Thread(target=admit)
+        admission.start()
+        try:
+            assert admitting.wait(5)
+            scheduler.stop(wait=False)
+            armed.set()
+            assert captured.wait(5)
+            publish.set()
+            admission.join(5)
+            assert not admission.is_alive()
+            assert len(errors) == 1 and isinstance(errors[0], SchedulerUnknown)
+        finally:
+            publish.set()
+            resume.set()
+            admission.join(5)
+            scheduler.stop()
+        assert isinstance(scheduler.error, SchedulerError)
+        assert "policy head" in str(scheduler.error)
+        assert scheduler.inspect("inflight").status == "unknown"
+        assert queue.snapshot().items[0]["attempts"] == []
+        assert not scheduler.started
+
+
+@pytest.mark.parametrize("recovery", ["admission_readback", "retry_mutation", "retry_readback"])
+def test_real_reconciliation_invalidates_empty_scan_before_draining_stop(tmp_path, durable_types, recovery):
+    DurableQueue, _, _, Record = durable_types
+    captured, resume = Event(), Event()
+    admissions, retries, calls = [], [], []
+    ack_error = ConnectionError("queue committed before acknowledgement loss")
+    evidence = {"effect_readback": "absent", "prior_worker": "stopped"}
+    output = tmp_path / "report.txt"
+
+    class LostAcknowledgementQueue(DurableQueue):
+        def enqueue(self, records, **kwargs):
+            records = tuple(records)
+            admissions.extend(record.id for record in records)
+            result = super().enqueue(records, **kwargs)
+            if recovery == "admission_readback":
+                raise ack_error
+            return result
+
+        def reconcile(self, item_id, **kwargs):
+            retries.append(item_id)
+            result = super().reconcile(item_id, **kwargs)
+            if recovery == "retry_readback":
+                raise ack_error
+            return result
+
+    class GatedScheduler(Scheduler):
+        def _next_candidate(self):
+            candidate = super()._next_candidate()
+            if candidate is None and not captured.is_set():
+                captured.set()
+                assert resume.wait(5)
+            return candidate
+
+    def callback(item):
+        calls.append(item["id"])
+        output.write_text(item["payload"]["body"], encoding="utf-8")
+        return "report saved"
+
+    with LostAcknowledgementQueue(tmp_path / "queue.db") as queue:
+        scheduler = GatedScheduler(DurableQueueAdapter(queue, clock=lambda: 1), callback,
+                                   clock=lambda: 1)
+        if recovery == "admission_readback":
+            with pytest.raises(SchedulerUnknown):
+                scheduler.admit("report", {"body": "Report ready"}, queued_at=0)
+        else:
+            queue.enqueue([Record("report", {"body": "Report ready"})], expected_revision=0)
+            claims = queue.claim(expected_revision=queue.snapshot().revision,
+                                 claimant="prior-host", now=0, lease_seconds=1)
+            queue.settle("report", expected_revision=claims.revision,
+                         token=claims.items[0]["attempts"][-1]["token"], outcome="unknown",
+                         evidence={"effect": "uncertain"}, now=0)
+            scheduler.recover()
+            if recovery == "retry_readback":
+                with pytest.raises(SchedulerUnknown):
+                    scheduler.reconcile("report", outcome="queued", evidence=evidence)
+        scheduler.start()
+        try:
+            # The worker has skipped this unknown item and selected no candidate.
+            assert captured.wait(5)
+            assert scheduler.inspect("report").status == "unknown"
+            assert calls == [] and not output.exists()
+            before = queue.snapshot()
+            result = scheduler.reconcile("report", outcome="queued", evidence=evidence)
+            assert result.status == "accepted"
+            if recovery != "retry_mutation":
+                assert queue.snapshot() == before
+            if recovery == "admission_readback":
+                assert result.error is ack_error
+            elif recovery == "retry_readback":
+                assert result.settlement_error is ack_error
+            assert queue.snapshot().items[0]["state"] == "queued"
+            # Stop captures the now-accepted item before the stale scan resumes.
+            scheduler.stop(wait=False)
+        finally:
+            resume.set()
+            scheduler.stop()
+        assert scheduler.error is None
+        assert not scheduler.started
+        assert calls == ["report"]
+        assert scheduler.inspect("report").status == "completed"
+        assert scheduler.inspect("report").value == "report saved"
+        assert admissions == ["report"]
+        assert retries == ([] if recovery == "admission_readback" else ["report"])
+    with DurableQueue(tmp_path / "queue.db") as reopened:
+        row = reopened.snapshot().items[0]
+        assert row["state"] == "completed"
+        tokens = [attempt["token"] for attempt in row["attempts"]]
+        assert len(tokens) == (1 if recovery == "admission_readback" else 2)
+        assert len(set(tokens)) == len(tokens)
+    assert output.read_text(encoding="utf-8") == "Report ready"

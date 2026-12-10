@@ -1,0 +1,237 @@
+# Explicit bounded workspace scheduler
+
+`plaina.scheduler.Scheduler` runs caller-supplied work only after an explicit
+`start()`. Importing the package, constructing the scheduler or adapter, editing,
+previewing and opening a workspace do not activate it. Opening a workspace still
+performs its ordinary persistence operations. The host owns the open queue and
+must close it after joining the scheduler.
+
+## Run a report
+
+Use `DurableQueueAdapter` with the public `plaina.durable_queue.DurableQueue`:
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from plaina.durable_queue import DurableQueue
+from plaina.scheduler import DurableQueueAdapter, Scheduler
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    def report(item):
+        output = root / "report.txt"
+        output.write_text(item["payload"]["body"], encoding="utf-8")
+        return output.read_text(encoding="utf-8")
+
+    with DurableQueue(root / "queue.sqlite3") as queue:
+        scheduler = Scheduler(DurableQueueAdapter(queue), report,
+                              concurrency=2, max_history=256)
+        item_id = scheduler.admit("report-42", {"body": "Report ready"})
+        scheduler.start()
+        try:
+            result = scheduler.wait(item_id, timeout=30)
+            assert result.status == "completed"
+            assert result.value == "Report ready"
+        finally:
+            scheduler.stop()
+        if scheduler.error is not None:
+            raise scheduler.error
+```
+
+The callback receives a detached claimed record with stable `id`, JSON `payload`,
+queue ordering inputs and attempt metadata. Admission accepts an ID and payload,
+or a dictionary containing `id`, `payload`, `priority` and `queued_at`. The durable
+queue owns insertion sequence; supplying `sequence=` is refused. Queue IDs remain
+reserved after completion and cannot be reused for another admission.
+
+`concurrency` bounds simultaneously running callbacks. `max_history` bounds all
+retained local observations, including accepted work, unknown outcomes and
+in-flight admission reservations. History exhaustion raises
+`SchedulerCapacityError(code="history_limit")`. Queue admission has its own
+persisted item/byte/attempt budgets; its `QueueError` refusals propagate unchanged.
+No history is automatically evicted. `forget(id)` releases a confirmed completed,
+failed or cancelled local observation. Unknown observations require reconciliation
+first. Forgetting does not delete durable records or free the queue's retained
+item budget; retire the finite store when its retention budget is exhausted.
+
+## State and evidence
+
+Each ID moves through `accepted`, `running`, then `completed`, `failed`,
+`cancelled` or `unknown`. A normal callback return is completed; ordinary exceptions
+are failed. `OutcomeUnknown`, transport timeouts/connection failures and abnormal
+`BaseException` outcomes are unknown and are never automatically retried.
+
+`Observation.value` and `callback_error` retain the original Python callback result
+or exception, separately from `settlement_error`. `error` is the callback exception
+when present, otherwise the queue acknowledgement error. These objects are local
+observations, not persisted arbitrary Python values. The queue retains bounded
+scheduler outcome markers; hosts must store their own external receipts if they
+need those receipts after process exit. A settlement failure always leaves the
+local governing status unknown, even if independent readback later shows that the
+queue committed a terminal outcome.
+
+Callbacks own external effects and runtime synchronization. The scheduler does
+not synchronize a `Workspace`, wrap `Runtime.invoke`, retry a provider, or establish
+remote completion from a Python return. Resolve inputs and coordinate mutable
+runtime state on the owning host. An ambiguous callback should raise
+`OutcomeUnknown` with an effect identity that the host can reconcile.
+
+The scheduler does not renew leases. A callback that outlives `lease_seconds`
+finishes without interruption, but completion/failure settlement may be refused
+by the queue. Its receipt remains locally available under an unknown observation;
+the host must verify the effect and reconcile it. Expiry never proves that a
+worker or remote effect stopped.
+
+## Durable queue boundary
+
+`DurableQueueAdapter` uses only the queue's public revision/token interface:
+
+- Admission creates a `Record` batch with `expected_revision`.
+- Selection uses `queue_policy.order`; actual claims use the same `Policy` in the
+  store's atomic `claim(..., batch_size=1)` transaction. A reserved policy head
+  blocks another local worker from attempting an out-of-order claim.
+- Settlement uses the actual token returned in `attempts`, not a synthetic session
+  lease. Explicit retry appends a new attempt; old tokens cannot settle it.
+- Recovery uses `recovery(now=...)`; inspection uses detached `snapshot().items`.
+  Recovery records leased/unknown work as unknown without mutating or replaying it.
+- Reconciliation maps `outcome="queued"` to `resolution="retry"`, preserving the
+  queue's original attempt and separate reconciliation evidence.
+
+The adapter serializes its local queue operations with a lock. SQLite revision
+checks still govern other handles/processes. No mutation is silently retried.
+Known claim refusals stop automatic claims with `scheduler.error` and leave the
+unclaimed work accepted. A malformed or lost claim acknowledgement instead fences
+that item as unknown and invokes no callback. Queue ordering/read failures also
+stop claims and appear through `scheduler.error`; they are never empty-queue
+observations. Hosts should check this property after joining.
+
+Use the same restart-stable clock domain and aging policy in scheduler and adapter:
+`Scheduler(adapter, worker, clock=clock, aging_seconds=30)` with
+`DurableQueueAdapter(queue, clock=clock, aging_seconds=30)`. Wall-clock floats are
+converted to exact `Fraction` seconds at the public queue boundary. The default
+clock is `time.time`; the host owns consistency across restarts.
+
+The durable queue atomically selects only its policy head. Consequently a single
+`cancel(id)` can cancel only the current head; a non-head request raises visibly
+without changing the queue. Shutdown cancellation visits pending work in policy
+order. Since the queue has no native cancelled state, the adapter claims without
+calling the worker, then settles `failed` with the reserved evidence
+`{"scheduler": "cancelled_before_callback"}`. Readback projects this exact marker
+as cancelled, including after reopen. This is two commits: a crash or lost
+acknowledgement between them leaves an unknown lease requiring host reconciliation.
+It never establishes that a running callback was cancelled.
+
+A host must coordinate other queue users during shutdown. In particular, a newly
+admitted higher-priority head can block a previously captured drain scope. Work
+outside that scope is not claimed; remaining work stays queued for the next host.
+A queue/claim error remains visible rather than widening the shutdown scope.
+
+## Reconciliation and restart
+
+`recover()` is allowed before `start()` while no admission is in progress. Startup
+also recovers interrupted/unknown work, including an unexpired lease from an exited
+host. Recovery over the history budget refuses startup and creates no workers.
+Never reconcile a live worker's attempt merely because another handle sees it.
+
+After checking the external effect and prior-worker/remote quiescence, call
+`reconcile(id, outcome="completed" | "failed" | "queued", evidence={...})`.
+A retry needs nonempty evidence establishing that another attempt is appropriate.
+Unknown work is never made eligible merely by a restart or a timeout.
+
+For completed, failed and cancelled outcomes, reconciliation first reads the
+independent durable state. A matching observation releases the local unknown
+fence without a queue mutation or callback. Original callback and acknowledgement
+errors remain available, and `forget(id)` can then free the history slot. Cancelled
+readback must confirm cancellation; it cannot turn an uncertain callback into a
+cancelled one. A read failure or malformed result preserves unknown and raises
+`SchedulerError` without a reconciliation mutation.
+
+For a lost admission acknowledgement, `reconcile(id, outcome="queued")` instead
+checks that the independent queued record matches every originally submitted field
+and has `attempts=[]`. This restores accepted state while retaining the original
+acknowledgement error, without enqueueing again or authorizing a retry. Missing,
+mismatched or already-attempted records preserve the unknown fence and raise
+`SchedulerError`. This path applies only to local admission uncertainty; queued
+readback alone cannot authorize replay of an unknown callback or claim.
+
+If explicit retry authorization commits but loses its acknowledgement, the local
+item stays unknown. Calling `reconcile(..., outcome="queued", evidence=...)` again
+with the original evidence first checks queued readback and that evidence. A
+match restores accepted state without repeating the mutation. Different evidence
+or an unconfirmed queued authorization does not release the fence. A new host can
+consume a durably authorized queued retry; no callback is replayed from an unknown
+lease. A fresh attempt always uses a fresh store token.
+
+Successful queued reconciliation invalidates earlier worker scans, whether it
+confirms admission, confirms a committed retry, or acknowledges a new retry.
+If draining shutdown then captures that accepted work, workers recheck the queue
+before exiting. Readback restores eligibility without repeating the admission or
+retry mutation.
+
+## Shutdown
+
+`stop(cancel_pending=False)` fences admission and drains a finite snapshot of
+pending work, plus admissions already in flight through this scheduler. Later
+external admissions belong to another run. `stop(cancel_pending=True)` fences
+callback claims immediately and durably cancels pending work without callbacks.
+Missing cancellation support, capacity refusals and acknowledgement loss are
+visible. Both options join every started worker and let running callbacks finish;
+trusted Python is never force-killed. Joining also waits for admissions that were
+already in flight when shutdown began.
+
+An admission acknowledged after the cancellation fence attempts its own durable
+cancellation. If acknowledgements arrive out of policy order, cancellation can
+be refused because another in-flight item is still the queue head. The admission
+caller receives that refusal and `scheduler.error` retains it before joining
+finishes. The item remains accepted and durably queued. A lost cancellation
+acknowledgement instead leaves the local item unknown and exposes
+`SchedulerUnknown` through both paths. Joining does not retry these cancellations;
+check `scheduler.error` and the retained observations after joining, then inspect
+the queue and explicitly finish cancellation or reconcile uncertainty before
+handing it to a new host.
+
+An unresolved queued policy head can block the finite drain after an admission or
+retry acknowledgement is lost. The scheduler preserves ordering and the unknown
+fence, joins its workers and exposes the incomplete drain through `scheduler.error`.
+Accepted work behind that head remains durably queued. Check `scheduler.error`
+after joining; resolve the uncertainty before handing the queue to a new host.
+This differs from a temporary reservation by an active worker, which may finish
+and allow draining to continue.
+
+`wait=False` requests shutdown without joining; call `stop()` later to join. A
+later default stop preserves a cancellation fence. Stopping before `start()`
+creates no threads: default draining leaves accepted work queued for a future
+host. A stopped scheduler cannot restart. Callbacks cannot join or wait for
+unfinished work in their own scheduler.
+
+## Custom adapters and verification
+
+Custom queue adapters may implement the same normalized operations as
+`DurableQueueAdapter`: `enqueue(record)`, `ordered(now=..., aging_seconds=...)`,
+`claim(id, claimant=..., lease_seconds=..., now=..., lease_id=...)`,
+`complete`/`fail`/`mark_unknown(id, lease_id=..., evidence=...)`, `recover()`,
+`inspect(id)` or filtered `snapshot(status=...)`, `cancel(id)`, and
+`reconcile(id, outcome=..., evidence=...)`. Returned records carry matching `id`
+and `status`; claims also carry matching `lease.id`. A bridge may supply a separate
+`lease.token` for settlement. Custom adapters own persistence and atomicity;
+in-memory doubles establish no durability. Filtered snapshots must contain only
+well-formed matching-status records; failures during iteration preserve unknown.
+Admission readback additionally requires the original record fields and an empty
+`attempts` list; adapters without that evidence cannot clear an admission fence.
+
+From the combined checkout containing the durable queue prerequisite:
+
+```powershell
+python -B -m pytest tests/test_scheduler.py tests/test_durable_queue.py tests/test_queue_policy.py tests/test_execution.py tests/test_package.py -q -o pythonpath=src -p no:cacheprovider --basetemp C:/tmp/plaina-scheduler-tests
+node --test tests/browser/test_components.mjs
+```
+
+Tests use real temporary SQLite stores, file-writing callbacks, controlled thread
+interleavings and a child that exits after writing a report but before settlement.
+They cover reopen cancellation, unknown recovery, lost acknowledgements, fresh
+attempt tokens, concurrency and both admission bounds. Fault injection occurs
+after real queue commits. Other focused tests use an in-memory adapter to isolate
+lifecycle/readback failures. A cold subprocess verifies that import and workspace
+opening start no scheduler thread, process or network operation. Missing durable
+queue code fails the persistent checks rather than substituting a fake or skip.
+These checks do not establish remote exactly-once effects or power-loss behavior.
