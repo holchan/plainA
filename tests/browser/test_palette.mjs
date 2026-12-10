@@ -316,6 +316,46 @@ async function encloseInForm() {
     host.submits=0; form.addEventListener('submit', event=>{event.preventDefault();host.submits++;})`);
 }
 
+async function composition(type, selector = '#one input') {
+  await cdp.evaluate(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(
+    new CompositionEvent(${JSON.stringify(type)}, {bubbles:true,data:'text'}))`);
+}
+
+async function observePaletteKeys(consumeEscape = false) {
+  await cdp.evaluate(`(() => { host.keys=[];
+    const container=document.querySelector('#one');
+    if(host.observeKey) container.removeEventListener('keydown',host.observeKey);
+    host.observeKey=event=>{
+      host.keys.push({key:event.key,prevented:event.defaultPrevented,trusted:event.isTrusted,
+        composing:event.isComposing,keyCode:event.keyCode});
+      // Injected lifecycle events do not engage a native IME. Model the editor
+      // consuming Escape after observing palette propagation/cancellation, so
+      // Chromium's ordinary search-clear default does not replace the query.
+      if(${consumeEscape} && event.key==='Escape') event.preventDefault();
+    }; container.addEventListener('keydown',host.observeKey); })()`);
+}
+
+async function assertCompositionKeys() {
+  const before = await paletteState();
+  const query = await cdp.evaluate(`document.querySelector('#one input').value`);
+  await observePaletteKeys(true);
+  const codes = {ArrowUp:38,ArrowDown:40,Home:36,End:35,Escape:27,Enter:13};
+  for (const [value, code] of Object.entries(codes)) {
+    await key(value);
+    assert.deepEqual(await paletteState(), before, `Composition must preserve palette state for ${value}`);
+    assert.deepEqual(await cdp.evaluate(`({
+      query:document.querySelector('#one input').value,
+      focused:document.activeElement===document.querySelector('#one input'),
+      last:host.keys.at(-1), count:host.keys.length,
+    })`), {
+      query, focused:true,
+      last:{key:value,prevented:false,trusted:true,composing:false,keyCode:code},
+      count:Object.keys(codes).indexOf(value)+1,
+    }, 'Unflagged real keys must bubble without palette cancellation.');
+  }
+  await cdp.evaluate(`document.querySelector('#one').removeEventListener('keydown',host.observeKey)`);
+}
+
 test('search filters titles and port labels without changing state or selecting a node', async () => {
   await type('#one input[role="combobox"]', ' tExT ');
   assert.deepEqual(await cdp.evaluate(`({
@@ -515,6 +555,152 @@ test('injected AltGraph, composition and repeat flags respect the real browser e
     {key:'Enter',repeat:true,bubbles:true,cancelable:true}))`);
   assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(item=>item.id),original:host.calls[0]===definitions[2]})`),
     { ids:['transform'], original:true });
+});
+
+test('composition lifecycle leaves unflagged CDP keys to the editor until compositionend', async t => {
+  t.diagnostic('Composition lifecycle events are injected; subsequent CDP keys are real browser input. This is not native OS IME or hardware IME form conformance.');
+  t.diagnostic('A fixture editor consumes Escape after recording the uncancelled bubbling event, avoiding the non-IME search-clear default.');
+  await type('#one input', 'text');
+  await key('ArrowDown');
+  await key('ArrowDown');
+  assert.equal(await activeTitle(), 'Transform text');
+  for (const dismissed of [false, true]) {
+    if (dismissed) await key('Escape');
+    await composition('compositionstart');
+    await assertCompositionKeys();
+    await composition('compositionend');
+  }
+  await key('Home');
+  assert.equal(await activeTitle(), 'Read content');
+  await key('ArrowDown');
+  assert.equal(await activeTitle(), 'Transform text');
+  await key('Enter');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({
+    ids:host.calls.map(item=>item.id),original:host.calls[0]===definitions[2],
+    unchanged:JSON.stringify(definitions)===definitionBytes,
+  })`), {ids:['transform'],original:true,unchanged:true});
+});
+
+test('setState during composition uses the latest frozen catalogue only after composition ends', async () => {
+  await type('#one input', 'text');
+  await key('End');
+  await composition('compositionstart');
+  await cdp.evaluate(`window.replacement=deepFreeze({definitions:[definitions[3],definitions[0],definitions[1]],query:' tExT '});
+    window.replacementBytes=JSON.stringify(replacement); view.setState(replacement)`);
+  assert.deepEqual(await cdp.evaluate(`({
+    names:[...document.querySelectorAll('#one [role="option"] > span:first-child')].map(x=>x.textContent),
+    active:document.querySelector('#one input').getAttribute('aria-activedescendant'),
+  })`), {names:['Write result','Read content'],active:null});
+  await assertCompositionKeys();
+  await composition('compositionend');
+  await key('End');
+  assert.equal(await activeTitle(), 'Read content');
+  await key('Enter');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({
+    ids:host.calls.map(item=>item.id),original:host.calls[0]===replacement.definitions[2],
+    unchanged:JSON.stringify(replacement)===replacementBytes&&JSON.stringify(definitions)===definitionBytes,
+  })`), {ids:['source'],original:true,unchanged:true});
+});
+
+test('empty and unmatched results retain the composition lifecycle across catalogue updates', async () => {
+  await click('#one input');
+  await composition('compositionstart');
+  for (const [catalogue, query, status] of [
+    ['[]', '', 'No node definitions are available.'],
+    ['definitions', 'no matching node', 'No nodes match your search.'],
+  ]) {
+    await cdp.evaluate(`view.setState({definitions:${catalogue},query:${JSON.stringify(query)}})`);
+    assert.equal(await cdp.evaluate(`document.querySelector('#one [role="status"]').textContent`), status);
+    await assertCompositionKeys();
+  }
+  await cdp.evaluate(`view.setState({definitions,query:'subject'})`);
+  await assertCompositionKeys();
+  await composition('compositionend');
+  await key('ArrowDown');
+  assert.equal(await activeTitle(), 'Compose message');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(item=>item.id),original:host.calls[0]===definitions[0]})`),
+    {ids:['compose'],original:true});
+});
+
+test('focus departure clears composition without an end event and does not suppress another mount', async () => {
+  await type('#one input', 'text');
+  await composition('compositionstart');
+  await key('ArrowDown');
+  assert.equal(await activeTitle(), undefined);
+  await key('Tab');
+  assert.equal(await cdp.evaluate(`document.activeElement===document.querySelector('#two input')`), true);
+  await key('ArrowDown');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({
+    calls:host.calls.length,other:host.otherCalls.map(item=>item.id),original:host.otherCalls[0]===otherDefinitions[0],
+  })`), {calls:0,other:['asset-store'],original:true});
+  await click('#one input');
+  await key('End');
+  assert.equal(await activeTitle(), 'Write result');
+  await key('Enter');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(item=>item.id),original:host.calls[0]===definitions[3]})`),
+    {ids:['publish'],original:true});
+});
+
+test('a late compositionend from one mount cannot release another composing input', async () => {
+  await type('#one input', 'text');
+  await composition('compositionstart');
+  await type('#two input', 'asset');
+  await composition('compositionstart', '#two input');
+  await composition('compositionend');
+  await cdp.evaluate(`host.otherKeys=[];
+    document.querySelector('#two').addEventListener('keydown',event=>host.otherKeys.push({
+      key:event.key,prevented:event.defaultPrevented,composing:event.isComposing,
+    }))`);
+  await key('End');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({
+    active:document.querySelector('#two input').getAttribute('aria-activedescendant'),
+    hidden:document.querySelector('#two [role="listbox"]').hidden,
+    focused:document.activeElement===document.querySelector('#two input'),
+    query:document.querySelector('#two input').value,
+    calls:host.otherCalls.length,keys:host.otherKeys,
+  })`), {active:null,hidden:false,focused:true,query:'asset',calls:0,keys:[
+    {key:'End',prevented:false,composing:false},{key:'Enter',prevented:false,composing:false},
+  ]});
+  await composition('compositionend', '#two input');
+  await key('Home');
+  await key('Enter');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({
+    calls:host.calls.length,other:host.otherCalls.map(item=>item.id),original:host.otherCalls[0]===otherDefinitions[0],
+  })`), {calls:0,other:['asset-store'],original:true});
+});
+
+test('pointer selection remains explicit during composition and destroy releases retained input DOM', async () => {
+  await type('#one input', 'text');
+  await composition('compositionstart');
+  await click('#one [role="option"] > span');
+  assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(item=>item.id),original:host.calls[0]===definitions[1]})`),
+    {ids:['source'],original:true});
+  await cdp.evaluate(`view.setState({definitions,query:'text'})`);
+  await composition('compositionstart');
+  await cdp.evaluate(`window.retainedInput=document.querySelector('#one input');
+    window.retainedOption=document.querySelector('#one [role="option"]');
+    view.destroy(); document.querySelector('#one').append(retainedInput); retainedInput.focus()`);
+  await observePaletteKeys();
+  await composition('compositionend');
+  await key('ArrowDown');
+  await key('Enter');
+  await cdp.evaluate(`retainedOption.click(); view.destroy()`);
+  assert.deepEqual(await cdp.evaluate(`({
+    keys:host.keys.map(event=>({key:event.key,prevented:event.prevented})),
+    ids:host.calls.map(item=>item.id),unchanged:JSON.stringify(definitions)===definitionBytes,
+    palette:document.querySelector('#one .plaina-node-palette'),
+  })`), {keys:[{key:'ArrowDown',prevented:false},{key:'Enter',prevented:false}],ids:['source'],unchanged:true,palette:null});
+  await click('#two input');
+  await key('ArrowDown');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate('host.otherCalls.map(item=>item.id)'), ['asset-store']);
 });
 
 test('hostile definition and port labels remain literal text', async () => {
