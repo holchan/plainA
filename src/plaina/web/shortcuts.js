@@ -41,6 +41,7 @@ export function bindShortcuts({ container, commands = {} }) {
     handlers[name] = commands[name];
   }
   let composing = false;
+  let focusCheck;
 
   function keydown(event) {
     if (!container.isConnected || event.defaultPrevented || composing
@@ -55,20 +56,47 @@ export function bindShortcuts({ container, commands = {} }) {
     if (!event.repeat) handler(event);
   }
 
-  const startComposition = () => { composing = true; };
-  const endComposition = () => { composing = false; };
+  function ownsFocus(target) {
+    // Follow shadow hosts as well as light-DOM parents.
+    for (let node = target; node; node = node.parentNode || node.host) {
+      if (node === container) return true;
+    }
+    return false;
+  }
+
+  const startComposition = () => {
+    clearTimeout(focusCheck);
+    composing = true;
+  };
+  const endComposition = () => {
+    clearTimeout(focusCheck);
+    composing = false;
+  };
+  function focusout(event) {
+    if (!composing) return;
+    clearTimeout(focusCheck);
+    if (event.relatedTarget) {
+      if (!ownsFocus(event.relatedTarget)) endComposition();
+    } else {
+      // During focusout activeElement may still be body. Check after the full
+      // transition, in the container's own root to account for retargeting.
+      focusCheck = setTimeout(() => {
+        if (!ownsFocus(container.getRootNode().activeElement)) endComposition();
+      }, 0);
+    }
+  }
   container.addEventListener('keydown', keydown);
   container.addEventListener('compositionstart', startComposition);
   container.addEventListener('compositionend', endComposition);
-  container.addEventListener('focusout', endComposition);
+  container.addEventListener('focusout', focusout);
 
   return {
     destroy() {
       container.removeEventListener('keydown', keydown);
       container.removeEventListener('compositionstart', startComposition);
       container.removeEventListener('compositionend', endComposition);
-      container.removeEventListener('focusout', endComposition);
-      composing = false;
+      container.removeEventListener('focusout', focusout);
+      endComposition();
     },
   };
 }

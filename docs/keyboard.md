@@ -97,8 +97,17 @@ cancel their keys. Normal buttons and other noneditable workspace controls can
 use the shortcuts.
 
 Composition lifecycle events, `isComposing` and the legacy IME key code 229 inhibit
-commands. Ending composition or moving focus clears the lifecycle guard. The
-host must not remap text changes, previews, autosave or restoration to Run.
+commands without canceling their defaults or propagation. Moving focus between
+controls inside the bound container preserves the lifecycle guard, including
+transfers into and out of open shadow roots. Composition ends on `compositionend`
+or confirmed focus departure from the entire container. If a focusout has no
+destination (`relatedTarget` is null), the binding checks actual focus in a
+deferred task after the transition; an internal destination keeps the guard.
+Leaving and returning restores eligible shortcuts even if `compositionend` was
+missed, without rebinding. Composition state belongs to each binding independently;
+destroy also clears it and cancels any pending focus check. Focus changes and
+recovery invoke no command. The host must not remap text changes, previews,
+autosave or restoration to Run.
 
 Handlers own state validation, current selection, history policy, admission,
 durability and visible error reporting. Dispatch is an attempted command, not
@@ -128,7 +137,13 @@ paths, role changes and retained editor key handling across two mounts; these
 are interaction checks, not native text-editing or assistive-technology
 conformance claims. Composition lifecycle and legacy/per-event IME flags are
 injected into the real browser; these checks do not establish hardware IME
-conformance.
+conformance. Nonediting controls exercise real focus transfers in light DOM and
+open shadow roots while composition is injected, including real null-destination
+focusouts. The checks independently observe callback counts, focused elements,
+keydown cancellation, native button activation, form submissions and browser
+network requests. Internal navigation and lifecycle recovery issue no host
+command or network request; a later deliberate eligible Run invokes only the
+supplied fixture handler once, without proving backend completion.
 Command handlers are injected fixture boundaries. Application mounting,
 selection/history/search integration, actual runtime acceptance, operating-system
 shortcut delivery, closed shadow editors and assistive technology require
