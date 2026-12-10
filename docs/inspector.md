@@ -18,8 +18,10 @@ choose **Reset draft** to restore the latest accepted values without a callback.
 Editing is a local draft. **Apply changes** emits one valid node proposal through
 `onChange`; it does not execute the node or establish that anything was saved.
 The caller accepts the proposal and supplies the resulting state with `setState`.
-A thrown synchronous callback error retains the draft and shows a retry message.
-Retry **Apply changes** to propose the retained draft again, or choose **Reset
+A thrown synchronous callback error retains the draft and shows a sanitized retry
+message if the callback has not supplied valid state or destroyed the inspector.
+After checking the host's outcome, use **Apply changes** to propose the retained
+draft again, or choose **Reset
 draft** to discard both editors' unsent changes and clear errors and proposal
 status. Reset restores the latest accepted label and inputs, even after invalid
 JSON or a failed Apply. It emits no callback and does not save or execute work.
@@ -82,6 +84,20 @@ accepted state. If Apply synchronously calls `setState` to echo or override a
 proposal, reset uses that resulting state. Later proposals retain the latest host
 metadata. Invalid `setState` calls leave accepted state and drafts intact.
 
+The synchronous `onChange` callback may call `setState` or `destroy` before
+returning or throwing. Every valid `setState` establishes current authority,
+including an unchanged same-ID notification that preserves unsent drafts. If the
+callback then throws, that accepted state, rendering and status take precedence:
+Apply does not write a stale retry banner or restore its old proposal. Invalid
+`setState` does not establish authority, so an otherwise failed callback retains
+the ordinary retry message. Callback argument mutation alone never accepts state.
+After `destroy`, neither callback return path changes the retained DOM or drafts.
+
+A thrown callback does not prove that the host refused or rolled back its work.
+The host may already have saved or otherwise acted before throwing; check or
+reconcile that outcome before a deliberate retry. The inspector does not retry
+automatically or interpret a callback return value as an acknowledgement.
+
 Switching IDs replaces both drafts. Clearing selection hides the controls, clears
 drafts and shows “Select a node to edit its properties.” There is no per-node draft
 cache; the host must protect unsent drafts before switching selection or teardown
@@ -115,7 +131,8 @@ directory to exercise installed assets; missing files fail without source fallba
 Checks cover valid proposals, invalid JSON, duplicate decoded names and overflowing
 numbers, synchronous validation stalls on escape-heavy unfinished strings, caller
 immutability, unchanged and echoed update stability, changed selection and empty
-selection, reset after invalid edits, host updates and callback failure, literal
-malicious text, separate instances and detached-control teardown. Host selection
+selection, reset after invalid edits, reentrant accepted updates followed by
+callback failure, invalid reentrant state, literal malicious text, separate
+instances and mutation-free callback teardown with reattached controls. Host selection
 wiring, durable workspace writes, definition validation,
 assistive technology and IME interaction need application-level verification.
