@@ -57,6 +57,7 @@ export function createTextView({ document = globalThis.document, readDraft, edit
   const toolbar = node(document, 'div', undefined, 'plaina-view-toolbar');
   const play = button(document, 'Play');
   const options = button(document, '▾');
+  const retry = button(document, 'Retry draft edit');
   options.setAttribute('aria-label', 'Play options');
   options.setAttribute('aria-expanded', 'false');
   const menu = node(document, 'div', undefined, 'plaina-view-options');
@@ -65,7 +66,7 @@ export function createTextView({ document = globalThis.document, readDraft, edit
   menu.hidden = true;
   const status = node(document, 'p', '');
   status.setAttribute('role', 'status');
-  toolbar.append(play, options);
+  toolbar.append(play, options, retry);
   root.append(fieldLabel, previewDetails, toolbar, menu, status);
   const events = new (document.defaultView.AbortController)();
   const listen = (element, name, handler) => element.addEventListener(name, handler, { signal: events.signal });
@@ -128,6 +129,8 @@ export function createTextView({ document = globalThis.document, readDraft, edit
 
   function updateButtons() {
     const blocked = Boolean(pending || uncertain || dirty || composing);
+    retry.hidden = !dirty;
+    retry.disabled = !dirty || composing;
     const selected = choices.find(action => action.id === selectedId);
     play.disabled = blocked || !selected?.supported;
     play.textContent = selected ? `Play: ${selected.label}` : 'Play';
@@ -254,21 +257,32 @@ export function createTextView({ document = globalThis.document, readDraft, edit
     updateButtons();
   }
 
-  listen(editor, 'input', () => {
+  function editBuffer(retrying = false) {
     previewText.data = editor.value;
+    // A synchronous host notification may refresh displayedDraft during editDraft.
+    const previousRevision = displayedDraft?.revision;
     try {
       editDraft(editor.value);
-      displayedDraft = snapshot();
+      const draft = snapshot();
+      if (draft.text !== editor.value || draft.revision === previousRevision) {
+        throw new TypeError('Host did not adopt the edited text with a fresh revision.');
+      }
+      displayedDraft = draft;
       displayedText = editor.value;
       dirty = false;
-      draftStatus = '';
-      if (!pending && !uncertain) submissionStatus = '';
+      draftStatus = retrying ? 'Draft edit recovered.' : '';
+      if (!retrying && !pending && !uncertain) submissionStatus = '';
     } catch {
       dirty = true;
-      draftStatus = 'Draft edit failed. Text remains here; retry editing before sending.';
+      draftStatus = 'Draft edit failed. Text remains here; use Retry draft edit or retry editing before sending.';
     }
     renderStatus();
     updateButtons();
+  }
+  listen(editor, 'input', () => editBuffer());
+  listen(retry, 'click', () => {
+    if (disposed || !dirty || composing) return;
+    editBuffer(true);
   });
   listen(editor, 'compositionstart', () => { composing = true; updateButtons(); });
   listen(editor, 'compositionend', () => { composing = false; updateButtons(); });
