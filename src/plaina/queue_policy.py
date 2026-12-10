@@ -168,7 +168,9 @@ def release(planned_ids: Iterable[str], claim: Callable[[tuple[str, ...]], dict]
 
 
 def _json_exact(value):
-    if type(value) is dict and set(value) == {"numerator", "denominator"}:
+    if isinstance(value, dict):
+        if type(value) is not dict or set(value) != {"numerator", "denominator"}:
+            raise ValueError("Rational objects must be built-in dicts with exactly numerator and denominator")
         numerator, denominator = value["numerator"], value["denominator"]
         if type(numerator) is not int or type(denominator) is not int or denominator <= 0:
             raise ValueError("Rational components must be integers with a positive denominator")
@@ -180,11 +182,23 @@ def execute(context, inputs):
     """Pure leaf ABI: one JSON request Observation produces a JSON plan."""
     observation = inputs["request"]
     request = observation["value"]["value"]
+    if type(request) is not dict or set(request) != {
+            "items", "now", "aging_seconds", "max_items", "action", "batch_size"}:
+        raise ValueError("Request must be a built-in dict with exactly items, now, aging_seconds, "
+                         "max_items, action and batch_size")
+    if type(request["items"]) is not list:
+        raise ValueError("items must be a built-in list")
     policy = Policy(_json_exact(request["aging_seconds"]), request["max_items"])
     rows = _bounded(request["items"], policy.max_items)
-    items = [Item(row["id"], _json_exact(row["priority"]), _json_exact(row["queued_at"]),
-                  row["sequence"], row["eligible"]) for row in rows]
-    ids = order(items, _json_exact(request["now"]), policy)
+    for row in rows:
+        if type(row) is not dict or set(row) != {"id", "priority", "queued_at", "sequence", "eligible"}:
+            raise ValueError("Each item must be a built-in dict with exactly id, priority, queued_at, "
+                             "sequence and eligible")
+    now = _json_exact(request["now"])
+    projections = [(row["id"], _json_exact(row["priority"]), _json_exact(row["queued_at"]),
+                    row["sequence"], row["eligible"]) for row in rows]
+    items = [Item(*values) for values in projections]
+    ids = order(items, now, policy)
     result = plan(request["action"], ids, request["batch_size"])
     return {"plan": {"value": {"kind": "json", "value": list(result)},
                      "sources": deepcopy(observation["sources"])}}

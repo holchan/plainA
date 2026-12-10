@@ -137,12 +137,31 @@ Only an explicit `execution.submit` targeting `run` retains an execution, its
 resolved request Observation, captured code/topology and plan output. Publication,
 placement, connection and evaluation create no executions or claims.
 `execute(context, inputs)` uses the leaf ABI and never accesses context.
-The input is an Observation whose JSON value contains `items`, `now`,
-`aging_seconds`, `max_items`, `action` and `batch_size`. Each item explicitly
-contains `id`, `priority`, `queued_at`, `sequence` and `eligible`.
-JSON rationals use `{"numerator": 1, "denominator": 3}` with integer components
-and a positive denominator. Integers remain plain JSON integers. The output
-preserves detached input source observations.
+The input is an Observation whose JSON value must be a built-in `dict` containing
+exactly `items`, `now`, `aging_seconds`, `max_items`, `action` and `batch_size`.
+`items` must be a built-in `list`. Every row must be a built-in `dict` containing
+exactly `id`, `priority`, `queued_at`, `sequence` and `eligible`. Missing or extra
+fields, other containers and container subclasses are refused without coercion.
+JSON rationals use a built-in `dict` with exactly `numerator` and `denominator`,
+such as `{"numerator": 1, "denominator": 3}`. Both components must be built-in
+integers (not booleans), and the denominator must be positive. Integers remain
+plain JSON integers. Item and policy semantics are the same as the library API:
+nonempty string IDs, exact numbers, nonnegative clocks and integer sequences,
+boolean eligibility and bounded counts. Validation covers every row within
+`max_items`, including ineligible rows and rows beyond a `next` or `batch`
+selection, before ordering. The output preserves detached input source observations.
+
+A genuine `items=[]` request or a valid list with every row ineligible produces
+the successful literal JSON plan `[]` for `next`, `batch` and `drain`. In contrast,
+`items={}`, `items=""`, `items=null` and scalar items are malformed requests and
+produce no plan. Structural refusals raise `ValueError` with fixed corrective
+messages that never echo supplied field names or values.
+
+This is an explicit compatibility tightening of structural validation: documents
+with ignored extra fields or non-list empty containers must now be corrected.
+Valid requests, declaration port schemas, ordering, retained declarations and
+historical saved plans keep their existing contracts. The direct Python
+`order`, `plan` and `release` APIs still accept their documented iterables.
 
 The caller supplies the actual `Code` binding: a retained source capture ref,
 its byte SHA256 and the installed wheel artifact SHA256. The factory selects
@@ -222,18 +241,26 @@ the decoder's generic JSON output to the planner's object envelope. Current
 evaluation observes that binding immediately; an explicit later occurrence saves
 the new request and its source observations. The earlier execution's request,
 plan, source binding and receipt remain unchanged after edits and reopening.
+This correction also works after a failed planning occurrence: the failed record
+retains its supplied consumed request and null outputs, while the fresh command
+can save a successful nonempty plan. Replaying either accepted command ID returns
+its original receipt without reevaluation, another occurrence, claims or sink
+effects; it does not retry or replace a failed occurrence. Failed evidence and
+corrected saved outputs remain readable after closing and reopening the workspace.
 
 A saved plan is historical selection evidence. It is not queue admission, a
 claim, a lease or permission to dispatch or retry an unknown release. Recheck the
 raw queue's current conditions at the actual claim boundary. Reading or replaying
 a planning command never releases its saved IDs.
 
-Duplicate IDs (including ineligible items), future enqueue times, invalid rational
-denominators and exceeded item/selection bounds fail visibly. A failed execution
-has an error and no plan output; an accepted submission receipt alone is not a
-successful plan. Correct the input and submit a distinct occurrence. There is no
-automatic retry or success-shaped empty fallback; an empty eligible snapshot is
-a valid empty plan.
+Malformed structure, duplicate IDs (including ineligible items), future enqueue
+times, invalid rational denominators and exceeded item/selection bounds fail
+visibly. Current evaluation reports `invalid_result` without creating an execution
+or changing persisted rows. An otherwise admissible explicit submission may be
+locally accepted, then record status `failed`, error code `interrupted`, null
+outputs and dispatch `not_dispatched`. Its accepted receipt is not planning
+success. Correct the input and submit a distinct occurrence. There is no automatic
+retry or success-shaped empty fallback.
 
 The planner declaration does not install a release graph. Connect the plan to
 the raw queue's explicit local-commit claim leaf to perform claims through nodes.
@@ -255,6 +282,7 @@ python -B -m pytest tests/test_queue_policy.py -q -p no:cacheprovider
 The tests use independent literal ordering expectations, bounded iterators, an
 injected claim port and a real temporary FileStore/Runtime. They cover explicit
 capture, ordinary JSON consumption without submission, unchanged scratch effects,
+malformed request refusal with independent SQLite/effect readback, failed and
 corrected requests, reopen/replay, retained value-only declarations and source
 digest refusal, as well as adjacent priorities above float precision, exact
 age boundaries, rational scores, deterministic ties, invalid clocks, eligibility,
