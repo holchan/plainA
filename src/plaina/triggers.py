@@ -14,7 +14,7 @@ from itertools import islice
 import json
 
 from plaina import events
-from plaina.api import decode, encode
+from plaina.api import ApiError, decode, detached, encode, validate_record, validate_schema
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
 
@@ -420,5 +420,133 @@ def selected_event(trigger_id: str, selector: dict, *, scope: str = "default") -
     return SelectedEvent(trigger_id, selector, scope)
 
 
+def trigger_definition(code):
+    """Declare a pure planner leaf backed by retained source and artifact pins."""
+    code = detached(code)
+    code["entrypoint"] = "execute_plan"
+    validate_record("Code", code, "invalid_declaration")
+    json_type = {"type": "object", "required": ["kind", "value"],
+                 "additionalProperties": False,
+                 "properties": {"kind": {"const": "json"}, "value": {}}}
+    request_type = detached(json_type)
+    request_type["properties"]["value"] = {"type": "object"}
+    return {
+        "ports": [
+            {"id": "run", "direction": "in", "mode": "action",
+             "cardinality": "one", "type": {"type": "null"}},
+            {"id": "request", "direction": "in", "mode": "value",
+             "cardinality": "one", "type": request_type},
+            {"id": "value", "direction": "out", "mode": "value",
+             "cardinality": "one", "type": json_type}],
+        "defaults": {}, "execution": {"behavior": "pure", "effects": []},
+        "state": {"schema": {"type": "object", "additionalProperties": False},
+                  "initial": {}},
+        "implementation": {"kind": "python", "code": code}}
+
+
+def _request_time(value, name, *, positive=False):
+    if type(value) is dict and value.keys() == {"numerator", "denominator"}:
+        numerator, denominator = value["numerator"], value["denominator"]
+        if type(numerator) is not int or type(denominator) is not int or denominator <= 0:
+            raise ValueError("invalid rational time")
+        value = Fraction(numerator, denominator)
+    return _number(value, name, positive=positive)
+
+
+def _plan_request(request):
+    """Validate all supplied inputs before entering the existing planner once."""
+    if type(request) is not dict or request.keys() != {
+            "triggers", "now", "event_batch", "state", "manual_requests", "max_occurrences"}:
+        raise ValueError("invalid request fields")
+    rows = request["triggers"]
+    if type(rows) is not list or len(rows) > MAX_TRIGGERS:
+        raise ValueError("invalid trigger definitions")
+    triggers = []
+    for row in rows:
+        if type(row) is not dict:
+            raise ValueError("invalid trigger definition")
+        kind = row.get("kind")
+        fields = {"kind", "id", "scope"}
+        if kind == "interval":
+            fields |= {"every", "start", "missed"}
+        elif kind == "event":
+            fields |= {"selector"}
+        elif kind != "manual":
+            raise ValueError("invalid trigger kind")
+        if row.keys() != fields:
+            raise ValueError("invalid trigger fields")
+        if kind == "manual":
+            trigger = Manual(row["id"], row["scope"])
+        elif kind == "interval":
+            trigger = Interval(row["id"], _request_time(row["every"], "every", positive=True),
+                               _request_time(row["start"], "start"), row["missed"], row["scope"])
+        else:
+            trigger = SelectedEvent(row["id"], row["selector"], row["scope"])
+        triggers.append(trigger)
+    keys = [(trigger.scope, trigger.id) for trigger in triggers]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate scoped trigger ID")
+    now = _request_time(request["now"], "now")
+    checkpoint = decode_state(encode_json(request["state"], limits=_STATE_LIMITS))
+    encode_state(checkpoint)
+    events.select(request["event_batch"], {
+        "refs": [{"workspace": "trigger-validation", "object": "trigger-validation"}],
+        "kinds": ["trigger-validation"]})
+    requests = request["manual_requests"]
+    if type(requests) is not list or len(requests) > MAX_CLAIMS:
+        raise ValueError("invalid manual requests")
+    for row in requests:
+        if type(row) is not list or len(row) != 3:
+            raise ValueError("invalid manual request")
+        for value in row:
+            _text(value, "manual request identity")
+    bound = request["max_occurrences"]
+    if type(bound) is not int or not 1 <= bound <= MAX_CLAIMS:
+        raise ValueError("invalid occurrence bound")
+    return due(triggers, now, request["event_batch"], checkpoint,
+               manual_requests=requests, max_occurrences=bound)
+
+
+def execute_plan(context, inputs):
+    """Observe a detached JSON request; return proposals without claiming them."""
+    try:
+        if type(inputs) is not dict or inputs.keys() != {"request"}:
+            raise ValueError("invalid planner inputs")
+        observation = inputs["request"]
+        validate_record("Observation", observation, "invalid_selection")
+        envelope = observation["value"]
+        validate_schema({"type": "object", "required": ["kind", "value"],
+                         "additionalProperties": False,
+                         "properties": {"kind": {"const": "json"},
+                                        "value": {"type": "object"}}},
+                        envelope, "invalid_selection")
+        request = decode_json(encode_json(envelope["value"]))
+        plan = _plan_request(request)
+        occurrences = []
+        for item in plan.occurrences:
+            scheduled = item.scheduled_at
+            occurrences.append({
+                "id": item.id, "scope": item.scope, "trigger_id": item.trigger_id,
+                "kind": item.kind, "cause": item.cause,
+                "scheduled_at": None if scheduled is None else {
+                    "numerator": scheduled.numerator, "denominator": scheduled.denominator},
+                "interval_slot": item.interval_slot, "event": item.event})
+        result = {"occurrences": occurrences,
+                  "skipped_through": [list(row) for row in plan.skipped_through]}
+        # Refuse the whole result on codec overflow; Runtime also bounds the
+        # resulting observations, source evidence and cumulative evaluation.
+        encode_json(result)
+    except SerializationError as error:
+        category = "size_limit" if error.code in {
+            "byte_limit", "depth_limit", "value_limit", "number_limit"} else "invalid_selection"
+        raise ApiError(category, "Trigger plan rejected: " + error.code) from None
+    except ApiError:
+        raise
+    except ValueError:
+        raise ApiError("invalid_selection", "Trigger plan request is invalid") from None
+    return {"value": {"kind": "json", "value": result}}
+
+
 __all__ = ["Interval", "Manual", "Occurrence", "Plan", "SelectedEvent", "State",
-           "claim", "decode_state", "due", "encode_state", "interval", "manual", "selected_event"]
+           "claim", "decode_state", "due", "encode_state", "execute_plan", "interval", "manual",
+           "selected_event", "trigger_definition"]
