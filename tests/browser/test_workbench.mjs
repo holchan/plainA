@@ -141,11 +141,15 @@ export function mountTabs(options) {
     for(const tab of state.tabs) {
       root.append(button(tab.title,()=>publish({...state,activeId:tab.id})));
       const close=button('Close '+tab.title,()=> {
-        closed.push(clone(tab)); const tabs=state.tabs.filter(item=>item.id!==tab.id);
-        publish({tabs,activeId:state.activeId===tab.id?(tabs[0]?.id||null):state.activeId});
+        closed.push({tab:clone(tab),index:state.tabs.indexOf(tab)}); const tabs=state.tabs.filter(item=>item.id!==tab.id);
+        publish({...state,tabs,activeId:state.activeId===tab.id?(tabs[0]?.id||null):state.activeId});
       }); close.setAttribute('aria-label','Close '+tab.title); root.append(close);
     }
-    root.append(button('Reopen closed tab',()=> {const tab=closed.pop(); if(tab)publish({tabs:[...state.tabs,tab],activeId:tab.id});}));
+    root.append(button('Reopen closed tab',()=> {
+      const entry=closed.pop(); if(!entry)return;
+      const tabs=[...state.tabs]; tabs.splice(Math.min(entry.index,tabs.length),0,entry.tab);
+      publish({...state,tabs,activeId:entry.tab.id});
+    }));
   });
 }
 export function mountPalette(options) {
@@ -258,9 +262,191 @@ async function key(key, modifiers=0) {
 async function replace(selector,text) {
   await click(selector); await key('a',process.platform==='darwin'?4:2); await cdp.call('Input.insertText',{text});
 }
+async function eventTypes(expression) {
+  const {result}=await cdp.call('Runtime.evaluate',{expression});
+  try {
+    const {listeners}=await cdp.call('DOMDebugger.getEventListeners',{objectId:result.objectId});
+    return listeners.map(listener=>listener.type);
+  } finally {await cdp.call('Runtime.releaseObject',{objectId:result.objectId});}
+}
 async function settle(name, result) {await cdp.evaluate(`receipts[${JSON.stringify(name)}].resolve(${JSON.stringify(result)})`);}
 const status = () => cdp.evaluate(`document.querySelector('.wb-status').textContent`);
+const titleField = '.wb-toolbar label input[type="text"]';
+const noCalls = {load:[],save:[],run:[],reconcile:[]};
 async function addText() { await replace('.wb-palette input', 'Text'); await key('Enter'); }
+
+test(`${mode}: explicit rename changes only the active title and preserves drafts and closed history`, async () => {
+  await cdp.evaluate(`window.rich=api.createExampleState(); rich.metadata={owner:'workspace'};
+    rich.tabs.metadata={order:'authored'}; rich.tabs.tabs[0].metadata={colour:'blue'};
+    rich.pages[0].metadata={folder:'drafts'}; rich.pages[0].graph.metadata={description:'Retain graph metadata'};
+    rich.pages[0].graph.nodes[0].metadata={source:'authored'}; rich.pages[0].graph.edges[0].metadata={route:2};
+    for(const [id,title] of [['plans','Plans'],['archive','Archive']]) {
+      rich.pages.push({...structuredClone(rich.pages[0]),id}); rich.tabs.tabs.push({id,title,metadata:{owner:id}});
+    }
+    view.setState(rich);`);
+  await click('.wb-tabs [aria-label="Close Archive"]');
+  const before=await cdp.evaluate('view.getState()');
+  await replace('.wb-inspector [name=label]','Unsent inspector label');
+  await replace('.wb-inspector [name=inputs]','{"unfinished":');
+  const hostile='  Δοκιμή 日本語 🧭 <img src=x onerror="window.titleInjected=true">  ';
+  await replace(titleField,hostile);
+  assert.deepEqual(await cdp.evaluate('view.getState()'),before,'Typing is only a draft');
+  assert.deepEqual(await cdp.evaluate('calls'),noCalls);
+  await button('Rename graph');
+  const expected=structuredClone(before); expected.tabs.tabs[0].title=hostile;
+  assert.deepEqual(await cdp.evaluate('view.getState()'),expected,'The title is the only accepted change');
+  assert.deepEqual(await cdp.evaluate(`[
+    [...document.querySelectorAll('.wb-tabs button')].some(node=>node.textContent===${JSON.stringify(hostile)}),
+    [...document.querySelectorAll('.wb-tabs button')].some(node=>node.getAttribute('aria-label')===${JSON.stringify('Close '+hostile)}),
+    document.querySelector('.wb-inspector [name=label]').value,
+    document.querySelector('.wb-inspector [name=inputs]').value,
+    document.querySelectorAll('img').length,Boolean(window.titleInjected)]`),
+    [true,true,'Unsent inspector label','{"unfinished":',0,false]);
+  assert.deepEqual(await cdp.evaluate('calls'),noCalls);
+  await button('Reopen closed tab','.wb-tabs');
+  const reopened=structuredClone(expected);
+  reopened.tabs.tabs.push({id:'archive',title:'Archive',metadata:{owner:'archive'}}); reopened.tabs.activeId='archive';
+  assert.deepEqual(await cdp.evaluate('view.getState()'),reopened,'Rename keeps pre-existing close history');
+  await button(hostile.trim(),'.wb-tabs');
+  await click(`.wb-tabs [aria-label=${JSON.stringify('Close '+hostile)}]`);
+  await button('Reopen closed tab','.wb-tabs');
+  reopened.tabs.activeId='notes';
+  assert.deepEqual(await cdp.evaluate('view.getState()'),reopened,'Close/reopen retains the renamed title and original tab order');
+});
+
+test(`${mode}: blank title recovery, keyboard activation and graph switching retain the right title`, async () => {
+  const before=await cdp.evaluate('view.getState()');
+  assert.deepEqual(await cdp.evaluate(`(()=>{const field=document.querySelector(${JSON.stringify(titleField)});
+    const rename=[...document.querySelectorAll('.wb-toolbar button')].find(node=>node.textContent==='Rename graph');
+    return [field.labels[0].textContent.trim(),field.value,rename.type];})()`),['Graph title','Notes graph','button']);
+  for(const blank of ['', '   \u2003  ']) {
+    await replace(titleField,blank);
+    await key('Tab');
+    assert.equal(await cdp.evaluate('document.activeElement.textContent'),'Rename graph');
+    await key('Enter');
+    assert.deepEqual(await cdp.evaluate('view.getState()'),before);
+    assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(titleField)}).value`),blank);
+    assert.match(await cdp.evaluate('document.querySelector(".wb-title-error").textContent'),/Enter.*non-whitespace.*Rename graph/);
+    assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(titleField)}).getAttribute('aria-invalid')`),'true');
+  }
+  await replace(titleField,'  Keyboard title Ω  '); await key('Tab'); await key('Enter');
+  const expected=structuredClone(before); expected.tabs.tabs[0].title='  Keyboard title Ω  ';
+  assert.deepEqual(await cdp.evaluate('view.getState()'),expected);
+  assert.equal(await cdp.evaluate('document.querySelector(".wb-title-error").hidden'),true);
+  await button('New graph');
+  assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(titleField)}).value`),'Untitled graph');
+  await replace(titleField,'Draft for the new graph');
+  await button('Keyboard title Ω','.wb-tabs');
+  assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(titleField)}).value`),'  Keyboard title Ω  ');
+  const switched=await cdp.evaluate('view.getState()');
+  await button('Rename graph');
+  assert.deepEqual(await cdp.evaluate('view.getState()'),switched);
+  await click('.wb-tabs [aria-label="Close   Keyboard title Ω  "]');
+  await click('.wb-tabs [aria-label="Close Untitled graph"]');
+  assert.deepEqual(await cdp.evaluate(`[document.querySelector(${JSON.stringify(titleField)}).disabled,
+    [...document.querySelectorAll('.wb-toolbar button')].find(node=>node.textContent==='Rename graph').disabled]`),[true,true]);
+  const empty=await cdp.evaluate('view.getState()'); await button('Rename graph');
+  assert.deepEqual(await cdp.evaluate('view.getState()'),empty);
+  assert.deepEqual(await cdp.evaluate('calls'),noCalls);
+});
+
+test(`${mode}: rename participates in Save and Load revision checks while same-title activation is a no-op`, async () => {
+  await button('Save');
+  await button('Rename graph');
+  assert.match(await status(),/save pending/,'Same title leaves status unchanged');
+  await settle('save',{status:'saved'});
+  assert.equal(await status(),'Saved workspace.','Same title does not advance the revision');
+  const before=await cdp.evaluate('view.getState()');
+  await button('Save');
+  await replace(titleField,'Newer than Save'); await button('Rename graph');
+  assert.deepEqual(await cdp.evaluate('calls.save'),[before,before]);
+  await settle('save',{status:'saved'});
+  assert.match(await status(),/newer local changes remain unsaved/);
+  const afterSave=structuredClone(before); afterSave.tabs.tabs[0].title='Newer than Save';
+  assert.deepEqual(await cdp.evaluate('view.getState()'),afterSave);
+  await button('Load');
+  await replace(titleField,'Newer than Load'); await button('Rename graph');
+  await settle('load',before);
+  assert.match(await status(),/Load not applied/);
+  const afterLoad=structuredClone(before); afterLoad.tabs.tabs[0].title='Newer than Load';
+  assert.deepEqual(await cdp.evaluate('view.getState()'),afterLoad);
+  assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(titleField)}).value`),'Newer than Load');
+  await button('Save');
+  assert.deepEqual(await cdp.evaluate('calls.save.at(-1)'),afterLoad);
+  await settle('save',{status:'saved'});
+  assert.deepEqual(await cdp.evaluate('[calls.run,calls.reconcile]'),[[],[]]);
+});
+
+test(`${mode}: authoritative titles replace drafts and invalid replacements retain usable state`, async () => {
+  for(const operation of ['setState','Load']) {
+    await replace(titleField,'Unaccepted draft');
+    const accepted=await cdp.evaluate('api.createExampleState()'); accepted.tabs.tabs[0].title=`  Accepted ${operation} ✓  `;
+    if(operation==='setState') await cdp.evaluate(`view.setState(${JSON.stringify(accepted)})`);
+    else {await button('Load'); await settle('load',accepted);}
+    assert.deepEqual(await cdp.evaluate('view.getState()'),accepted);
+    assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(titleField)}).value`),accepted.tabs.tabs[0].title);
+    assert.equal(await cdp.evaluate(`document.querySelector('.wb-tabs button[aria-label]').getAttribute('aria-label')==='Close '+${JSON.stringify(accepted.tabs.tabs[0].title)}`),true);
+    for(const invalid of [42,null]) {
+      const rejected=structuredClone(accepted); rejected.tabs.tabs[0].title=invalid;
+      if(operation==='setState') await assert.rejects(cdp.evaluate(`view.setState(${JSON.stringify(rejected)})`),/title/);
+      else {await button('Load'); await settle('load',rejected); assert.match(await status(),/Load failed/);}
+      assert.deepEqual(await cdp.evaluate('view.getState()'),accepted);
+      assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(titleField)}).value`),accepted.tabs.tabs[0].title);
+    }
+  }
+  assert.deepEqual(await cdp.evaluate('[calls.save,calls.run,calls.reconcile]'),[[],[],[]]);
+});
+
+test(`${mode}: renaming preserves a captured Run and its unknown-outcome fence`, async () => {
+  const before=await cdp.evaluate('view.getState()');
+  await button('Run graph'); const request=await cdp.evaluate('calls.run[0]');
+  await replace(titleField,'Renamed while running'); await button('Rename graph');
+  assert.deepEqual(await cdp.evaluate('calls.run'),[request]);
+  await settle('run',{status:'unknown'});
+  await replace(titleField,'Renamed while unknown'); await button('Rename graph');
+  const expected=structuredClone(before); expected.tabs.tabs[0].title='Renamed while unknown';
+  assert.deepEqual(await cdp.evaluate('view.getState()'),expected);
+  assert.deepEqual(await cdp.evaluate(`['Run graph','Load','Check run outcome'].map(text=>{
+    const button=[...document.querySelectorAll('.wb-toolbar button')].find(node=>node.textContent===text);
+    return [button.disabled,button.hidden];})`),[[true,false],[true,false],[false,false]]);
+  await button('Run graph'); await button('Load');
+  assert.deepEqual(await cdp.evaluate('calls'),{load:[],save:[],run:[request],reconcile:[]});
+  await button('Check run outcome');
+  assert.deepEqual(await cdp.evaluate('calls.reconcile'),[request]);
+  assert.deepEqual(request.graph,before.pages[0].graph);
+  await settle('reconcile',{status:'accepted'});
+});
+
+test(`${mode}: rename isolates mounts, never submits a surrounding form and detaches listeners on destroy`, async () => {
+  await cdp.evaluate(`window.form=document.createElement('form'); document.body.append(form);
+    form.append(document.querySelector('#host')); window.submissions=0;
+    form.addEventListener('submit',event=>{event.preventDefault();submissions++});
+    window.otherHost=document.createElement('div'); document.body.append(otherHost);
+    window.other=api.mountWorkspace({container:otherHost,adapter:api.createLocalAdapter(localStorage)});`);
+  const otherBefore=await cdp.evaluate('other.getState()');
+  await replace('#host '+titleField,'Only this mount'); await button('Rename graph','#host');
+  assert.deepEqual(await cdp.evaluate('other.getState()'),otherBefore);
+  assert.equal(await cdp.evaluate(`otherHost.querySelector(${JSON.stringify(titleField)}).value`),'Notes graph');
+  await replace('#host '+titleField,'Keyboard in a form'); await key('Tab'); await key('Enter');
+  assert.equal(await cdp.evaluate('view.getState().tabs.tabs[0].title'),'Keyboard in a form');
+  assert.equal(await cdp.evaluate('submissions'),0);
+  const beforeDestroy=await cdp.evaluate('view.getState()');
+  await cdp.evaluate(`window.retainedTitle=document.querySelector('#host '+${JSON.stringify(titleField)});
+    window.retainedRename=[...document.querySelectorAll('#host .wb-toolbar button')].find(node=>node.textContent==='Rename graph');
+    window.retainedError=document.querySelector('#host .wb-title-error');`);
+  assert.deepEqual(await eventTypes('retainedRename'),['click']);
+  await cdp.evaluate(`view.destroy();
+    retainedTitle.value=''; retainedTitle.dispatchEvent(new Event('input',{bubbles:true})); retainedRename.click();
+    retainedTitle.value='Detached rename'; retainedTitle.dispatchEvent(new Event('change',{bubbles:true})); retainedRename.click();`);
+  assert.deepEqual(await eventTypes('retainedRename'),[],'Destroy removes the listener even from a retained detached button');
+  assert.deepEqual(await eventTypes('retainedTitle'),[]);
+  assert.deepEqual(await cdp.evaluate('view.getState()'),beforeDestroy);
+  assert.equal(await cdp.evaluate('retainedError.textContent'),'');
+  assert.deepEqual(await cdp.evaluate('calls'),noCalls);
+  assert.deepEqual(await cdp.evaluate('other.getState()'),otherBefore);
+  assert.equal(await cdp.evaluate('submissions'),0);
+  await cdp.evaluate('other.destroy()');
+});
 
 
 test(`${mode}: imports are inert, snapshots are detached and invalid updates retain the workspace`, async () => {
@@ -485,14 +671,18 @@ test(`${mode}: static index explicitly saves and loads browser storage and never
   await until(async()=>/Load failed/.test(await status()),'Missing saved workspace was not reported');
   assert.equal(await cdp.evaluate('document.querySelector(".wb-inspector [name=label]").value'),'Release notes');
   await replace('.wb-inspector [name=label]','Persisted release'); await button('Apply changes','.wb-inspector');
+  await replace(titleField,'  Saved graph 日本語  '); await button('Rename graph');
   assert.equal(await cdp.evaluate('localStorage.length'),0);
   await button('Save'); await until(async()=>/Saved workspace/.test(await status()),'Save not acknowledged');
   const raw=await cdp.evaluate(`localStorage.getItem('plaina.workspace.v1')`);
   assert.equal(JSON.parse(raw).pages[0].graph.nodes[0].label,'Persisted release');
+  assert.equal(JSON.parse(raw).tabs.tabs[0].title,'  Saved graph 日本語  ');
   await navigate('/'); await until(()=>cdp.evaluate('Boolean(document.querySelector(".wb-workspace"))'),'Reload did not mount');
   assert.equal(await cdp.evaluate('document.querySelector(".wb-inspector [name=label]").value'),'Release notes','Mount never loads or executes automatically');
   await button('Load'); await until(async()=>/Loaded workspace/.test(await status()),'Load not applied');
   assert.equal(await cdp.evaluate('document.querySelector(".wb-inspector [name=label]").value'),'Persisted release');
+  assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(titleField)}).value`),'  Saved graph 日本語  ');
+  assert.equal(await cdp.evaluate('document.querySelector(".wb-tabs button[aria-label]").getAttribute("aria-label")'),'Close   Saved graph 日本語  ');
   await button('Run graph'); await until(async()=>/Run rejected/.test(await status()),'Explicit unavailable execution not shown');
   assert.match(await status(),/No execution adapter configured/);
   assert.equal(JSON.parse(await cdp.evaluate(`localStorage.getItem('plaina.workspace.v1')`)).executions.length,0);
