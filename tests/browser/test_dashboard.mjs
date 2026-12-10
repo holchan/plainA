@@ -183,15 +183,16 @@ beforeEach(async () => {
     window.setInterval = (...args) => { const id = interval(...args); timers.add(id); return id; };
     window.clearInterval = id => { timers.delete(id); clear(id); };
     window.fixture = {executions: [
-      {id:'queue', label:'Export archive', status:'queued'},
-      {id:'run', label:'Read release notes', status:'running', startedAt:1000, usage:{bytes:128}},
-      {id:'done', label:'Compose summary', status:'succeeded', startedAt:1000, finishedAt:3250, usage:{inputTokens:12, outputTokens:0}},
+      {id:'queue', label:'Export archive', status:'queued', receipt:{disposition:'accepted'}, dispatch:'not_dispatched'},
+      {id:'run', label:'Read release notes', status:'running', receipt:{disposition:'accepted'}, dispatch:'unknown', startedAt:1000, usage:{bytes:128}},
+      {id:'done', label:'Compose summary', status:'succeeded', receipt:{disposition:'accepted'}, dispatch:'observed', startedAt:1000, finishedAt:3250, usage:{inputTokens:12, outputTokens:0}},
       {id:'fail', label:'Write report', status:'failed', startedAt:2000, finishedAt:2000},
       {id:'unknown', label:'Unobserved operation', status:'unknown'},
     ]};
     window.makeDashboard = (container = document.querySelector('main'), state = fixture) => mountDashboard({
       container, state, now: () => { clockCalls++; return clock; },
       onChange: () => effects.push('change'), onRun: () => effects.push('run'),
+      onSubmit: () => effects.push('submit'),
     });
     window.dashboard = makeDashboard();
   })()`);
@@ -224,12 +225,65 @@ const cells = id => cdp.evaluate(`Array.from(document.querySelector('[data-execu
 
 test('renders real execution status, counts and elapsed cells with the packaged stylesheet', async () => {
   assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('dd'), cell => cell.textContent)`), ['5','1','1','2','1']);
-  assert.deepEqual(await cells('run'), ['Read release notesrun', 'running', '9 s', 'bytes: 128']);
-  assert.deepEqual(await cells('done'), ['Compose summarydone', 'succeeded', '2 s', 'inputTokens: 12; outputTokens: 0']);
-  assert.equal((await cells('fail'))[2], '0 ms');
-  assert.equal((await cells('queue'))[2], 'Unknown');
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('thead th'), cell => [cell.textContent, cell.scope])`), [
+    ['Execution', 'col'], ['Status', 'col'], ['Local receipt', 'col'], ['Dispatch', 'col'], ['Elapsed', 'col'], ['Usage', 'col'],
+  ]);
+  assert.deepEqual(await cells('run'), ['Read release notesrun', 'running', 'accepted', 'unknown', '9 s', 'bytes: 128']);
+  assert.deepEqual(await cells('done'), ['Compose summarydone', 'succeeded', 'accepted', 'observed', '2 s', 'inputTokens: 12; outputTokens: 0']);
+  assert.equal((await cells('fail'))[4], '0 ms');
+  assert.equal((await cells('queue'))[4], 'Unknown');
   assert.equal(await cdp.evaluate(`getComputedStyle(document.querySelector('.plaina-dashboard')).display`), 'grid');
   assert.equal(await cdp.evaluate(`document.querySelector('caption').textContent`), 'Execution telemetry from the supplied snapshot');
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+});
+
+test('keeps execution status, local receipt and dispatch observations separate', async () => {
+  await cdp.evaluate(`dashboard.setState({executions:[
+    {id:'interrupted',status:'interrupted',receipt:{disposition:'accepted'},dispatch:'unknown'},
+    {id:'succeeded',status:'succeeded',receipt:{disposition:'accepted'},dispatch:'observed'},
+    {id:'accepted',status:'accepted',receipt:{disposition:'accepted'},dispatch:'not_dispatched'},
+    {id:'independent',status:'running',receipt:{disposition:'succeeded'},dispatch:'accepted'},
+  ]})`);
+  assert.deepEqual((await cells('interrupted')).slice(1, 4), ['interrupted', 'accepted', 'unknown']);
+  assert.deepEqual((await cells('succeeded')).slice(1, 4), ['succeeded', 'accepted', 'observed']);
+  assert.deepEqual((await cells('accepted')).slice(1, 4), ['accepted', 'accepted', 'not_dispatched']);
+  assert.deepEqual((await cells('independent')).slice(1, 4), ['running', 'succeeded', 'accepted']);
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('dd'), cell => cell.textContent)`), ['4','1','1','2','0']);
+  await click('select');
+  await key('Home', 36);
+  await key('ArrowDown', 40);
+  await key('Enter', 13);
+  assert.deepEqual(await visibleIds(), ['accepted']);
+  await click('select');
+  await key('ArrowDown', 40);
+  await key('Enter', 13);
+  assert.deepEqual(await visibleIds(), ['independent']);
+  await click('select');
+  await key('ArrowDown', 40);
+  await key('Enter', 13);
+  assert.deepEqual(await visibleIds(), ['interrupted', 'succeeded']);
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+});
+
+test('distinguishes absent and malformed receipts from an explicitly unrecorded receipt', async () => {
+  const observations = [
+    [{id:'absent'}, 'Unknown', 'Unknown'],
+    [{id:'unrecorded',receipt:null,dispatch:'observed'}, 'No receipt recorded', 'observed'],
+    [{id:'rejected',receipt:{disposition:'rejected'}}, 'rejected', 'Unknown'],
+    [{id:'absentDispatch',receipt:{disposition:'accepted'}}, 'accepted', 'Unknown'],
+    [{id:'literal',receipt:{disposition:' accepted '},dispatch:' not_dispatched '}, ' accepted ', ' not_dispatched '],
+    ...['accepted', 7, true, []].map((receipt, index) => [{id:'receipt'+index,receipt}, 'Unknown', 'Unknown']),
+    ...[undefined, null, '', 7, true, [], {}].map((disposition, index) => [
+      {id:'disposition'+index,receipt:{disposition},dispatch:'unknown'}, 'Unknown', 'unknown',
+    ]),
+    ...[null, '', 7, true, [], {}].map((dispatch, index) => [
+      {id:'dispatch'+index,receipt:{disposition:'accepted'},dispatch}, 'accepted', 'Unknown',
+    ]),
+  ];
+  await cdp.evaluate(`dashboard.setState({executions:${JSON.stringify(observations.map(([row]) => ({status:'failed', ...row})))}})`);
+  for (const [row, receipt, dispatch] of observations) {
+    assert.deepEqual((await cells(row.id)).slice(1, 4), ['failed', receipt, dispatch], row.id);
+  }
   assert.deepEqual(await cdp.evaluate('effects'), []);
 });
 
@@ -239,9 +293,9 @@ test('distinguishes missing, invalid and explicit zero usage without inventing t
     {id:'partial',usage:{tokens:null,costUsd:0,inputTokens:5}},
     {id:'invalid',usage:{tokens:'23',nested:{value:4},negative:-2,flag:false}},
   ]})`);
-  for (const id of ['absent', 'null', 'empty']) assert.deepEqual((await cells(id)).slice(1), ['Unknown','Unknown','Unknown']);
-  assert.equal((await cells('partial'))[3], 'tokens: Unknown; costUsd: 0; inputTokens: 5');
-  assert.equal((await cells('invalid'))[3], 'tokens: Unknown; nested: Unknown; negative: Unknown; flag: Unknown');
+  for (const id of ['absent', 'null', 'empty']) assert.deepEqual((await cells(id)).slice(1), ['Unknown','Unknown','Unknown','Unknown','Unknown']);
+  assert.equal((await cells('partial'))[5], 'tokens: Unknown; costUsd: 0; inputTokens: 5');
+  assert.equal((await cells('invalid'))[5], 'tokens: Unknown; nested: Unknown; negative: Unknown; flag: Unknown');
   assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('dd'), cell => cell.textContent)`), ['5','0','0','0','5']);
 });
 
@@ -261,11 +315,11 @@ test('uses timestamp units and explicit timezone offsets and keeps unobserved du
     {id:'midnight',status:'succeeded',startedAt:'2026-01-01T24:00:00Z',finishedAt:'2026-01-02T00:01:00Z'},
     {id:'leap',status:'succeeded',startedAt:'2024-02-29T00:00:00Z',finishedAt:'2024-02-29T00:01:00Z'},
   ]})`);
-  assert.equal((await cells('iso'))[2], '1 h 1 m 2 s');
-  assert.equal((await cells('fraction'))[2], '250 ms');
-  assert.equal((await cells('leap'))[2], '1 m 0 s');
+  assert.equal((await cells('iso'))[4], '1 h 1 m 2 s');
+  assert.equal((await cells('fraction'))[4], '250 ms');
+  assert.equal((await cells('leap'))[4], '1 m 0 s');
   for (const id of ['missing','reverse','invalid','local','future','badFinish','numericString','noStart','calendar','midnight']) {
-    assert.equal((await cells(id))[2], 'Unknown', id);
+    assert.equal((await cells(id))[4], 'Unknown', id);
   }
 });
 
@@ -301,46 +355,63 @@ test('filters with real search and keyboard status input, combines filters and c
   assert.deepEqual(await cdp.evaluate('effects'), []);
 });
 
-test('refresh retains filters, focus, caret and existing row identity while updating status', async () => {
+test('refresh retains filters, focus, caret and existing row identity while updating observations', async () => {
   await search('Read');
   await cdp.evaluate(`window.savedRow = document.querySelector('[data-execution-id=run]');
     window.savedInput = document.querySelector('input');
     window.caret = savedInput.selectionStart;
     fixture.executions[1].status = 'succeeded';
+    fixture.executions[1].dispatch = 'observed';
     fixture.executions[1].finishedAt = 6000;
     fixture.executions.reverse();
     dashboard.setState(fixture);`);
   assert.deepEqual(await cdp.evaluate(`[
     savedRow === document.querySelector('[data-execution-id=run]'),
     savedInput === document.activeElement, savedInput.value, savedInput.selectionStart === caret,
-    savedRow.cells[1].textContent, savedRow.cells[2].textContent,
-  ]`), [true,true,'Read',true,'succeeded','5 s']);
+    ...Array.from(savedRow.cells).slice(1, 5).map(cell => cell.textContent),
+  ]`), [true,true,'Read',true,'succeeded','accepted','observed','5 s']);
   assert.deepEqual(await visibleIds(), ['run']);
   await cdp.evaluate(`fixture.executions = fixture.executions.filter(row => row.id !== 'run'); dashboard.setState(fixture)`);
   assert.equal(await cdp.evaluate('savedRow.isConnected'), false);
   assert.deepEqual(await visibleIds(), []);
 });
 
-test('refresh preserves table scroll and follows supplied row order as executions arrive', async () => {
-  await cdp.evaluate(`window.many = {executions:Array.from({length:80}, (_,index) => ({id:'row'+index,status:'running',startedAt:1000}))};
-    dashboard.setState(many);
+test('refresh preserves filters, focus, row identity and scroll while receipt and dispatch evidence changes', async () => {
+  await cdp.evaluate(`window.many = {executions:Array.from({length:80}, (_,index) => ({
+    id:'row'+index,status:'interrupted',receipt:{disposition:'unknown'},dispatch:'unknown',
+  }))}; dashboard.setState(many);`);
+  await click('select');
+  await key('Home', 36);
+  for (let index = 0; index < 3; index++) await key('ArrowDown', 40);
+  await key('Enter', 13);
+  await search('ROW');
+  await cdp.evaluate(`window.savedFocus = document.activeElement;
     window.scrollBox = document.querySelector('.plaina-dashboard-table');
+    scrollBox.querySelector('table').style.minWidth = '1400px';
     scrollBox.scrollTop = 700;
+    scrollBox.scrollLeft = 150;
     window.savedTop = scrollBox.scrollTop;
+    window.savedLeft = scrollBox.scrollLeft;
     window.savedRow = document.querySelector('[data-execution-id=row30]');
-    many.executions.push({id:'arrival',status:'queued'});
+    many.executions[30].receipt.disposition = 'accepted';
+    many.executions[30].dispatch = 'observed';
+    many.executions.push({id:'row-arrival',status:'interrupted',receipt:null,dispatch:'not_dispatched'});
     dashboard.setState(many);`);
   assert.deepEqual(await cdp.evaluate(`[
-    scrollBox.scrollTop === savedTop, savedTop > 0,
+    scrollBox.scrollTop === savedTop, savedTop > 0, scrollBox.scrollLeft === savedLeft, savedLeft > 0,
     savedRow === document.querySelector('[data-execution-id=row30]'),
+    savedFocus === document.activeElement, document.querySelector('input').value, document.querySelector('select').value,
     document.querySelector('tbody').lastChild.dataset.executionId,
-  ]`), [true,true,true,'arrival']);
+  ]`), [true,true,true,true,true,true,'ROW','finished','row-arrival']);
+  assert.deepEqual((await cells('row30')).slice(1, 4), ['interrupted', 'accepted', 'observed']);
+  assert.equal((await visibleIds()).length, 81);
+  assert.deepEqual(await cdp.evaluate('effects'), []);
 });
 
 test('ticks active elapsed time with a real browser interval and disposes owned resources', async () => {
   await cdp.evaluate('clock = 66000');
-  await until(async () => (await cells('run'))[2] === '1 m 5 s', 'Active elapsed time did not advance.');
-  assert.equal((await cells('done'))[2], '2 s', 'Finished duration remains fixed.');
+  await until(async () => (await cells('run'))[4] === '1 m 5 s', 'Active elapsed time did not advance.');
+  assert.equal((await cells('done'))[4], '2 s', 'Finished duration remains fixed.');
   assert.equal(await cdp.evaluate('timers.size'), 1);
   await cdp.evaluate(`window.oldRoot = document.querySelector('.plaina-dashboard');
     window.oldSearch = oldRoot.querySelector('input');
@@ -351,15 +422,15 @@ test('ticks active elapsed time with a real browser interval and disposes owned 
   assert.deepEqual(await cdp.evaluate('[timers.size, oldRoot.isConnected, clockCalls === callsBeforeDestroy]'), [0,false,true]);
 });
 
-test('renders hostile labels, statuses, IDs and usage keys as literal text without effects', async () => {
+test('renders hostile identity, status, receipt, dispatch and usage strings literally without effects', async () => {
   const hostile = '<img src="/unexpected" onerror="window.injected=true"><script>window.injected=true</script>';
   await cdp.evaluate(`dashboard.setState({executions:[{id:${JSON.stringify(hostile)},label:${JSON.stringify(hostile)},
-    status:${JSON.stringify(hostile)},usage:{[${JSON.stringify(hostile)}]:7}}]})`);
+    status:${JSON.stringify(hostile)},receipt:{disposition:${JSON.stringify(hostile)}},
+    dispatch:${JSON.stringify(hostile)},usage:{[${JSON.stringify(hostile)}]:7}}]})`);
   assert.deepEqual(await cdp.evaluate(`[
-    document.querySelector('tbody th').textContent, document.querySelector('tbody td').textContent,
-    document.querySelector('tbody td:last-child').textContent,
+    ...Array.from(document.querySelector('tbody tr').cells, cell => cell.textContent),
     document.querySelectorAll('main img, main script').length, window.injected === undefined,
-  ]`), [hostile,hostile,`${hostile}: 7`,0,true]);
+  ]`), [hostile,hostile,hostile,hostile,'Unknown',`${hostile}: 7`,0,true]);
   await search('<img');
   assert.equal((await visibleIds()).length, 1);
   assert.deepEqual(await cdp.evaluate('effects'), []);
@@ -367,23 +438,30 @@ test('renders hostile labels, statuses, IDs and usage keys as literal text witho
 
 test('snapshots caller data, accepts frozen state, and rejects invalid refresh atomically', async () => {
   await cdp.evaluate(`Object.freeze(fixture.executions[1].usage);
+    for (const row of fixture.executions) if (row.receipt) Object.freeze(row.receipt);
     for (const row of fixture.executions) Object.freeze(row);
     Object.freeze(fixture.executions); Object.freeze(fixture);
-    dashboard.setState(fixture);
-    window.mutable = {executions:[{id:'copy',status:'running',startedAt:1000,usage:{bytes:8}}]};
+    dashboard.setState(fixture);`);
+  assert.deepEqual(await cells('run'), ['Read release notesrun','running','accepted','unknown','9 s','bytes: 128']);
+  await cdp.evaluate(`window.mutable = {executions:[{id:'copy',status:'running',receipt:{disposition:'accepted'},dispatch:'unknown',startedAt:1000,usage:{bytes:8}}]};
     dashboard.setState(mutable);
     mutable.executions[0].usage.bytes = 99;
+    mutable.executions[0].receipt.disposition = 'rejected';
+    mutable.executions[0].dispatch = 'observed';
     mutable.executions[0].label = 'unpublished';
     mutable.executions[0].startedAt = 9999;`);
   await search('copy');
-  assert.deepEqual(await cells('copy'), ['copy','running','9 s','bytes: 8']);
+  assert.deepEqual(await cells('copy'), ['copy','running','accepted','unknown','9 s','bytes: 8']);
   assert.deepEqual(await cdp.evaluate(`(() => {
-    const bad = [null, {}, {executions:[{id:''}]}, {executions:[{id:'x'},{id:'x'}]}];
+    const bad = [null, {}, {executions:[{id:''}]}, {executions:[
+      {id:'copy',status:'succeeded',receipt:{disposition:'unpublished'},dispatch:'not_dispatched'}, {id:'copy'},
+    ]}];
     return bad.map(state => {try {dashboard.setState(state); return false;} catch(error) {return error instanceof TypeError;}});
   })()`), [true,true,true,true]);
   assert.deepEqual(await visibleIds(), ['copy']);
+  assert.deepEqual(await cells('copy'), ['copy','running','accepted','unknown','9 s','bytes: 8']);
   await cdp.evaluate('dashboard.setState(mutable)');
-  assert.deepEqual(await cells('copy'), ['unpublishedcopy','running','1 ms','bytes: 99']);
+  assert.deepEqual(await cells('copy'), ['unpublishedcopy','running','rejected','observed','1 ms','bytes: 99']);
   assert.deepEqual(await cdp.evaluate('effects'), []);
 });
 

@@ -115,8 +115,8 @@ def test_process_crash_projects_unknown_dispatch_without_replaying_effect(tmp_pa
 from pathlib import Path
 import os
 def execute(context, inputs):
-    with (Path(context.runtime.workspace.path) / "effects.txt").open("a") as stream:
-        stream.write("effect\\n")
+    with (Path(context.runtime.workspace.path) / "effects.txt").open("ab") as stream:
+        stream.write(b"effect\\n")
         stream.flush()
         os.fsync(stream.fileno())
     os._exit(23)
@@ -132,11 +132,17 @@ with open_workspace(sys.argv[1]) as runtime: runtime.invoke(json.loads(sys.argv[
 ''', str(tmp_path), json.dumps(request)], capture_output=True, text=True, timeout=20,
         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
     assert result.returncode == 23, result.stderr
+    effect_file = tmp_path / "effects.txt"
     with open_workspace(tmp_path) as runtime:
         before = durable_rows(runtime.workspace.database)
+        effect_before = effect_file.read_bytes()
+        assert effect_before == b"effect\n"
         telemetry = Telemetry(RunHistory(runtime.workspace))
+        snapshots = []
         for _ in range(2):
-            record = telemetry.snapshot()["executions"][0]
+            snapshot = telemetry.snapshot()
+            snapshots.append(snapshot)
+            record = snapshot["executions"][0]
             assert record["status"] == "interrupted"
             assert record["dispatch"] == "unknown"
             assert record["error_code"] == "dispatch_unknown"
@@ -144,7 +150,30 @@ with open_workspace(sys.argv[1]) as runtime: runtime.invoke(json.loads(sys.argv[
             assert record["usage"] is None
         assert telemetry.snapshot(status="succeeded")["executions"] == []
         assert durable_rows(runtime.workspace.database) == before
-    assert (tmp_path / "effects.txt").read_text() == "effect\n"
+        assert effect_file.read_bytes() == effect_before
+        fixture = "const recoveredSnapshots = " + json.dumps(snapshots) + ";\n"
+        fixture += r'''
+test('shows persisted crash evidence without promoting local acceptance to success', async () => {
+  for (const snapshot of recoveredSnapshots) {
+    await cdp.evaluate(`dashboard.setState(${JSON.stringify(snapshot)})`);
+    assert.deepEqual(await visibleIds(), snapshot.executions.map(row => row.id));
+    assert.deepEqual((await cells(snapshot.executions[0].id)).slice(1),
+      ['interrupted', 'accepted', 'unknown', 'Unknown', 'Unknown']);
+    assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('dd'), cell => cell.textContent)`),
+      ['1','0','0','1','0']);
+  }
+  await click('select');
+  await key('Home', 36);
+  for (let index = 0; index < 3; index++) await key('ArrowDown', 40);
+  await key('Enter', 13);
+  assert.deepEqual(await visibleIds(), recoveredSnapshots[0].executions.map(row => row.id));
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+});
+'''
+        run_dashboard_fixture(tmp_path, fixture)
+        assert durable_rows(runtime.workspace.database) == before
+        assert effect_file.read_bytes() == effect_before == b"effect\n"
+    assert effect_file.read_bytes() == b"effect\n"
 
 
 def test_projection_is_detached_and_read_only_without_changing_caller_state(tmp_path, monkeypatch):
@@ -299,8 +328,15 @@ def test_empty_snapshot_and_invalid_projection_arguments(tmp_path):
 def test_persisted_snapshot_pages_in_real_browser_preserve_filters_and_unknown_metrics(tmp_path):
     hostile = '<img src="/unexpected" onerror="window.injected=true"><script>window.injected=true</script>'
     with open_workspace(tmp_path / "workspace") as runtime:
-        output = node(runtime)
+        output = node(runtime, '''
+from pathlib import Path
+def execute(context, inputs):
+    with (Path(context.runtime.workspace.path) / "effects.txt").open("ab") as stream:
+        stream.write(b"effect\\n")
+    return {"value":{"kind":"text","value":"done"}}
+''', effects=["local_commit"])
         refs = [submit(runtime, output, f"play-{index}")["refs"]["execution"] for index in range(5)]
+    with open_workspace(tmp_path / "workspace") as runtime:
         labels = {ref["object"]: hostile for ref in refs}
         telemetry = Telemetry(RunHistory(runtime.workspace))
         first = telemetry.snapshot(limit=2, status="succeeded", target=output, labels=labels)
@@ -309,18 +345,31 @@ def test_persisted_snapshot_pages_in_real_browser_preserve_filters_and_unknown_m
                                     target=output, labels=labels)
         assert first["through"] == second["through"]
         assert [row["ref"] for row in second["executions"]] == refs[1:3][::-1]
+        for snapshot in (first, second):
+            for row in snapshot["executions"]:
+                assert row["status"] == "succeeded"
+                assert row["receipt"]["disposition"] == "accepted"
+                assert row["dispatch"] == "observed"
+        before = durable_rows(runtime.workspace.database)
+        database = runtime.workspace.database
+    effect_file = tmp_path / "workspace" / "effects.txt"
+    effect_before = effect_file.read_bytes()
+    assert effect_before == b"effect\n" * 6
     fixture = "const telemetryPages = " + json.dumps([first, second]) + ";\n"
     fixture += r'''
 test('projects persisted telemetry pages into the real dashboard', async () => {
   const original = JSON.stringify(telemetryPages);
   const [first, second] = telemetryPages;
   for (const page of telemetryPages) {
-    for (const row of page.executions) Object.freeze(row);
+    for (const row of page.executions) { Object.freeze(row.receipt); Object.freeze(row); }
     Object.freeze(page.executions); Object.freeze(page);
   }
   await cdp.evaluate(`window.telemetryPages = ${JSON.stringify(telemetryPages)};
     dashboard.setState(telemetryPages[0]);`);
   assert.deepEqual(await visibleIds(), first.executions.map(row => row.id));
+  for (const row of first.executions) {
+    assert.deepEqual((await cells(row.id)).slice(1), ['succeeded', 'accepted', 'observed', 'Unknown', 'Unknown']);
+  }
   await click('select');
   await key('Home', 36);
   for (let index = 0; index < 3; index++) await key('ArrowDown', 40);
@@ -339,7 +388,7 @@ test('projects persisted telemetry pages into the real dashboard', async () => {
   for (const row of second.executions) {
     const values = await cells(row.id);
     assert.equal(values[0], row.label + row.id);
-    assert.deepEqual(values.slice(1), ['succeeded', 'Unknown', 'Unknown']);
+    assert.deepEqual(values.slice(1), ['succeeded', 'accepted', 'observed', 'Unknown', 'Unknown']);
     assert.equal(row.receipt.disposition, 'accepted');
   }
   assert.equal(JSON.stringify(telemetryPages), original);
@@ -347,6 +396,8 @@ test('projects persisted telemetry pages into the real dashboard', async () => {
 });
 '''
     run_dashboard_fixture(tmp_path, fixture)
+    assert durable_rows(database) == before
+    assert effect_file.read_bytes() == effect_before
 
 
 def test_synthetic_finish_observations_preserve_unknown_elapsed_in_real_browser(tmp_path):
@@ -384,13 +435,13 @@ test('keeps invalid projected finishes unknown instead of starting a live clock'
   for (const {snapshot, elapsed} of timingObservations) {
     await cdp.evaluate(`dashboard.setState(${JSON.stringify(snapshot)})`);
     const values = await cells(snapshot.executions[0].id);
-    assert.deepEqual(values.slice(1), ['running', elapsed, 'Unknown']);
+    assert.deepEqual(values.slice(1), ['running', 'accepted', 'not_dispatched', elapsed, 'Unknown']);
   }
   // The last observation has a valid start and an invalid supplied finish.
   await cdp.evaluate('window.beforeTicks = clockCalls; window.clock = 65000;');
   await until(() => cdp.evaluate('clockCalls > beforeTicks'), 'Elapsed clock did not tick.');
   const last = timingObservations.at(-1).snapshot.executions[0];
-  assert.equal((await cells(last.id))[2], 'Unknown');
+  assert.equal((await cells(last.id))[4], 'Unknown');
   assert.deepEqual(await cdp.evaluate('effects'), []);
 });
 '''

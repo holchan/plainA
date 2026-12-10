@@ -10,6 +10,10 @@ function group(status) {
   return Object.keys(groups).find(key => groups[key].has(value)) || 'other';
 }
 
+function observation(value) {
+  return typeof value === 'string' && value.length > 0 ? value : 'Unknown';
+}
+
 function snapshot(state) {
   if (!state || !Array.isArray(state.executions)) {
     throw new TypeError('Dashboard state must contain an executions array.');
@@ -22,10 +26,15 @@ function snapshot(state) {
     ids.add(execution.id);
     const status = typeof execution.status === 'string' && execution.status.trim()
       ? execution.status : 'Unknown';
+    const receipt = execution.receipt;
+    const disposition = receipt && typeof receipt === 'object' && !Array.isArray(receipt)
+      ? receipt.disposition : undefined;
     return {
       id: execution.id,
       label: typeof execution.label === 'string' ? execution.label : execution.id,
       status, group: group(status),
+      localReceipt: receipt === null ? 'No receipt recorded' : observation(disposition),
+      dispatch: observation(execution.dispatch),
       startedAt: timestamp(execution.startedAt),
       finishedAt: timestamp(execution.finishedAt),
       hasFinish: execution.finishedAt !== undefined && execution.finishedAt !== null,
@@ -116,7 +125,7 @@ export function mountDashboard({ container, state, now = Date.now }) {
   const caption = element('caption', 'Execution telemetry from the supplied snapshot');
   const head = element('thead');
   const headings = element('tr');
-  for (const title of ['Execution', 'Status', 'Elapsed', 'Usage']) {
+  for (const title of ['Execution', 'Status', 'Local receipt', 'Dispatch', 'Elapsed', 'Usage']) {
     const cell = element('th', title);
     cell.scope = 'col';
     headings.append(cell);
@@ -152,15 +161,19 @@ export function mountDashboard({ container, state, now = Date.now }) {
         identity.scope = 'row';
         identity.append(label, id);
         const status = element('td');
+        const localReceipt = element('td');
+        const dispatch = element('td');
         const elapsed = element('td');
         const usage = element('td');
-        node.append(identity, status, elapsed, usage);
-        row = { node, label, id, status, elapsed, usage };
+        node.append(identity, status, localReceipt, dispatch, elapsed, usage);
+        row = { node, label, id, status, localReceipt, dispatch, elapsed, usage };
         rows.set(execution.id, row);
       }
       row.label.textContent = execution.label;
       row.id.textContent = execution.label === execution.id ? '' : execution.id;
       row.status.textContent = execution.status;
+      row.localReceipt.textContent = execution.localReceipt;
+      row.dispatch.textContent = execution.dispatch;
       row.elapsed.textContent = duration(execution, observedAt);
       row.usage.textContent = execution.usage.length
         ? execution.usage.map(([key, value]) => `${key}: ${value === null ? 'Unknown' : value}`).join('; ')
