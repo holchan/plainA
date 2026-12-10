@@ -34,6 +34,7 @@ workers may enter or finish callback code in a different order.
 | `inspect(id)` | Immutable `JobResult` state snapshot with `id`, `status`, `value` and `error`. |
 | `jobs()` | Tuple of retained snapshots in submission order. |
 | `wait(id, timeout=None)` | Terminal snapshot. An elapsed wait raises `TimeoutError` and leaves the job untouched; it does not establish an unknown effect or cancel work. |
+| `wait_any(job_ids, timeout=None)` | One retained terminal snapshot from the selected IDs, in caller selection order when several are terminal. Validates the whole selection before returning; neither consumes nor forgets results. |
 | `cancel(id)` | `True` only if cancellation wins the atomic race with worker claim. Removes queued work and immediately frees a queue slot. Returns `False` for running or terminal jobs. |
 | `forget(id)` | Remove and return a terminal record, freeing a retained-record slot. Active jobs raise `ValueError`. No records are automatically evicted. |
 | `shutdown(wait=True, cancel_pending=False)` | Reject new submissions, drain accepted work and join all workers. With `cancel_pending=True`, cancel unclaimed work. With `wait=False`, return while running callbacks continue and publish their actual results. A later call can join them. |
@@ -45,6 +46,61 @@ Arguments, returned values and exceptions are Python object references, not
 detached JSON. Capture/copy mutable inputs explicitly before submitting when
 later edits must not affect a run. Results are not automatically logged or
 serialized; handle their potentially sensitive contents accordingly.
+
+### Consume independent results in the foreground
+
+Use `wait_any` to handle a ready independent result while another selected
+callback is still running. Remove observed IDs from your local selection to
+advance through results; repeated observation can return the same retained
+snapshot. For example, the host can collect text computations as they settle:
+
+```python
+from plaina.execution import JobExecutor
+from plaina.text import join
+
+with JobExecutor(concurrency=2, max_jobs=8) as executor:
+    first = executor.submit(join, ["report", " A"])
+    second = executor.submit(join, ["report", " B"])
+    remaining = [first, second]
+    observed = {}
+    while remaining:
+        result = executor.wait_any(remaining, timeout=5)
+        remaining.remove(result.id)
+        observed[result.id] = result
+        # Validate and publish each outcome on the owning foreground path.
+    assert observed[first].value == "report A"
+    assert observed[second].value == "report B"
+    assert all(result.status == "completed" for result in observed.values())
+```
+
+The selection must be a nonempty built-in list or tuple of unique nonempty
+string IDs, with at most this executor's `max_jobs` entries. It is frozen at
+entry; later edits to the caller's list do not change the wait. Malformed,
+empty, duplicate or oversized selections raise `ValueError`. Every ID must
+belong to this executor and still be retained, even if another selected ID is
+already terminal. Unknown, foreign or forgotten IDs raise `KeyError`.
+
+All terminal statuses (`completed`, `failed`, `unknown`, `cancelled`) qualify.
+When multiple selected results are terminal at observation, the first in the
+caller's selection order wins. This does not establish physical callback
+completion order. Independent waiters can receive the same `JobResult`, value
+and exception objects. No observer claims a job or invokes/retries a callback.
+
+`timeout=None` waits indefinitely. A finite nonnegative `int` or `float` timeout
+in seconds (excluding booleans) supplies one total observation budget across
+all wakes; invalid timeouts raise `ValueError`, even for already terminal work.
+An expired budget raises `TimeoutError` without changing selected jobs. A
+corrected selection or later wait can still retrieve the original results.
+Unselected completion cannot satisfy the wait. Selected completion or
+pre-claim cancellation wakes observers. If any selected ID is forgotten before
+the observer next checks under the queue lock, it raises `KeyError`, even when
+another selected result is ready. If observation wins that race, it returns
+the retained snapshot; callers coordinate removal with other observers.
+
+This is in-memory observation within one executor. The foreground host still
+owns outcome validation, publication and retention; keeping a returned snapshot
+also keeps its referenced payload alive after `forget`. There is no durable
+queue, persisted job protocol, scheduler or automatic background continuation.
 
 ## Outcomes and effects
 
@@ -85,6 +141,9 @@ Callbacks run outside queue locks. They can inspect, cancel, or submit without
 blocking state observation, subject to admission limits. Waiting for unfinished
 work in the same executor or joining it from a callback raises `RuntimeError`
 to avoid a bounded-pool deadlock; `shutdown(wait=False)` is allowed there.
+For `wait_any`, a callback may retrieve an already terminal selected result,
+including when other selected work is unfinished, but cannot wait when none
+of the selected results is terminal. The full selection is still validated.
 
 The existing [foreground Runtime](runtime.md) remains the workspace owner.
 This executor does not wrap `Runtime.invoke`, open another host, or change

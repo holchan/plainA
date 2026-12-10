@@ -6,8 +6,10 @@ for resource ownership, captured inputs and publication of callback results.
 
 from collections import deque
 from dataclasses import dataclass, replace
+from math import isfinite
 from queue import Full
-from threading import Condition, Thread, current_thread
+from threading import TIMEOUT_MAX, Condition, Thread, current_thread
+from time import monotonic
 from typing import Any, Callable, Literal
 from uuid import uuid4
 
@@ -118,6 +120,48 @@ class JobExecutor:
                     self._jobs[job_id].status in _TERMINAL, timeout):
                 raise TimeoutError("Job is not terminal")
             return self._jobs[job_id]
+
+    def wait_any(self, job_ids: list[str] | tuple[str, ...],
+                 timeout: float | None = None) -> JobResult:
+        """Observe one retained terminal result in caller selection order.
+
+        Freeze a nonempty, unique list/tuple of IDs, bounded by max_jobs. Check
+        every ID before choosing a result, including after each wake. Forgetting
+        any selected record raises KeyError; observation never removes records.
+        A timeout only bounds observation and does not cancel or retry work.
+        """
+        if type(job_ids) not in (list, tuple):
+            raise ValueError("job_ids must be a nonempty list or tuple")
+        selected = tuple(job_ids)
+        if not 1 <= len(selected) <= self._max_jobs:
+            raise ValueError("job_ids must contain between 1 and max_jobs IDs")
+        if any(not isinstance(job_id, str) or not job_id for job_id in selected):
+            raise ValueError("job_ids must contain nonempty string IDs")
+        if len(set(selected)) != len(selected):
+            raise ValueError("job_ids must be unique")
+        if timeout is not None and (
+                type(timeout) not in (int, float) or timeout < 0 or
+                (type(timeout) is float and not isfinite(timeout))):
+            raise ValueError("timeout must be None or a finite nonnegative number")
+        started = monotonic()
+        with self._condition:
+            while True:
+                # Validate the entire selection, even when an earlier ID is ready.
+                results = tuple(self._jobs[job_id] for job_id in selected)
+                for result in results:
+                    if result.status in _TERMINAL:
+                        return result
+                if current_thread() in self._threads:
+                    raise RuntimeError("A callback cannot wait for its own executor")
+                remaining = None
+                if timeout is not None:
+                    elapsed = monotonic() - started
+                    if elapsed >= timeout:
+                        raise TimeoutError("No selected job is terminal")
+                    # Respect the platform wait limit, even for very large ints.
+                    remaining = (TIMEOUT_MAX if timeout > elapsed + TIMEOUT_MAX
+                                 else timeout - elapsed)
+                self._condition.wait(remaining)
 
     def cancel(self, job_id: str) -> bool:
         """Cancel only an unclaimed job; running effects are never interrupted."""
