@@ -125,6 +125,16 @@ export function mountWorkspace({container, state = createExampleState(), adapter
   const run = action('Run graph', () => void perform('run', active()?.graph.nodes.map(node => node.id) || []));
   const reconcile = action('Check run outcome', () => void perform('reconcile'));
   action('New graph', addPage);
+  const titleLabel = make('label', 'Graph title ');
+  const title = make('input'); title.type = 'text'; titleLabel.append(title);
+  toolbar.append(titleLabel);
+  const rename = action('Rename graph', renameGraph);
+  const titleError = make('p', undefined, 'wb-title-error');
+  const titleErrorId = doc.defaultView.crypto.getRandomValues(new Uint32Array(4));
+  titleError.id = `wb-title-error-${Array.from(titleErrorId, part => part.toString(16)).join('-')}`;
+  titleError.setAttribute('role', 'alert'); titleError.hidden = true;
+  title.setAttribute('aria-describedby', titleError.id);
+  toolbar.append(titleError);
   const tabsHost = make('div', undefined, 'wb-tabs');
   const body = make('div', undefined, 'wb-body');
   const paletteHost = make('aside', undefined, 'wb-palette');
@@ -197,7 +207,33 @@ export function mountWorkspace({container, state = createExampleState(), adapter
     canvasHost.hidden = !page; selectionLabel.hidden = !page; empty.hidden = Boolean(page);
     connections.hidden = !page;
     paletteHost.hidden = !page; inspectorHost.hidden = !page;
+    refreshTitle(state);
     controls();
+  }
+  function refreshTitle(state = current) {
+    const tab = state.tabs.tabs.find(tab => tab.id === state.tabs.activeId);
+    title.value = tab?.title ?? '';
+    title.disabled = rename.disabled = !tab;
+    title.setAttribute('aria-invalid', 'false');
+    titleError.textContent = ''; titleError.hidden = true;
+  }
+  function renameGraph() {
+    if (destroyed) return;
+    const tab = current.tabs.tabs.find(tab => tab.id === current.tabs.activeId);
+    if (!tab) return;
+    if (!title.value.trim()) {
+      titleError.textContent = 'Enter a graph title containing at least one non-whitespace character, then choose Rename graph.';
+      titleError.hidden = false; title.setAttribute('aria-invalid', 'true');
+      return;
+    }
+    titleError.textContent = ''; titleError.hidden = true;
+    title.setAttribute('aria-invalid', 'false');
+    if (title.value === tab.title) return;
+    const next = clone(current.tabs);
+    next.tabs.find(item => item.id === tab.id).title = title.value;
+    // setState preserves closed history; leave unrelated views and their drafts alone.
+    tabs.setState(next);
+    current.tabs = next; edit();
   }
   function controls() {
     load.disabled = pending || Boolean(unknown); save.disabled = pending;

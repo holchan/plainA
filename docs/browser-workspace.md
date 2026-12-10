@@ -36,12 +36,29 @@ Closing a tab retains its page by ID, so reopening restores its authored content
 No tab action runs, reloads or deletes a graph. Replacing the workspace with Load
 or `setState` resets the tab component's transient close history.
 
+The shell owns graph titles in `tabs.tabs`; page IDs remain stable. Edit
+**Graph title**, then activate **Rename graph** by clicking or by Tab followed by
+Enter. Typing alone is a draft. Renaming accepts Unicode and surrounding whitespace
+verbatim, changes only the active tab's title, and preserves its graph, metadata,
+tab order, closed-tab history and unsent inspector draft. Reusing the accepted
+title is a no-op. A blank or whitespace-only proposal shows an error; enter at
+least one non-whitespace character and activate **Rename graph** again. The draft
+and accepted title remain available after rejection. Switching graphs resets the
+field to the newly active title; title editing is disabled with no open graph.
+Successful Load or `setState` displays its accepted title. Invalid replacement
+snapshots retain the current usable workspace and title.
+
 **Save** writes the captured snapshot to browser `localStorage`. **Load** explicitly
 reads it. Mounting and refreshing the page always start with the example; they
 do not load storage or replay work. Storage is scoped to the browser profile and
 HTTP origin, including its port. It is a local convenience, not a filesystem,
 archive, server durability or cross-window conflict protocol. Storage quota and
 access failures remain visible; newer edits made during a save remain unsaved.
+Titles are included in that snapshot and restored by Load. Typing and renaming
+never call the adapter. A rename during Save remains visibly unsaved after the
+captured save is acknowledged; a rename during Load prevents that stale load from
+overwriting the edit. Renaming preserves captured Run requests and any unknown-run
+fence; it neither submits nor reconciles work.
 
 The static page has no configured executor. **Run graph** explicitly calls its
 adapter and displays **Run rejected** with the unavailable-executor explanation.
@@ -186,7 +203,10 @@ node --test tests/browser/test_workbench.mjs
 
 This default mode requires all five real component modules and styles. It drives
 adding, inspector editing, keyboard connection selection, explicit Run, tabs,
-browser-storage reload, failure/reconciliation and cleanup. It checks captured
+pointer and keyboard graph renaming, browser-storage reload, failure/reconciliation
+and cleanup. Rename checks compare complete snapshots, literal tab/close labels,
+draft preservation, close/reopen history, pending persistence, mount isolation,
+form submissions and retained controls after disposal. It checks captured
 adapter arguments, retained state and visible DOM rather than claimed success.
 `PLAINA_WORKSPACE_ASSETS` may name a complete authoritative installed `plaina/web`
 directory; missing installed files never fall back to checkout assets.
