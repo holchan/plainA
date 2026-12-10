@@ -46,6 +46,22 @@ def _fields(value, required, optional=()):
         raise SourceError("invalid_command", "Missing or unknown fields")
 
 
+def _catalog_parameters(text='', *, owner=None, owned=None, offset=0, limit=50):
+    _text(text)
+    if len(text) > 256:
+        raise SourceError("size_limit", "File query text exceeds 256 characters")
+    if owner is not None:
+        _fields(owner, {"workspace", "object"})
+        _text(owner["workspace"], nonempty=True)
+        _text(owner["object"], nonempty=True)
+    if owned is not None and type(owned) is not bool:
+        raise SourceError("invalid_selection", "Owned filter must be a built-in bool or null")
+    if type(offset) is not int or offset < 0:
+        raise SourceError("invalid_selection", "Offset must be a nonnegative built-in integer")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise SourceError("invalid_selection", "Limit must be a built-in integer within 1..100")
+
+
 def _selection(value):
     if value is None:
         return None
@@ -94,6 +110,49 @@ def validate_owned_relative_path(value: str) -> str:
                 }):
             raise SourceError("invalid_command", "Use a portable relative owned path")
     return "/".join(parts)
+
+
+def _catalog_request_type():
+    return {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
+            "properties": {"kind": {"const": "json"}, "value": {
+                "type": "object", "additionalProperties": False,
+                "properties": {name: {} for name in ("text", "owner", "owned", "offset", "limit")}}}}
+
+
+def file_catalog_definition(code):
+    """Declare an ordinary read node pinned to caller-retained source/artifact."""
+    from plaina.api import ApiError, detached, validate_record
+
+    code = detached(code)
+    validate_record("Code", code, "invalid_declaration")
+    if code["entrypoint"] != "execute_catalog":
+        raise ApiError("invalid_declaration", "File catalog requires execute_catalog")
+    return {"ports": [
+        {"id": "run", "direction": "in", "mode": "action", "cardinality": "one", "type": {"type": "null"}},
+        {"id": "request", "direction": "in", "mode": "value", "cardinality": "one",
+         "type": _catalog_request_type()},
+        {"id": "value", "direction": "out", "mode": "value", "cardinality": "one",
+         "type": {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
+                  "properties": {"kind": {"const": "json"}, "value": {}}}}],
+        "defaults": {}, "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
+        "execution": {"behavior": "read", "effects": ["local_read"]},
+        "implementation": {"kind": "python", "code": code}}
+
+
+def execute_catalog(context, inputs):
+    """Read one detached query request; Runtime owns saving explicit observations."""
+    from plaina.api import ApiError, detached, validate_schema
+    from plaina.sources import SourceError as StoreError
+
+    request = detached(inputs["request"]["value"])
+    validate_schema(_catalog_request_type(), request, "invalid_selection")
+    try:
+        parameters = request["value"]
+        _catalog_parameters(**parameters)
+        response = context.runtime.sources.query(**parameters)
+    except (SourceError, StoreError) as exc:
+        raise ApiError(exc.error["code"], exc.error["message"], exc.error["refs"]) from None
+    return {"value": {"kind": "json", "value": detached(response)}}
 
 
 class FileStore:
@@ -279,12 +338,7 @@ class FileStore:
         with self._transaction() as db:
             if db.execute("SELECT 1 FROM source_files WHERE id=?", (identity,)).fetchone():
                 row = self._file(db, identity)
-                body = {"kind": "file", "owner": json.loads(row["owner"]),
-                        "path": row["path"], "owned": bool(row["owned"]),
-                        "immutable": bool(row["owned"]), "encoding": "utf-8"}
-                if row["owned"]:
-                    body["sha256"] = row["digest"]
-                return row["revision"], body
+                return row["revision"], self._file_metadata(row)
             row = self._capture(db, identity)
             body = {"kind": "capture", "file": self._ref(row["file_id"]) if row["file_id"] else None,
                     "sha256": row["digest"], "encoding": "utf-8",
@@ -292,6 +346,42 @@ class FileStore:
                     "parent": self._ref(row["parent"]) if row["parent"] else None,
                     "derived_from": json.loads(row["derivation"])}
             return row["digest"], body
+
+    @staticmethod
+    def _file_metadata(row):
+        body = {"kind": "file", "owner": json.loads(row["owner"]),
+                "path": row["path"], "owned": bool(row["owned"]),
+                "immutable": bool(row["owned"]), "encoding": "utf-8"}
+        if row["owned"]:
+            body["sha256"] = row["digest"]
+        return body
+
+    def query(self, text='', *, owner=None, owned=None, offset=0, limit=50):
+        """Observe a bounded live page of File metadata, without reading sources."""
+        _catalog_parameters(text, owner=owner, owned=owned, offset=offset, limit=limit)
+        clauses, parameters = [], []
+        if owner is not None:
+            identity = self._identity(owner)
+            clauses.append("owner=?")
+            parameters.append(_json(self._ref(identity)))
+        if owned is not None:
+            clauses.append("owned=?")
+            parameters.append(int(owned))
+        if text:
+            clauses.append("instr(file_casefold(path), ?) > 0")
+            parameters.append(text.casefold())
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self._transaction() as db:
+            db.create_function("file_casefold", 1, str.casefold, deterministic=True)
+            total = db.execute("SELECT count(*) FROM source_files" + where, parameters).fetchone()[0]
+            # Python offsets need not fit SQLite's signed integer. Beyond total,
+            # the page is empty regardless, and no narrowing/coercion is needed.
+            rows = [] if offset >= total else db.execute(
+                "SELECT * FROM source_files" + where + " ORDER BY id ASC LIMIT ? OFFSET ?",
+                [*parameters, limit, offset]).fetchall()
+            return {"entries": [{"ref": self._ref(row["id"]), "revision": row["revision"],
+                                 "body": self._file_metadata(row)} for row in rows],
+                    "total": total, "offset": offset, "limit": limit}
 
     def _read_current(self, file):
         identity = self._identity(file)

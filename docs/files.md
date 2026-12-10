@@ -53,6 +53,7 @@ The File schema has its own version record and does not change SQLite
 | `handle(op, args, operation_id=command_id)` | Canonical arguments for `file.reference`, `file.create`, `source.capture`, or File `object.rename`; returns named public Refs. |
 | `read(request)` | Canonical `file_current` or `capture` ReadRequest; returns an Observation. |
 | `inspect(ref)` | `(revision, detached_body)` for one File or capture; runtime wraps this in its Snapshot with its own cursor. No source/body read. |
+| `query(text='', *, owner=None, owned=None, offset=0, limit=50)` | Detached live page of registered File metadata, ordered by stable File ID ascending. No contents read or publication. |
 | `retain(data, file=None, selection=None, parent=None, derived_from=())` | Internal exact-byte retention for bytes already consumed by runtime; returns a capture Ref without rereading a path. |
 | `recover()` | Complete pending File filesystem/metadata publication or raise with the journal preserved. Construction calls this too. |
 
@@ -114,6 +115,76 @@ pending. A `conflict` during pending publication requires reconciliation/recover
 not a false assertion that no physical effect occurred. SQLite errors remain
 visible exceptions with their original cause. No module method returns a public
 Receipt or claims a cursor.
+
+## Discover registered Files
+
+Use `store.query()` to find registered Files without remembering their IDs. Filters
+combine with AND: `text` matches a literal substring of the locator (`body.path`)
+after Unicode casefold; `owner` selects an exact same-workspace Ref; `owned` selects
+owned or external Files. For example, `store.query('STRASSE', owner=owner_ref,
+owned=True, limit=10)` also finds an owned locator containing `Straße`. Wildcards,
+regular expressions and SQL pattern characters have no special meaning.
+
+`text` must be a built-in strict Unicode string of at most 256 characters. `owner`
+is `None` or a Ref, and `owned` is `None` or a built-in bool. `offset` is a
+nonnegative built-in integer; `limit` is a built-in integer from 1 through 100.
+Bool and float offsets/limits are refused. Invalid types/Ref shapes give
+`invalid_command`, invalid pagination/owned selections give `invalid_selection`,
+overlong text gives `size_limit`, and surrogates give `invalid_utf8`. Messages do
+not echo selections. A foreign owner gives `missing_reference`; an unknown local
+owner gives an empty page. Query does not establish whether an owner exists.
+
+The result is `{"entries": [{"ref": Ref, "revision": revision, "body": metadata}],
+"total": matching_count, "offset": offset, "limit": limit}`. Each entry's revision
+and body are exactly the File metadata returned by `inspect`: `kind="file"`,
+`owner`, `path`, `owned`, `immutable`, `encoding="utf-8"`, and `sha256` for owned
+Files only. It includes missing external locators. Results are detached; mutating
+them never changes the store or an earlier observation.
+
+Each page reads the canonical `source_files` metadata in one existing read
+transaction, with the pending-publication check. It does not read retained bodies
+or captures, stat/open locators, refresh contents or run recovery. There is no
+second registry or schema change. Pages are live observations: registrations and
+renames between calls can change totals, membership and offset positions. Walking
+offset pages is not an immutable traversal of a changing workspace.
+
+### Compose the catalog read node
+
+`file_catalog_definition(code)` declares an ordinary empty-state node with read
+behavior and `local_read`, a `run` action input, one required `request` value input
+and one generic JSON `value` output. Retain the actual `plaina.sources` module
+bytes, pin their SHA256 and the installed wheel artifact in the ordinary Code
+record, and set `entrypoint="execute_catalog"`. Publish with `definition.put`,
+place with `graph.edit` and connect through ordinary value bindings. No additional
+Runtime command, catalog registration or host route is needed.
+
+The input Value is `{"kind":"json","value":{"text":"notes","owned":true,
+"offset":0,"limit":10}}`, wrapped in the usual input Observation. The request
+payload must be an object containing only query's parameter names; omitted names
+use query's defaults. An empty object requests the default page. The output Value
+is `{"kind":"json","value":page}`, where `page` is the unchanged query result.
+For example, connect it to the ordinary JSON Select node with path `["entries"]`
+or `["total"]`.
+
+The leaf validates and detaches the request before exactly one `sources.query`
+call. Strict JSON byte/Unicode limits and Runtime port/result validation apply;
+an invalid request or oversized result fails visibly without an empty-page
+fallback. Reduce `limit` if a page exceeds the aggregate JSON budget.
+
+Publishing, placing, connecting and current evaluation create no execution.
+Current evaluation observes current metadata without saving a result. An explicit
+`execution.submit` to `run` saves that occurrence's page in Runtime execution
+evidence. Later registrations or renames change a fresh read; saved results remain
+unchanged across reopen and replay of the original command ID. Saving an explicit
+observation legitimately persists Runtime execution records, separately from File
+metadata, contents, and explicit File publication.
+
+Direct and node queries return the existing `conflict` while File publication is
+pending, preserving the journal and records. The read never completes publication.
+The host must explicitly finish existing `recover()` (or reopen after resolving
+the obstruction), following [publication and recovery](#publication-and-recovery),
+then perform a new read. A failed execution has no successful output; correcting
+its request or completing host-owned recovery permits a later occurrence.
 
 ## Bytes, revisions and limits
 
