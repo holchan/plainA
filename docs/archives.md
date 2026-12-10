@@ -180,9 +180,69 @@ Text Values with capture and definition sources. Editing, connecting, inspecting
 and reopening do not publish Files. Evaluation reads retained bytes and does not
 refresh an external File or submit an execution.
 
+List and Text each append a `run` input action (cardinality `one`, null schema)
+after their existing value ports. Submit that action directly to retain an exact
+observation, independently of any downstream consumer:
+
+```python
+# list_node and text_node are placed instances with archive/member value inputs.
+receipt = runtime.invoke({"id": "retain-member-list", "op": "execution.submit", "args": {
+    "target": {"node": list_node, "port": "run"},
+    "expected_definition": runtime.inspect(list_node)["body"]["definition"]["revision"],
+    "inputs": {}, "parent": None}})
+if receipt["disposition"] != "accepted":
+    raise RuntimeError(receipt["error"])
+execution = receipt["refs"]["execution"]
+observation = runtime.read({"kind": "execution_output", "execution": execution, "port": "value"})
+if "error" in observation:
+    raise RuntimeError(observation["error"])
+# Use text_node and a fresh command id to retain the selected member text.
+```
+
+Preview returns a current observation without saving an execution. An explicit
+List/Text run saves its tagged output and consumed input/source evidence; reading
+that execution output after close/reopen never recomputes it. Both read the
+already retained base64 capture, so changing or deleting the external original
+affects neither saved nor current archive readings. The source digest identifies
+the base64 text, not the decoded ZIP; reading a member creates no member File or
+member capture provenance. Runtime may retain the member-name Text input as a
+derived capture, which is distinct from member contents.
+
+Connect List to ordinary JSON Select and Encode, or Text to Join, and connect a
+consumer to an explicit sink using value bindings. Graph bindings require equal
+schemas: refine Select's `input` schema to List's JSON array envelope when
+authoring that declaration. Capturing List/Text submits only that read occurrence;
+a value wire does not run a consumer, write the sink or publish a File. Request
+the sink's own action separately to write. Publication through `publish_text`
+remains a separate operation with the durability limits described above.
+
+To change a wired capture or selected member, use an ordinary state-bearing
+producer and `state.compare_set` with its current state revision. Preview and
+fresh explicit reads use the replacement, while prior execution outputs and
+ordered inputs retain the original evidence. Replaying the original identical
+accepted command returns its receipt without another read or effect; changed
+arguments under that ID return `command_conflict`.
+
+Previously persisted value-only List/Text declarations remain unchanged and can
+still preview after reopen. Direct submission of `run` on those declarations
+refuses `missing_port`. Publish the additive declaration with `definition.put`,
+then explicitly adopt its ref/revision using `graph.edit` with the composition's
+current `expected_revision` and an edit such as
+`{"kind": "adopt", "child": "list", "definition": new_definition}`. Adoption
+preserves instance identities, compatible state and historical records. There is
+no implicit migration or adoption.
+
 Read leaves report unsupported
 formats/transport as `unsupported_operation`, damaged or unsafe ZIPs as
 `invalid_command`, and preserve size, UTF-8 and selection error categories.
+Missing or wrongly tagged required inputs refuse before admission. A well-typed
+capture with bad base64, corrupt ZIP bytes, missing member, invalid UTF-8 or an
+oversized output can instead yield an accepted occurrence with status `failed`
+and null outputs. Inspect the execution and its structured error; acceptance
+alone is not success. Correct the producer state and explicitly submit a fresh
+command ID. Earlier failure evidence remains readable, and no truncated success
+or publication is produced.
+
 These operations do not provide streaming, interruption/resume, external writes
 or cross-owner transactions. Resource limits do not provide a hostile-code
 sandbox or a latency guarantee.
@@ -191,8 +251,8 @@ sandbox or a latency guarantee.
 
 The export leaf has a `run` input action, one required `selections` value input
 and one `value` output. It has empty state, read behavior and only `local_read`.
-Its entrypoint is `execute_export`; list/text declarations and entrypoints are
-unchanged. The input is a tagged JSON array, not a list of current File refs:
+Its entrypoint is `execute_export`; the export declaration and helpers retain
+their existing contract. The input is a tagged JSON array, not a list of current File refs:
 
 ```python
 selections = {"kind": "json", "value": [
