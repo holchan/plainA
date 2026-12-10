@@ -26,12 +26,28 @@ function stateSnapshot(state) {
 }
 
 function equalJSON(a, b) {
-  if (a === b) return true;
+  if (Object.is(a, b)) return true;
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object'
       || Array.isArray(a) !== Array.isArray(b)) return false;
   const keys = Object.keys(a);
   return keys.length === Object.keys(b).length
     && keys.every(key => Object.hasOwn(b, key) && equalJSON(a[key], b[key]));
+}
+
+function formatJSON(value, depth = 0) {
+  // State is already validated and detached. Stringify individual primitives so
+  // JSON escaping stays native, while numeric -0 remains a numeric token.
+  if (value === null || typeof value !== 'object') {
+    return Object.is(value, -0) ? '-0' : JSON.stringify(value);
+  }
+  const array = Array.isArray(value);
+  const entries = Object.entries(value);
+  if (!entries.length) return array ? '[]' : '{}';
+  const indent = '  '.repeat(depth + 1);
+  const items = entries.map(([key, item]) => indent
+    + (array ? '' : `${JSON.stringify(key)}: `) + formatJSON(item, depth + 1));
+  return (array ? '[\n' : '{\n') + items.join(',\n') + '\n'
+    + '  '.repeat(depth) + (array ? ']' : '}');
 }
 
 function hasDuplicateInputNames(text) {
@@ -168,7 +184,7 @@ export function mountInspector({ container, state, onChange }) {
     if (changedSelection || !equalJSON(previous.inputs, node.inputs)) {
       let draftMatches = false;
       try { draftMatches = equalJSON(parseInputs(inputs.value), node.inputs); } catch { /* Replace superseded invalid draft. */ }
-      if (changedSelection || !draftMatches) inputs.value = JSON.stringify(node.inputs, null, 2);
+      if (changedSelection || !draftMatches) inputs.value = formatJSON(node.inputs);
       validateInputs();
     }
     if (changedSelection || !equalJSON(previous, node)) status.textContent = '';
@@ -198,7 +214,7 @@ export function mountInspector({ container, state, onChange }) {
   reset.addEventListener('click', () => {
     if (destroyed || !current.node) return;
     label.value = current.node.label;
-    inputs.value = JSON.stringify(current.node.inputs, null, 2);
+    inputs.value = formatJSON(current.node.inputs);
     validateInputs();
     status.textContent = '';
   }, { signal: events.signal });
