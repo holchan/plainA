@@ -1,7 +1,7 @@
 # Select events and explicitly trigger a node
 
-`plaina.events` selects raw change hints and offers one synchronous explicit
-tick. Opening, editing, inspecting, projecting, matching and previewing submit
+`plaina.events` reads bounded change hints, selects them and offers one synchronous
+explicit tick. Opening, editing, inspecting, projecting, matching and previewing submit
 no work. A caller supplies both selected sources and exact authorized commands.
 There is no polling loop, background process or automatic continuation.
 
@@ -45,7 +45,7 @@ Selection preserves raw hint order, duplicates, cursor and reset flag; it never
 fabricates an occurrence or rewrites the input.
 
 `event_definition(code, operation)` declares `select`, `match`, `project`,
-`inspect` or `tick` using the ordinary `execute(context, inputs) -> outputs` ABI.
+`inspect`, `changes` or `tick` using the ordinary `execute(context, inputs) -> outputs` ABI.
 Inputs and `value` outputs declare the same tagged JSON type. For example,
 Project can select all four hint fields and connect its `value` to Match's
 `event` through an ordinary current-value binding. Evaluation resolves that
@@ -56,6 +56,87 @@ has an explicit `run` action and JSON `request` input. Its conservative effects
 are `local_read`, `local_commit`, `inference`; only those closed runtime effect
 kinds are supported. Installed event source must match the retained declaration
 digest, and the runtime enforces its installed artifact binding.
+
+## Compose Changes with Select
+
+Changes has empty state, `read` behavior, `local_read` effects, a `run` action,
+one required tagged JSON `request`, and the same tagged JSON `value` output as
+Select. The request contains exactly `cursor` and `limit`:
+
+```python
+request_value = {"kind": "json", "value": {"cursor": None, "limit": 32}}
+# A successful value output (inside the runtime's Observation envelope):
+result_value = {"kind": "json", "value": {
+    "changes": [{"ref": {"workspace": "workspace-example", "object": "text-example"},
+                 "revision": "state-example", "kind": "state", "command_id": "edit-1"}],
+    "cursor": "workspace-example:42", "reset": False,
+}}
+```
+
+`cursor` is null or a nonempty string of at most 256 characters. `limit` is a
+built-in Python integer from 1 through `MAX_BATCH` (64); booleans and floats,
+including `1.0`, are refused. Missing/extra fields, invalid selections and
+oversized JSON fail before any `runtime.changes` call. Each valid read delegates
+once with the supplied cursor and limit. Responses must have exactly `changes`,
+`cursor` and `reset`, valid raw hints, no more hints than requested, and at most
+262144 encoded JSON bytes. Malformed or oversized boundary responses and runtime
+failures remain visible errors; they never become successful empty batches.
+
+Using retained event `code` as in the example setup, publish Changes and Select
+with `event_definition(code, "changes")` and `event_definition(code, "select")`.
+Place them in the same composition with these settings and binding (the
+`*_definition` values are published `{ref, revision}` references):
+
+```python
+edits = [
+    {"kind": "add", "child": {
+        "key": "changes", "definition": changes_definition,
+        "settings": {"request": request_value},
+    }},
+    {"kind": "add", "child": {
+        "key": "select", "definition": select_definition,
+        "settings": {"selector": {"kind": "json", "value": {
+            "refs": [text_ref], "kinds": ["state"],
+        }}},
+    }},
+    {"kind": "connect", "binding": {
+        "source": {"child": "changes", "port": "value"},
+        "target": {"child": "select", "port": "batch"},
+        "order": 0, "read": "current",
+    }},
+]
+```
+
+Apply `edits` with the ordinary `graph.edit` command and the composition's current
+graph revision. Evaluating Select now resolves a fresh Changes page through the
+binding. Evaluation creates no execution, workspace commit or delivery and does
+not advance a Tick checkpoint. Publishing/placing nodes remain ordinary workspace
+edits. The direct equivalent is `changes(runtime, {"cursor": cursor, "limit": 32})`
+followed by `select(batch, selector)`.
+
+The caller owns cursor progression. Pass the returned cursor to read the next
+page; reuse an earlier cursor to read that range again. Empty pages are valid.
+Selection preserves the page cursor even when it removes every hint, so advance
+using the returned cursor rather than a selected hint's position. Changes stores
+no cursor, dedupe ledger, observation state or subscription.
+
+Foreign, malformed and future cursor strings within the string bound reach
+Runtime unchanged and retain its empty reset response with the current cursor.
+Changes and Select preserve `reset`, order, duplicates and nullable `command_id`
+even if a boundary returns reset with hints. They synthesize no work and inspect
+no selected objects. A caller handles reset explicitly, for example by separately
+inspecting current objects and choosing a new observation baseline. Hints identify
+possible changes; their revisions are historical observations, not proof of
+current truth or authorization to execute anything.
+
+An explicit `execution.submit` to Changes' `run` with a caller-chosen identity
+saves that occurrence's batch. Later edits, close/reopen and replay of the same
+command preserve the saved observation; a fresh read can see later hints. The
+explicit reader itself legitimately adds closure and execution hints, including
+its accepted/running records before the read and its terminal record afterward.
+Those hints remain in the stream. Explicit capture does not tick or deliver work.
+
+## Explicit Tick
 
 The tick request is:
 
@@ -202,7 +283,9 @@ check bounds, state conflicts and public error records; and evaluate connected
 event nodes through the installed runtime. Real file checks cover a failed sink
 and injected mismatched receipts. A subprocess exits after a sink write to check
 pending state and reopen without replay. The tests do not call a live inference
-provider.
+provider. Changes tests also compare complete persisted records and a real sink
+sentinel across repeated evaluation, traverse ordered pages, check cursor reuse
+and reset, count real boundary calls, and reopen/replay a saved explicit batch.
 
 Automatic scheduling, durable wake delivery, streaming, external writes,
 interrupt/resume, multi-owner transactions and cross-owner draft clearing are
