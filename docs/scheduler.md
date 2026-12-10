@@ -204,6 +204,12 @@ creates no threads: default draining leaves accepted work queued for a future
 host. A stopped scheduler cannot restart. Callbacks cannot join or wait for
 unfinished work in their own scheduler.
 
+A claim or queue-read failure also halts draining, but does not request
+cancellation. A later default `stop()` joins workers while preserving the
+original `scheduler.error` and unclaimed queued work. Admissions acknowledged
+after that failure remain accepted. Only an explicit `cancel_pending=True`
+request authorizes shutdown cancellation, including for late acknowledgements.
+
 ## Custom adapters and verification
 
 Custom queue adapters may implement the same normalized operations as
