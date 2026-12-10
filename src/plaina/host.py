@@ -3,6 +3,7 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
+import re
 import signal
 import socket
 import threading
@@ -11,6 +12,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from .api import ApiError, MAX_BYTES, decode, encode, validate_record
 from .runtime import open_workspace
+from .run_history import MAX_PAGE_SIZE, RunHistory
+from .telemetry import Telemetry
 
 
 ASSETS = {"/index.html": "text/html; charset=utf-8"}
@@ -21,6 +24,7 @@ for _name in ("components", "workbench", "canvas", "tabs", "inspector", "palette
 REQUEST_TIMEOUT = 5
 MAX_CONNECTIONS = 16
 REJECTION_TIMEOUT = 1
+MAX_TELEMETRY_QUERY = 4096
 
 
 class _HTTPError(Exception):
@@ -255,6 +259,35 @@ class _Handler(BaseHTTPRequestHandler):
                 "more": len(page["changes"]) == int(limit),
                 "snapshots": [runtime.inspect(ref) for ref in refs.values()]}
 
+    def _telemetry(self, query):
+        if len(query) > MAX_TELEMETRY_QUERY:
+            raise _HTTPError(413, "size_limit", "Telemetry query exceeds 4096 encoded characters")
+        if not query.isascii() or re.search(r"%(?![0-9a-fA-F]{2})", query):
+            raise _HTTPError(400, "invalid_query", "Use UTF-8 URL-encoded query parameters")
+        try:
+            params = parse_qs(query, keep_blank_values=True, strict_parsing=True,
+                              errors="strict", max_num_fields=4)
+        except (ValueError, UnicodeError):
+            raise _HTTPError(400, "invalid_query", "Use limit, status, target and cursor parameters") from None
+        if set(params) - {"limit", "status", "target", "cursor"} or any(len(v) != 1 for v in params.values()):
+            raise _HTTPError(400, "invalid_query", "Use each telemetry parameter at most once")
+        selection = {key: values[0] for key, values in params.items()}
+        limit = selection.get("limit", "100")
+        if (not limit.isascii() or not limit.isdecimal() or len(limit) > 4
+                or not 1 <= int(limit) <= MAX_PAGE_SIZE):
+            raise _HTTPError(400, "invalid_query", "Telemetry limit must be 1..1000")
+        selection["limit"] = int(limit)
+        for key in ("target", "cursor"):
+            if key in selection:
+                try:
+                    value = decode(selection[key].encode("utf-8"))
+                except ApiError:
+                    raise _HTTPError(400, "invalid_query", "Target and cursor must be strict JSON objects") from None
+                if type(value) is not dict:
+                    raise _HTTPError(400, "invalid_query", "Target and cursor must be JSON objects")
+                selection[key] = value
+        return Telemetry(RunHistory(self.server.runtime.workspace)).snapshot(**selection)
+
     def _route(self):
         self._check_local()
         try:
@@ -268,6 +301,8 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command in ("GET", "HEAD"):
             if path == "/api/snapshot":
                 return self._snapshot(url.query)
+            if path == "/api/telemetry":
+                return self._telemetry(url.query)
             if url.query:
                 raise _HTTPError(400, "invalid_query", "This route accepts no query")
             if path == "/api/describe":

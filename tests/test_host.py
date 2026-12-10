@@ -12,7 +12,8 @@ import sqlite3
 import subprocess
 import sys
 import threading
-from urllib.parse import quote
+import os
+from urllib.parse import quote, urlencode
 import uuid
 
 import pytest
@@ -20,6 +21,7 @@ import pytest
 from plaina import host
 from plaina.api import MAX_BYTES
 from plaina.runtime import open_workspace
+from test_run_history import durable_rows, node as history_node
 
 
 @contextmanager
@@ -65,6 +67,183 @@ def command(server, op, args, command_id=None, expected=200):
 
 def inspect(server, ref):
     return api(server, "POST", "/api/inspect", ref)
+
+
+def telemetry_path(**selection):
+    params = {key: json.dumps(value) if isinstance(value, dict) else value
+              for key, value in selection.items()}
+    return "/api/telemetry?" + urlencode(params)
+
+
+def play(server, target, command_id):
+    return command(server, "execution.submit", {
+        "target": {"node": target, "port": "run"}, "inputs": {}, "parent": None,
+        "expected_definition": inspect(server, target)["body"]["definition"]["revision"]}, command_id)
+
+
+def test_telemetry_filters_pages_and_read_only_evidence_survive_host_reopen(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    sentinel = tmp_path / "effects.txt"
+    source = f'''
+from pathlib import Path
+def execute(context, inputs):
+    with Path({str(sentinel)!r}).open("a") as stream: stream.write("effect\\n")
+    return {{"value":{{"kind":"text","value":"private-execution-output"}}}}
+'''
+    with serving(workspace) as server:
+        assert api(server, path="/api/telemetry") == {
+            "executions": [], "next_cursor": None, "through": f"{server.runtime.workspace.id}:0"}
+        first = history_node(server.runtime, source, effects=["local_commit"])
+        other = history_node(server.runtime)
+        broken = history_node(server.runtime, 'def execute(context, inputs): return {"undeclared": None}')
+        refs = [play(server, first, f"play-{index}")["refs"]["execution"] for index in range(4)]
+        play(server, other, "other-target")
+        failed_receipt = play(server, broken, "failed-result")
+        canonical = inspect(server, failed_receipt["refs"]["execution"])
+        selected = {"limit": 1, "status": "succeeded", "target": first}
+        initial = api(server, path=telemetry_path(**selected))
+        assert initial["executions"][0]["ref"] == refs[-1]
+        continuation = telemetry_path(**selected, cursor=initial["next_cursor"])
+        expected = api(server, path=continuation)
+        assert expected["executions"][0]["ref"] == refs[-2]
+        assert expected["through"] == initial["through"]
+        newer = play(server, first, "newer")["refs"]["execution"]
+        database = server.runtime.workspace.database
+        before = durable_rows(database)
+        effects_before = sentinel.read_bytes()
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("Telemetry attempted execution, a write or a new workspace")
+
+        with monkeypatch.context() as guard:
+            guard.setattr(server.runtime, "invoke", forbidden)
+            guard.setattr(server.runtime, "_run", forbidden)
+            guard.setattr(server.runtime.workspace, "write", forbidden)
+            guard.setattr(server.runtime.sources, "read", forbidden)
+            guard.setattr(host, "open_workspace", forbidden)
+            assert api(server, path=continuation) == expected
+            found = list(initial["executions"])
+            cursor = initial["next_cursor"]
+            while cursor is not None:
+                page = api(server, path=telemetry_path(**selected, cursor=cursor))
+                assert page["through"] == initial["through"]
+                assert len(page["executions"]) <= 1
+                found.extend(page["executions"])
+                cursor = page["next_cursor"]
+            assert [row["ref"] for row in found] == refs[::-1]
+            assert api(server, path=telemetry_path(limit=1))["executions"][0]["ref"] == newer
+            failed = api(server, path=telemetry_path(status="failed"))["executions"]
+            assert len(failed) == 1
+            row = failed[0]
+            assert row["revision"] == canonical["revision"]
+            for key in ("status", "dispatch", "target", "command_id"):
+                assert row[key] == canonical["body"][key]
+            assert row["status"] == "failed" and row["error_code"] == "invalid_result"
+            assert row["receipt"]["disposition"] == "accepted"
+            for row in found + failed:
+                assert row["id"] == row["execution_id"] == row["ref"]["object"]
+                assert row["startedAt"] is row["finishedAt"] is row["usage"] is None
+                assert set(row["timings"].values()) == {None}
+            assert all(row["status"] == "succeeded" and row["dispatch"] == "observed" for row in found)
+            assert "private-execution-output" not in json.dumps(found)
+            status, headers, data = request(server, "HEAD", continuation)
+            assert status == 200 and data == b""
+            assert headers["Cache-Control"] == "no-store"
+            assert int(headers["Content-Length"]) > 0
+            assert durable_rows(database) == before
+            assert sentinel.read_bytes() == effects_before == ((b"effect" + os.linesep.encode()) * 5)
+    with serving(workspace) as reopened:
+        assert api(reopened, path=continuation) == expected
+        assert api(reopened, path=telemetry_path(limit=1))["executions"][0]["ref"] == newer
+        assert durable_rows(reopened.runtime.workspace.database) == before
+        assert sentinel.read_bytes() == effects_before
+
+
+def test_telemetry_preserves_recovered_unknown_dispatch_without_repeating_effect(tmp_path):
+    workspace = tmp_path / "workspace"
+    sentinel = tmp_path / "effect.txt"
+    with serving(workspace) as server:
+        target = history_node(server.runtime, f'''
+from pathlib import Path
+import os
+def execute(context, inputs):
+    with Path({str(sentinel)!r}).open("a") as stream:
+        stream.write("effect\\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os._exit(23)
+''', effects=["local_commit"])
+        submission = {"id": "crash", "op": "execution.submit", "args": {
+            "target": {"node": target, "port": "run"}, "inputs": {}, "parent": None,
+            "expected_definition": inspect(server, target)["body"]["definition"]["revision"]}}
+    result = subprocess.run([sys.executable, "-c", '''
+import json, sys
+from plaina.runtime import open_workspace
+with open_workspace(sys.argv[1]) as runtime: runtime.invoke(json.loads(sys.argv[2]))
+''', str(workspace), json.dumps(submission)], capture_output=True, text=True, timeout=20,
+        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+    assert result.returncode == 23, result.stderr
+    with serving(workspace) as server:
+        before = durable_rows(server.runtime.workspace.database)
+        for _ in range(2):
+            page = api(server, path=telemetry_path(status="interrupted", target=target))
+            assert len(page["executions"]) == 1
+            row = page["executions"][0]
+            assert row["status"] == "interrupted" and row["dispatch"] == "unknown"
+            assert row["error_code"] == "dispatch_unknown"
+            assert row["receipt"]["disposition"] == "accepted"
+            assert row["usage"] is row["startedAt"] is row["finishedAt"] is None
+            assert set(row["timings"].values()) == {None}
+        assert durable_rows(server.runtime.workspace.database) == before
+        assert sentinel.read_bytes() == b"effect" + os.linesep.encode()
+
+
+@pytest.mark.parametrize("query", [
+    "limit", "limit=", "limit=0", "limit=1001", "limit=-1", "limit=1.5", "limit=true",
+    "limit=1&limit=2", "status=failed&status=failed", "target=%7B%7D&target=%7B%7D",
+    "cursor=%7B%7D&cursor=%7B%7D", "other=x", "limit=1&status=failed&target=x&cursor=x&other=x",
+    "status=%", "status=%GG", "status=%FF", "target=", "target=null", "target=[]", "target={",
+    "target=%7B%22object%22%3A%22a%22%2C%22object%22%3A%22b%22%7D",
+    "cursor=", "cursor=null", "cursor=true", "cursor={", "cursor=%7B%22x%22%3ANaN%7D",
+])
+def test_telemetry_rejects_malformed_or_duplicate_queries(server, query):
+    result = api(server, path="/api/telemetry?" + query, expected=400)
+    assert result["error"]["code"] == "invalid_query"
+    assert set(result) == {"error"}
+    assert set(result["error"]) == {"code", "message", "refs", "evidence"}
+
+
+@pytest.mark.parametrize("selection", [{"status": "finished"}, {"status": ""}, {"target": {}}, {"cursor": {}}])
+def test_telemetry_keeps_canonical_selection_errors_visible(server, selection):
+    assert api(server, path=telemetry_path(**selection), expected=400)["error"]["code"] == "invalid_selection"
+
+
+def test_telemetry_rejects_changed_foreign_and_future_cursors(server):
+    target = history_node(server.runtime)
+    for index in range(2):
+        play(server, target, f"play-{index}")
+    page = api(server, path=telemetry_path(limit=1))
+    cursor = page["next_cursor"]
+    for selection in [
+        {"cursor": cursor, "status": "succeeded"}, {"cursor": cursor, "target": target},
+        {"cursor": {**cursor, "workspace": "foreign"}}, {"cursor": {**cursor, "through": 2**63 - 1}},
+        {"cursor": {**cursor, "before": -1}}, {"cursor": {**cursor, "version": 2}},
+    ]:
+        assert api(server, path=telemetry_path(**selection), expected=400)["error"]["code"] == "invalid_selection"
+    foreign = {**target, "workspace": "foreign"}
+    assert api(server, path=telemetry_path(target=foreign), expected=404)["error"]["code"] == "missing_reference"
+
+
+def test_telemetry_preserves_query_request_line_and_origin_bounds(server):
+    assert api(server, path="/api/telemetry?cursor=" + "x" * 4097, expected=413)["error"]["code"] == "size_limit"
+    assert api(server, path="/api/telemetry?cursor=" + "x" * 65536, expected=414)["error"]["code"] == "http_error"
+    for headers, error in [
+        ({"Host": "remote.example"}, "forbidden_host"),
+        ({"Origin": "https://remote.example"}, "forbidden_origin"),
+        ({"Sec-Fetch-Site": "cross-site"}, "forbidden_origin"),
+    ]:
+        status, _, data = request(server, path="/api/telemetry", headers=headers)
+        assert status == 403 and json.loads(data)["error"]["code"] == error
 
 
 def test_packaged_assets_are_exact_bytes_and_head_has_no_body(server):
