@@ -345,6 +345,8 @@ def event_definition(code, operation):
     effects = ["local_read"] if operation in ("inspect", "changes") else []
     if operation in ("tick", "changes"):
         ports.insert(0, {"id": "run", "direction": "in", "mode": "action", "cardinality": "one", "type": {"type": "null"}})
+    else:
+        ports.append({"id": "run", "direction": "in", "mode": "action", "cardinality": "one", "type": {"type": "null"}})
     if operation == "tick":
         behavior, effects = "explicit", ["local_read", "local_commit", "inference"]
         state = {"schema": detached(STATE_SCHEMA), "initial": initial_state()}
