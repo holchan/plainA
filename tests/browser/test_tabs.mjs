@@ -1337,3 +1337,365 @@ test('two mounts isolate drags; destroy stops edge scrolling and retained DOM st
   assert.deepEqual(await order(), ['notes','flow','results','archive']);
   await assertPointerInput();
 });
+
+const retry = '#first [data-action="retry"]';
+const reportingInput = {...pointerInput, tabs:[
+  pointerInput.tabs[0], pointerInput.tabs[1],
+  {...pointerInput.tabs[2], title:'<img src=x onerror="throw 1"> 漢字 Ω',
+    metadata:JSON.parse('{"__proto__":{"polluted":true},"rows":[1,null,"🧭"]}')},
+  pointerInput.tabs[3],
+], context:{label:'</script> café', flags:[false,0,null]}};
+// Explicit ID order/selection is the oracle; only unchanged fixture metadata is reused.
+const expectedReport = (ids, activeId) => ({...reportingInput,
+  tabs:ids.map(id => reportingInput.tabs.find(tab => tab.id === id)), activeId});
+
+async function prepareReporting() {
+  await preparePointer();
+  await cdp.evaluate(`view.destroy();
+    window.reportingInput = JSON.parse(${JSON.stringify(JSON.stringify(reportingInput))});
+    window.hostThrows = true;
+    window.mutateArgument = false;
+    window.hostHook = () => {};
+    window.argumentsSeen = [];
+    window.changes = [];
+    const form = document.createElement('form');
+    document.querySelector('main').append(form);
+    form.append(document.querySelector('#first'));
+    view = mountTabs({container:document.querySelector('#first'),state:reportingInput,
+      onChange: next => {
+        changes.push(structuredClone(next));
+        argumentsSeen.push(next);
+        hostHook(next);
+        if (mutateArgument) {
+          next.tabs[0]?.metadata?.draft?.push('host mutation');
+          next.tabs.reverse();
+          next.tabs.length = 0;
+          next.activeId = 'host mutation';
+          next.context.flags.push('host mutation');
+        }
+        if (hostThrows) throw {
+          get message() { effects.push('read error message'); return '<img src=x onerror="throw 2">'; },
+          toString() { effects.push('stringify error'); return 'private host detail'; },
+        };
+      }});
+    window.resourceBaseline = performance.getEntriesByType('resource').map(entry => entry.name);`);
+}
+
+async function assertReporting(visible = true) {
+  assert.deepEqual(await cdp.evaluate(`(() => {
+    const button = document.querySelector(${JSON.stringify(retry)});
+    const alert = button.closest('[role="alert"]');
+    return {visible:button.getClientRects().length > 0,type:button.type,
+      label:button.textContent,message:alert.textContent,images:alert.querySelectorAll('img').length};
+  })()`), {visible,type:'button',label:'Retry tab edit',
+    message:'Tab edit report is unconfirmed. Retry tab edit',images:0});
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+  assert.deepEqual(await cdp.evaluate(`performance.getEntriesByType('resource').map(entry => entry.name)`),
+    await cdp.evaluate('resourceBaseline'));
+  assert.deepEqual(await cdp.evaluate(`[document.querySelector('#content') === content,
+    document.querySelector('#unsent').value]`), [true,'Unsent 漢字 draft']);
+}
+
+async function assertReportState(expected, focus) {
+  assert.deepEqual(await order(), expected.tabs.map(tab => tab.id));
+  assert.equal(await selected(), expected.activeId);
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('#first [role="tab"]'),
+    element => element.textContent)`), expected.tabs.map(tab => tab.title));
+  if (focus) assert.deepEqual(await focused(), focus);
+}
+
+for (const [action, ids, activeId, focus] of [
+  ['activation',['notes','flow','results','archive'],'flow','flow'],
+  ['navigation',['notes','flow','results','archive'],'flow','flow'],
+  ['Delete',['flow','results','archive'],'results','results'],
+  ['keyboard reorder',['flow','notes','results','archive'],'results','notes'],
+  ['mouse drop',['flow','results','archive','notes'],'results','notes'],
+]) {
+  test(`a throwing ${action} report retains the exact usable proposal for pointer and keyboard Retry`, async () => {
+    await prepareReporting();
+    await cdp.evaluate('mutateArgument = true');
+    if (action === 'activation') await click(tab('flow'));
+    else if (action === 'mouse drop') {
+      const end = await beginDrag();
+      await mouse('mouseReleased', end);
+      await assertNoGestureResources();
+    } else {
+      await cdp.evaluate(`document.querySelector(${JSON.stringify(tab('notes'))}).focus()`);
+      await key(action === 'Delete' ? 'Delete' : 'ArrowRight', action === 'keyboard reorder' ? 10 : 0);
+    }
+    const expected = expectedReport(ids, activeId);
+    await assertReportState(expected, ['activate',focus]);
+    assert.deepEqual(await cdp.evaluate('changes'), [expected]);
+    await assertReporting();
+    await click(retry);
+    await assertReportState(expected, ['retry',null]);
+    assert.deepEqual(await cdp.evaluate('changes'), [expected,expected]);
+    await assertReporting();
+    await cdp.evaluate('hostThrows = false');
+    await key('Enter');
+    assert.deepEqual(await cdp.evaluate('changes'), [expected,expected,expected]);
+    await assertReportState(expected, ['activate',activeId]);
+    await assertReporting(false);
+    assert.equal(await cdp.evaluate(`argumentsSeen[0] !== argumentsSeen[1]
+      && argumentsSeen[1] !== argumentsSeen[2]
+      && argumentsSeen[0].context !== argumentsSeen[1].context
+      && argumentsSeen[1].context.flags !== argumentsSeen[2].context.flags`), true);
+    assert.deepEqual(await cdp.evaluate('reportingInput'), reportingInput);
+    if (action === 'Delete') {
+      await click(reopen);
+      assert.deepEqual(await latest(), expectedReport(['notes','flow','results','archive'],'notes'));
+      assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(reopen)}).disabled`), true);
+    } else {
+      assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(reopen)}).disabled`), true);
+    }
+  });
+}
+
+test('failed close and reopen reports preserve the next Reopen identity and original position', async () => {
+  await prepareReporting();
+  const afterFlow = expectedReport(['notes','results','archive'],'results');
+  const afterArchive = expectedReport(['notes','results'],'results');
+  const reopenArchive = expectedReport(['notes','results','archive'],'archive');
+  const reopenFlow = expectedReport(['notes','flow','results','archive'],'flow');
+  await click(close('flow'));
+  await assertReportState(afterFlow, ['activate','results']);
+  await assertReporting();
+  await click(retry);
+  await click(close('archive'));
+  await assertReportState(afterArchive, ['activate','results']);
+  await click(retry);
+  await click(reopen);
+  await assertReportState(reopenArchive, ['activate','archive']);
+  await assertReporting();
+  await click(retry);
+  await cdp.evaluate('hostThrows = false');
+  // Retry must not have popped the older flow entry or pushed archive again.
+  await click(reopen);
+  await assertReportState(reopenFlow, ['activate','flow']);
+  assert.deepEqual(await cdp.evaluate('changes'),
+    [afterFlow,afterFlow,afterArchive,afterArchive,reopenArchive,reopenArchive,reopenFlow]);
+  assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(reopen)}).disabled`), true);
+  await assertReporting(false);
+});
+
+test('Retry remains usable when every tab is closed and does not change the closed stack', async () => {
+  await prepareReporting();
+  const expected = [
+    expectedReport(['flow','results','archive'],'results'),
+    expectedReport(['results','archive'],'results'),
+    expectedReport(['archive'],'archive'),
+    expectedReport([],null),
+  ];
+  for (const id of ['notes','flow','results','archive']) await click(close(id));
+  await assertReportState(expected[3], ['reopen',null]);
+  await assertReporting();
+  await click(retry);
+  await key(' ');
+  await cdp.evaluate('hostThrows = false');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate('changes'), [...expected,expected[3],expected[3],expected[3]]);
+  await assertReportState(expected[3], ['reopen',null]);
+  await assertReporting(false);
+  for (const [id,ids] of [
+    ['archive',['archive']], ['results',['results','archive']],
+    ['flow',['flow','results','archive']], ['notes',['notes','flow','results','archive']],
+  ]) {
+    await click(reopen);
+    const state = expectedReport(ids,id);
+    expected.push(state);
+    await assertReportState(state, ['activate',id]);
+  }
+  assert.deepEqual(await cdp.evaluate('changes'),
+    [...expected.slice(0,4),expected[3],expected[3],expected[3],...expected.slice(4)]);
+  assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(reopen)}).disabled`), true);
+});
+
+test('no-ops, focus and composition recovery and cancelled drags retain a report until an explicit attempt', async () => {
+  await prepareReporting();
+  await click(tab('notes'));
+  const notes = expectedReport(['notes','flow','results','archive'],'notes');
+  await click(tab('notes'));
+  await key('ArrowLeft',10);
+  await cdp.evaluate(`document.querySelector(${JSON.stringify(tab('archive'))}).focus()`);
+  await key('Home');
+  await assertReportState(notes, ['activate','notes']);
+  await cdp.evaluate(`document.activeElement.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}))`);
+  await key('ArrowRight');
+  await cdp.evaluate(`document.activeElement.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}))`);
+  const end = await beginDrag();
+  await key('Escape');
+  await mouse('mouseReleased',end);
+  await assertNoGestureResources();
+  assert.deepEqual(await cdp.evaluate('changes'), [notes]);
+  await assertReporting();
+  await click(retry);
+  assert.deepEqual(await cdp.evaluate('changes'), [notes,notes]);
+  await click(tab('flow'));
+  const flow = expectedReport(['notes','flow','results','archive'],'flow');
+  await click(retry);
+  assert.deepEqual(await cdp.evaluate('changes'), [notes,notes,flow,flow]);
+  await cdp.evaluate('hostThrows = false');
+  await key('Tab');
+  await click(tab('results'));
+  const results = expectedReport(['notes','flow','results','archive'],'results');
+  assert.deepEqual(await cdp.evaluate('changes'), [notes,notes,flow,flow,results]);
+  await assertReportState(results, ['activate','results']);
+  await assertReporting(false);
+});
+
+test('invalid authoritative replacement preserves Retry; a valid replacement supersedes it silently', async () => {
+  await prepareReporting();
+  await click(close('flow'));
+  const proposal = expectedReport(['notes','results','archive'],'results');
+  const rejected = await cdp.evaluate(`(() => {
+    try { view.setState({...reportingInput, activeId:'missing'}); return false; }
+    catch (error) { return error instanceof TypeError; }
+  })()`);
+  assert.equal(rejected,true);
+  await assertReportState(proposal, ['activate','results']);
+  await assertReporting();
+  await click(retry);
+  assert.deepEqual(await cdp.evaluate('changes'), [proposal,proposal]);
+  await cdp.evaluate(`view.setState({...reportingInput,
+    tabs:[reportingInput.tabs[3],reportingInput.tabs[0]],activeId:'archive'})`);
+  const replacement = expectedReport(['archive','notes'],'archive');
+  await assertReportState(replacement, ['activate','archive']);
+  await assertReporting(false);
+  assert.deepEqual(await cdp.evaluate('changes'), [proposal,proposal]);
+  await cdp.evaluate('hostThrows = false');
+  await click(reopen);
+  assert.deepEqual(await latest(), expectedReport(['archive','flow','notes'],'flow'));
+});
+
+for (const trigger of ['edit','retry']) {
+  for (const authority of ['echo','override','invalid']) {
+    test(`${authority} setState inside a throwing ${trigger} callback has the correct precedence`, async () => {
+      await prepareReporting();
+      const proposal = expectedReport(['notes','flow','results','archive'],'flow');
+      if (trigger === 'retry') await click(tab('flow'));
+      await cdp.evaluate(`hostHook = next => {
+        ${authority === 'invalid' ? `try { view.setState({...next,activeId:'missing'}); }
+          catch (error) { if (!(error instanceof TypeError)) throw error; }`
+          : `view.setState(${authority === 'echo' ? 'next' : 'reportingInput'});`}
+      };`);
+      if (trigger === 'retry') await click(retry);
+      else await click(tab('flow'));
+      assert.deepEqual(await cdp.evaluate('changes'), trigger === 'retry' ? [proposal,proposal] : [proposal]);
+      const focus = trigger === 'edit' || authority === 'echo' ? ['activate','flow']
+        : authority === 'override' ? ['activate','results'] : ['retry',null];
+      await assertReportState(authority === 'override' ? reportingInput : proposal, focus);
+      await assertReporting(authority === 'invalid');
+      await cdp.evaluate('hostHook = () => {}; hostThrows = false');
+      if (authority === 'invalid') {
+        await click(retry);
+        assert.deepEqual(await latest(), proposal);
+      } else {
+        // A same-state echo still advances authority; no stale Retry can remain.
+        await cdp.evaluate(`document.querySelector(${JSON.stringify(retry)}).click()`);
+        assert.equal(await cdp.evaluate('changes.length'), trigger === 'retry' ? 2 : 1);
+      }
+    });
+  }
+}
+
+test('keyboard Retry cancels an unfinished real drag before reporting and later release is inert', async () => {
+  await prepareReporting();
+  await click(tab('flow'));
+  const proposal = expectedReport(['notes','flow','results','archive'],'flow');
+  const end = await beginDrag();
+  assert.equal(await markerCount(),1);
+  await cdp.evaluate(`document.querySelector(${JSON.stringify(retry)}).focus();
+    hostHook = () => {
+      window.cleanupAtReport = {
+        frames:pendingFrames.size,
+        markers:document.querySelectorAll('#first .plaina-tabs-insertion').length,
+        captured:document.querySelector('#first [role="tablist"]').hasPointerCapture(pointerId),
+      };
+    };`);
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate('cleanupAtReport'), {frames:0,markers:0,captured:false});
+  await assertNoGestureResources();
+  await mouse('mouseReleased',end);
+  await cdp.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  assert.deepEqual(await cdp.evaluate('changes'), [proposal,proposal]);
+  await assertReportState(proposal, ['retry',null]);
+  await assertReporting();
+});
+
+async function listenersOn(expression) {
+  const {result} = await cdp.call('Runtime.evaluate', {expression});
+  try {
+    const {listeners} = await cdp.call('DOMDebugger.getEventListeners', {objectId:result.objectId});
+    return listeners.length;
+  } finally {
+    await cdp.call('Runtime.releaseObject', {objectId:result.objectId});
+  }
+}
+
+test('two unconfirmed mounts retain independent proposals and authoritative recovery', async () => {
+  await prepareReporting();
+  await cdp.evaluate(`window.otherChanges = [];
+    window.other = mountTabs({container:document.querySelector('#second'),state:reportingInput,
+      onChange: next => {otherChanges.push(next); throw new Error('Other host report');}});`);
+  await click(close('flow'));
+  const first = expectedReport(['notes','results','archive'],'results');
+  await click('#second [data-action="close"][data-id="notes"]');
+  const second = expectedReport(['flow','results','archive'],'results');
+  await click('#second [data-action="retry"]');
+  assert.deepEqual(await cdp.evaluate('changes'), [first]);
+  assert.deepEqual(await cdp.evaluate('otherChanges'), [second,second]);
+  await cdp.evaluate('other.setState(reportingInput)');
+  await assertReporting();
+  assert.equal(await cdp.evaluate(`document.querySelector('#second [role="alert"]').hidden`), true);
+  await click(retry);
+  assert.deepEqual(await cdp.evaluate('changes'), [first,first]);
+  await cdp.evaluate('other.destroy()');
+});
+
+for (const trigger of ['edit','retry']) {
+  for (const throws of [false,true]) {
+    test(`destroy inside a ${throws ? 'throwing' : 'normal'} ${trigger} callback leaves retained Retry inert`, async () => {
+      await prepareReporting();
+      await cdp.evaluate(`window.otherChanges = [];
+        window.other = mountTabs({container:document.querySelector('#second'),state:reportingInput,
+          onChange: next => otherChanges.push(next)});`);
+      await click(tab('flow'));
+      const flow = expectedReport(['notes','flow','results','archive'],'flow');
+      await assertReporting();
+      assert.ok(await listenersOn(`document.querySelector('#first .plaina-tabs')`) > 0);
+      assert.ok(await listenersOn(`document.querySelector('#first [role="tablist"]')`) > 0);
+      await cdp.evaluate(`hostThrows = ${throws};
+        hostHook = () => {
+          window.retained = document.querySelector('#first .plaina-tabs');
+          window.retainedRetry = retained.querySelector('[data-action="retry"]');
+          view.destroy();
+          window.postDestroyMutations = [];
+          window.observer = new MutationObserver(records => postDestroyMutations.push(...records.map(r => r.type)));
+          observer.observe(retained, {subtree:true,attributes:true,childList:true,characterData:true});
+        };`);
+      if (trigger === 'retry') await click(retry);
+      else await click(close('notes'));
+      const finalProposal = trigger === 'retry' ? flow : expectedReport(['flow','results','archive'],'flow');
+      assert.deepEqual(await cdp.evaluate('changes'), [flow,finalProposal]);
+      assert.deepEqual(await cdp.evaluate('postDestroyMutations'), [], 'No status or DOM writes after callback teardown');
+      assert.equal(await cdp.evaluate(`document.querySelector('#first .plaina-tabs')`), null);
+      assert.deepEqual(await order('#second'), ['notes','flow','results','archive']);
+      await cdp.evaluate(`view.destroy(); view.setState(reportingInput);
+        document.querySelector('#first').append(retained);`);
+      for (const expression of ['retained','retained.querySelector(\'[role="tablist"]\')','retainedRetry','window']) {
+        assert.equal(await listenersOn(expression),0, `No retained listeners on ${expression}`);
+      }
+      await click(retry);
+      await key('Enter');
+      await key(' ');
+      await cdp.evaluate('retainedRetry.remove(); retainedRetry.click(); retained.append(retainedRetry)');
+      await click(tab('flow'));
+      await key('Delete');
+      assert.deepEqual(await cdp.evaluate('changes'), [flow,finalProposal]);
+      await click('#second [data-action="close"][data-id="archive"]');
+      assert.deepEqual(await cdp.evaluate('otherChanges'), [expectedReport(['notes','flow','results'],'results')]);
+      assert.deepEqual(await cdp.evaluate('effects'), []);
+      await cdp.evaluate('observer.disconnect(); other.destroy()');
+    });
+  }
+}
