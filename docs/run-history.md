@@ -32,7 +32,7 @@ the history adapter only observes those published facts.
 | Call | Result |
 | --- | --- |
 | `RunHistory(workspace)` | Borrow an actual open `plaina.workspace.Workspace`. |
-| `page(limit=100, cursor=None, status=None, target=None, parent=None)` | `{records, next_cursor, through}`; at most 1,000 records, newest creation first. |
+| `page(limit=100, cursor=None, status=None, target=None, parent=None, target_port=None)` | `{records, next_cursor, through}`; at most 1,000 records, newest creation first. |
 | `get(execution)` | One current summary for an execution Ref. |
 | `receipt(command_id)` | One persisted command receipt summary, or `None` if absent. |
 
@@ -45,6 +45,24 @@ aggregation of a composition into its children or a “last output” lookup.
 For example, `history.page(limit=10, status="failed", target=node_ref)` selects
 failed executions on that instance. Continue with both the returned cursor and
 the same filters. The page size may change between calls.
+
+`target_port` selects the exact captured action input name. Omitted or `None`
+leaves ports unrestricted. A selection must be a nonempty built-in Python `str`
+containing strict Unicode, within the existing JSON codec byte limit. Matching
+is case-sensitive and literal: there is no trimming, Unicode normalization,
+substring search or wildcard interpretation. For example, `"run"`, `"Run"` and
+`" run.%_雪🚀 "` are distinct names. Unknown valid names return an empty page.
+
+```python
+# Find this action across all instances, or restrict it to one instance.
+all_sends = history.page(target_port="send")
+failed_sends = history.page(target=node_ref, target_port="send", status="failed")
+```
+
+Selection reads immutable execution targets, without consulting the current
+declaration. After `graph.edit` adopts a definition that renames or removes an
+action input, the old name still selects its original occurrences and captured
+definition revisions. New occurrences of the replacement action stay distinct.
 
 `parent` selects captured execution relationships:
 
@@ -70,6 +88,25 @@ occurrences keep their distinct captured edge/iteration slots, even when they
 target the same node. `history.page(parent=execution, status="failed",
 target=node_ref)` combines all three filters with AND. A parent's status never
 determines a child's status; a failed repeat can have successful body executions.
+
+Port selection combines with status, instance and parent using AND. A composition
+can route to both `"send"` and `"cancel"` on the same child instance; each child
+occurrence keeps its own target, parent slot, receipt and outcome:
+
+```python
+root_sends = history.page(parent="root", target_port="send")
+children = history.page(parent=execution, target=child_node_ref,
+                        target_port="send", status="succeeded", limit=10)
+if children["next_cursor"] is not None:
+    children = history.page(parent=execution, target=child_node_ref,
+                            target_port="send", status="succeeded", limit=25,
+                            cursor=children["next_cursor"])
+```
+
+A failed `"cancel"` occurrence or enclosing composition does not make a
+`"send"` occurrence failed. Root selection excludes children, and an execution
+Ref selects only that occurrence's direct children, including repeated routes
+to the same port with distinct edge/iteration slots.
 
 `get` takes the execution Ref returned by `execution.submit` in
 `receipt["refs"]["execution"]`. Its record shape is the same as a page entry.
@@ -127,14 +164,24 @@ immutable acceptance facts published with execution acceptance.
 `next_cursor` is `null` at the end. Otherwise it is a JSON-compatible versioned
 dictionary tied to the workspace, event boundary and filters. Pass it back
 unchanged; it can survive host reopen while that history remains available.
-Root and direct-child cursors use version 2 and include the parent selection.
-All-parent browsing (`parent=None` or omitted) continues to emit version-1 cursors
-without a parent field, including when status/target filters are used. Existing
-version-1 cursors remain readable with their original filters and all-parent
-meaning. Changing only a version-1 cursor's version to 2 is invalid: version 2
-requires the parent field. Adding or changing any parent, status or
-target filter on continuation raises `invalid_selection`. Start a fresh traversal
-to change filters or observe later runs and settled child revisions.
+Cursor versions preserve their original selection contracts:
+
+- Version 1: `parent=None` and `target_port=None`; no parent or port field.
+- Version 2: a root/direct-child parent selection with unrestricted ports;
+  includes the parent field.
+- Version 3: a non-null `target_port`; includes the port and an explicit parent
+  field, even when parent is `None`.
+
+Every version includes workspace, boundary and position sequences, status and
+target. Existing version-1/version-2 cursors continue with unrestricted ports;
+adding a non-null port selection is refused. Version 3 requires all fields and
+exactly matching port/status/target/parent selections. Changing only a cursor's
+version, dropping required fields, adding fields or using invalid sequences is
+refused. Foreign or future continuations also fail visibly. Only page size may
+change during continuation. Start without a cursor to change selections or see
+later occurrences and settled revisions. A refused request does not consume or
+modify a saved cursor: correct the arguments and reuse the original cursor, or
+start a fresh valid traversal.
 It is a continuation position, not a permission token. `through` uses the
 workspace's `workspace-id:sequence` representation for correlation.
 
@@ -143,6 +190,11 @@ raise `plaina.api.ApiError` with `invalid_selection`. Foreign Refs and missing
 or non-execution Refs passed to `get` raise `missing_reference`. An exact target
 Ref with no executions returns an empty page. A closed workspace raises
 `interrupted`; storage failures propagate instead of becoming empty success.
+
+Malformed port selections raise sanitized `invalid_selection` without echoing
+the supplied value; text exceeding the strict codec bound raises `size_limit`.
+These validations run before SQL. A successful, empty or refused history read
+does not submit work, retry effects, load leaf code or change dispatch evidence.
 
 Malformed parent selectors (including strings other than `"root"` and malformed
 Refs) raise `invalid_selection` with a sanitized message. Foreign, missing or
@@ -162,5 +214,7 @@ Run its behavioral checks with `python -m pytest tests/test_run_history.py -q`.
 They use real persisted runtime operations and FileStore captures, host reopen,
 concurrent acceptance/completion boundaries and an actual child-process crash.
 Root/direct-child checks include nested repeats, distinct iteration slots,
-version-1 cursor compatibility, parent-filtered continuation across completion
-and reopen, SQL payload projection, unchanged database dumps and effect sentinels.
+version-1/version-2 cursor compatibility, exact action ports on multi-action
+instances, composition routes, port/parent-filtered continuation across completion
+and reopen, declaration adoption, SQL payload projection, unchanged database dumps
+and effect sentinels. This Python API does not add browser port filtering.
