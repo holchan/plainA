@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Node workspace · plainA</title>
+  <link rel="stylesheet" href="./canvas.css">
+  <link rel="stylesheet" href="./tabs.css">
+  <link rel="stylesheet" href="./inspector.css">
+  <link rel="stylesheet" href="./palette.css">
+  <link rel="stylesheet" href="./dashboard.css">
+  <link rel="stylesheet" href="./workbench.css">
+</head>
+<body>
+  <div id="workspace"><p role="status">Opening workspace…</p></div>
+  <noscript>Enable JavaScript to edit the node workspace.</noscript>
+  <script type="module">
+    const container = document.querySelector('#workspace');
+    try {
+      const {mountWorkspace, createLocalAdapter} = await import('./workbench.js');
+      container.replaceChildren();
+      mountWorkspace({container, adapter: createLocalAdapter(window.localStorage)});
+    } catch {
+      container.textContent = 'Workspace could not open. Serve the complete packaged web directory, including all five component modules.';
+    }
+  </script>
+</body>
+</html>
