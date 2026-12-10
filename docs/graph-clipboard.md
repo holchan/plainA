@@ -1,11 +1,12 @@
-# Copy and paste graph selections
+# Copy, paste and delete graph selections
 
 `plaina.graph_clipboard` copies selected canvas nodes and their internal edges,
 then pastes them with fresh node/edge identities and an explicit position offset.
+It also deletes selected presentation nodes together with every incident wire.
 These are synchronous Python data transformations. The caller owns the graph,
-clipboard, ID allocation and publication of an accepted edit. Neither operation
-saves, executes nodes, invokes graph callbacks, accesses the system clipboard,
-or calls a browser `onChange`/`onRun` handler.
+clipboard, ID allocation and publication of an accepted edit. These operations never
+save, execute nodes, invoke graph callbacks, access the system clipboard,
+or call a browser `onChange`/`onRun` handler.
 
 ## Use
 
@@ -69,6 +70,51 @@ all previously generated IDs, across both namespaces. Port IDs remain local to
 their node and are not regenerated. An empty paste never invokes the factory.
 The maps associate original IDs with the corresponding new IDs.
 
+## Delete and undo
+
+`delete_selection(graph, selected_node_ids)` accepts the same list of unique,
+existing node IDs as copy and returns
+`DeleteResult(graph, removed_node_ids, removed_edge_ids)`. It removes exactly those
+nodes and every edge with either endpoint selected: incoming, outgoing, internal,
+self and parallel edges. The removal reports are tuples in source node/edge
+collection order, regardless of selection order. Surviving records retain their
+relative order and complete metadata, including graph, node, port, edge and
+endpoint attributes. Opaque references remain literal even if they mention a
+removed node; deletion neither resolves nor rewrites them.
+
+An empty selection returns a detached unchanged graph and two empty tuples.
+Selecting every node leaves empty `nodes` and `edges` arrays and preserves graph
+metadata. Complete graph validation and serialization bounds apply before any
+removal, even for empty selections or records that would be deleted. Duplicate
+identities, unknown selections, malformed unselected edges and oversized inputs
+raise `ClipboardError`; no dangling endpoint is silently repaired. Failure leaves
+inputs unchanged and returns no edit. Deletion takes no ID allocator and invokes
+no callbacks.
+
+The caller can record the returned graph with the existing
+[`EditHistory`](edit-history.md), using `graph` from the example above:
+
+```python
+from plaina.edit_history import EditHistory
+from plaina.graph_clipboard import delete_selection
+
+history = EditHistory(graph)
+deleted = delete_selection(graph, ["preview"])
+assert deleted.removed_node_ids == ("preview",)
+assert deleted.removed_edge_ids == ("content",)
+assert history.record(graph, deleted.graph, label="Delete preview")
+assert len(history) == 1
+assert history.undo() == graph  # Restores the node and its incident wire together.
+assert history.redo() == deleted.graph
+assert len(graph["nodes"]) == 2  # Input remains unchanged.
+```
+
+Call `record` only after deletion succeeds; a rejected deletion adds no history
+entry. Undo and redo restore presentation snapshots without executing nodes or
+reversing external effects. Deletion does not delete Runtime instances,
+definitions, referenced files or execution evidence. This API supplies no browser
+Delete-key wiring or workspace publication.
+
 ## Graph shape and bounds
 
 The accepted shape follows the browser canvas record contract:
@@ -98,7 +144,8 @@ Frozen result wrappers contain caller-editable graphs/maps.
 
 Each complete input and output graph is limited to 1,048,576 compact UTF-8 JSON
 bytes, 32 container levels and 100,000 key/value occurrences using
-`plaina.serialization`. Selection and offset data use the same codec bounds.
+`plaina.serialization`. Selection and offset data use the same codec bounds;
+selections contain at most 1,000 node IDs.
 Graphs allow at most 1,000 nodes, 5,000 edges and 256 ports per node. IDs contain
 1–256 UTF-8 bytes without C0 controls or DEL. Coordinates and offsets are finite
 numbers in canvas units within ±1,000,000,000, excluding booleans. Shifted
@@ -132,12 +179,15 @@ persistence, undo history, browser wiring or execution rollback.
 With the package importable and pytest installed, run from the repository root:
 
 ```text
-python -m pytest tests/test_graph_clipboard.py tests/test_serialization.py -q -p no:cacheprovider
+python -m pytest tests/test_graph_clipboard.py tests/test_edit_history.py tests/test_serialization.py -q -p no:cacheprovider
 ```
 
 Tests use independent expected graph records for copy, JSON roundtrip, paste and
-recopy; incoming/outgoing boundary edges; offsets; cycles and self edges; preserved
+recopy; partial/empty/complete deletion; incoming/outgoing boundary edges; offsets;
+cycles, self and parallel edges; preserved
 ports, values and attributes; collisions and allocator failures; hostile objects;
-finite size/depth/count limits; and independent nested mutation checks. This
+finite size/depth/count limits; and independent nested mutation checks. Deletion
+tests use real `EditHistory` undo/redo and a scratch process/file effect sentinel
+to check that editing neither replays effects nor changes referenced files. This
 establishes the Python graph-edit boundary. Actual browser clipboard gestures and
 publishing the edit to workspace storage are outside this API.

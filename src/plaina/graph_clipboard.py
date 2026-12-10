@@ -36,6 +36,13 @@ class PasteResult:
     edge_ids: dict[str, str]
 
 
+@dataclass(frozen=True)
+class DeleteResult:
+    graph: dict
+    removed_node_ids: tuple[str, ...]
+    removed_edge_ids: tuple[str, ...]
+
+
 def _detach(value: object) -> object:
     # The codec accepts exact built-ins only: no deepcopy/serialization hooks.
     try:
@@ -117,9 +124,7 @@ def _graph_snapshot(graph: object) -> dict:
     return snapshot
 
 
-def copy_selection(graph: dict, selected_node_ids: list[str]) -> CopyResult:
-    """Copy selected nodes and internal edges; report crossing edges in graph order."""
-    snapshot = _graph_snapshot(graph)
+def _selection(snapshot: dict, selected_node_ids: object) -> set[str]:
     selected = _detach(selected_node_ids)
     if type(selected) is not list or len(selected) > MAX_NODES:
         raise ClipboardError("invalid_selection")
@@ -131,6 +136,33 @@ def copy_selection(graph: dict, selected_node_ids: list[str]) -> CopyResult:
         identities.add(identity)
     if not identities <= {node["id"] for node in snapshot["nodes"]}:
         raise ClipboardError("unknown_selection")
+    return identities
+
+
+def delete_selection(graph: dict, selected_node_ids: list[str]) -> DeleteResult:
+    """Remove selected nodes and all incident edges; report IDs in graph order."""
+    snapshot = _graph_snapshot(graph)
+    identities = _selection(snapshot, selected_node_ids)
+    nodes, removed_nodes = [], []
+    for node in snapshot["nodes"]:
+        if node["id"] in identities:
+            removed_nodes.append(node["id"])
+        else:
+            nodes.append(node)
+    edges, removed_edges = [], []
+    for edge in snapshot["edges"]:
+        if edge["source"]["node"] in identities or edge["target"]["node"] in identities:
+            removed_edges.append(edge["id"])
+        else:
+            edges.append(edge)
+    snapshot["nodes"], snapshot["edges"] = nodes, edges
+    return DeleteResult(snapshot, tuple(removed_nodes), tuple(removed_edges))
+
+
+def copy_selection(graph: dict, selected_node_ids: list[str]) -> CopyResult:
+    """Copy selected nodes and internal edges; report crossing edges in graph order."""
+    snapshot = _graph_snapshot(graph)
+    identities = _selection(snapshot, selected_node_ids)
     nodes = [node for node in snapshot["nodes"] if node["id"] in identities]
     edges, excluded = [], []
     for edge in snapshot["edges"]:
