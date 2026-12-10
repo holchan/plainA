@@ -8,10 +8,11 @@ The runtime provides the `plaina.local/1` interface.
 `describe()` reports available operations, limits and disabled capabilities.
 `require_capabilities(runtime, interface_sha256, operations)` rejects a mismatched
 interface checksum or unavailable required operation before author code runs.
-The connection-removal extension reports a new interface checksum while continuing
-to accept the previous contract pin for existing operations. To require specific
+The settings extension reports a new interface checksum while continuing
+to accept both previous contract pins for existing operations. Persisted
+declarations need no migration. To require specific
 edit commands, use `require_capabilities(runtime, INTERFACE_SHA256, ["graph.edit"],
-graph_edits=["disconnect", "unroute"])`, importing `INTERFACE_SHA256` from
+graph_edits=["settings", "disconnect", "unroute"])`, importing `INTERFACE_SHA256` from
 `plaina.api`. Missing edit capabilities return `unsupported_operation`.
 `describe()["capabilities"]["graph_edits"]` lists supported edit kinds.
 
@@ -62,7 +63,7 @@ acceptance, not terminal execution or remote acknowledgement.
 
 `composition.create` returns an empty editable composition. `definition.put`
 returns an immutable definition ref; inspect it to obtain its revision.
-`graph.edit` supports add/connect/disconnect/route/unroute/adopt. Added instances appear in the
+`graph.edit` supports add/connect/disconnect/route/unroute/adopt/settings. Added instances appear in the
 Receipt's named refs and the composition snapshot's children map. Connections
 use explicit unique `order` values at each input. A `many` input is passed to a
 leaf as one Observation: a tagged JSON list of the ordered tagged Values, with
@@ -124,6 +125,76 @@ execution: that execution can still dispatch its captured child. Subsequent
 root submissions use the edited topology. Historical execution outputs and
 closure snapshots remain readable after closing and reopening the workspace;
 instance identities and state cells survive connection edits.
+
+### Replace placed node settings
+
+Use a `settings` edit to correct one existing direct child's authored overrides.
+The edit has exactly `kind`, `child` (the child's key), and `settings` (a complete
+JSON object). This replaces all overrides; it does not merge a patch. For example,
+given a composition containing `join` and `template` children:
+
+```python
+snapshot = runtime.inspect(composition)
+receipt = runtime.invoke({
+    "id": "correct-node-settings", "op": "graph.edit",
+    "args": {
+        "composition": composition,
+        "expected_revision": snapshot["body"]["graph_revision"],
+        "edits": [
+            {"kind": "settings", "child": "join",
+             "settings": {"separator": " 🧭\n"}},
+            {"kind": "settings", "child": "template", "settings": {
+                "pattern": {"kind": "text", "value": "Hello ${name}"},
+                "values": {"kind": "json", "value": {"name": "世界"}}}},
+        ],
+    },
+})
+```
+
+Join's `separator` is raw leaf configuration. Template's `pattern` and `values`
+are tagged literal inputs for declared value ports. Settings retain both forms;
+they are not instance state, and this edit adds no new settings schema. Literal
+values are validated when resolved through their ports; raw configuration is
+interpreted by the leaf. Ordinary bindings take precedence over literal settings.
+To expose a corrected fallback atomically, include its `settings` edit and the
+complete `disconnect` selector for the old binding in the same batch.
+
+`"settings": {}` removes all authored overrides and restores the selected
+definition's defaults. Join then uses its default empty separator; a Template
+without default literals or bindings refuses evaluation with `missing_port`.
+The authored graph stores just the replacement overrides; the instance stores
+the final definition defaults overlaid by those overrides. If the batch also
+adopts a definition for that child, both edit orders use the final definition's
+defaults and the final replacement overrides.
+An `add` followed by `settings` for that child in the same batch uses the
+replacement overrides for its first placement. The registered request retains
+the original `add` declaration for command replay.
+
+Settings edits preserve child refs, accepted names, state values and revisions,
+descendants, other children's settings and wiring. They launch no leaf and
+create no execution or file effect. The revised composition definition propagates
+through its owners, so a new placement from the revised enclosing definition
+gets the corrected authored overrides with independent instance identities.
+
+The same graph revision and atomic rollback rules apply as for connection edits.
+An unknown child key returns `missing_reference`; a stale graph revision returns
+`conflict`. Malformed/non-JSON settings return sanitized public validation errors;
+size and depth limits still apply. An invalid later edit or adoption incompatible
+with retained state rolls back all settings, graph and enclosing definition
+changes. Inspect the current revision, correct the request and use a fresh command
+id. Registered rejected commands retain their original rejection receipts;
+accepted identical retries return the original receipt after reopen, and changed
+payloads reusing an id return `command_conflict`.
+
+Accepted closures retain the original effective settings. Inputs resolved from
+that captured closure use its literals even if the child starts after a settings
+edit; a new root uses the replacement. Saved outputs and consumed observations
+remain unchanged and readable after reopen. A root whose ownership definition
+changes during input resolution is refused with `conflict` before dispatch.
+This capture applies to resolved inputs: a trusted leaf calling public `inspect`
+directly still observes current instance settings. For example, Join's adapter
+reads its raw separator through current inspection; arbitrary direct reads are
+not frozen by a closure.
 
 ### State and definition revisions
 
@@ -263,7 +334,7 @@ draft clearing are unsupported. Their absence does not prevent Text/output.
 With the complete wheel installed, run sequentially:
 
 ```powershell
-python -m pytest tests/test_graph_edits.py tests/test_runtime.py tests/test_definitions.py tests/test_workspace.py -q
+python -B -m pytest tests/test_graph_settings.py tests/test_graph_edits.py tests/test_runtime.py tests/test_definitions.py tests/test_workspace.py -q -p no:cacheprovider
 ```
 
 The tests exercise declarations, source validation, SQLite state conflicts,

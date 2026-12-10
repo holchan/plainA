@@ -302,7 +302,7 @@ def test_edit_contract_negotiation_and_strict_selectors(tmp_path):
         negotiated = require_capabilities(runtime, INTERFACE_SHA256, ["graph.edit"],
                                          graph_edits=["disconnect", "unroute"])
         assert set(negotiated["capabilities"]["graph_edits"]) == {
-            "add", "connect", "disconnect", "route", "unroute", "adopt"}
+            "add", "connect", "disconnect", "route", "unroute", "adopt", "settings"}
         with pytest.raises(ApiError) as error:
             require_capabilities(runtime, INTERFACE_SHA256, graph_edits=["delete"])
         assert error.value.error["code"] == "unsupported_operation"

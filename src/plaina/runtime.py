@@ -77,7 +77,7 @@ class Runtime:
                 "artifact_sha256": _installed_artifact(),
                 "operations": list(_LOCAL_OPS + (_FILE_OPS if self.sources is not None else ())),
                 "capabilities": {"repeat": True, "child_slots": True,
-                    "graph_edits": ["add", "connect", "disconnect", "route", "unroute", "adopt"],
+                    "graph_edits": ["add", "connect", "disconnect", "route", "unroute", "adopt", "settings"],
                     "immutable_files": self.sources is not None,
                     **dict.fromkeys(("delete_retained_artifacts", "clear_draft", "streams", "steer",
                         "effects", "durable_work", "work_wake", "interrupt_and_resume",
@@ -411,10 +411,13 @@ class Runtime:
         definition = self._definition(connection, row["body"]["definition"])
         refs = {"composition": ref}
         by_key = {child["key"]: child for child in graph["children"]}
+        settings_keys = set()
         for edit in args["edits"]:
             kind = edit["kind"]
             if kind == "add":
-                child = edit["child"]
+                # Later edits mutate this declaration; preserve the registered
+                # command's fingerprint for both accepted and rejected receipts.
+                child = detached(edit["child"])
                 if child["key"] in by_key:
                     raise ApiError("conflict", "Child key is occupied")
                 by_key[child["key"]] = child
@@ -433,6 +436,11 @@ class Runtime:
                 if route is None:
                     raise ApiError("missing_reference", "Cannot remove a missing action edge", [ref])
                 graph["actions"].remove(route)
+            elif kind == "settings":
+                if edit["child"] not in by_key:
+                    raise ApiError("missing_reference", "Cannot revise settings of a missing child", [ref])
+                by_key[edit["child"]]["settings"] = edit["settings"]
+                settings_keys.add(edit["child"])
             else:
                 if edit["child"] not in by_key:
                     raise ApiError("missing_reference", "Cannot adopt a missing child")
@@ -451,6 +459,13 @@ class Runtime:
                 current = self.workspace.get(connection, target, "instance")
                 if current["body"]["definition"] != child["definition"]:
                     self._adopt(connection, target, child["definition"], command_id)
+                if key in settings_keys:
+                    # Adoption and settings use the final batch declaration. Reload
+                    # after adoption so its identity and descendants stay intact.
+                    current = self.workspace.get(connection, target, "instance")
+                    defaults = self._definition(connection, child["definition"])["defaults"]
+                    current["body"]["settings"] = {**defaults, **child["settings"]}
+                    self.workspace.put(connection, target["object"], "instance", current["body"], command_id)
         row["body"]["definition"] = self._save_definition(connection, definition, command_id)
         self.workspace.put_cell(connection, ref, "graph", graph, command_id)
         self.workspace.put(connection, ref["object"], "instance", row["body"], command_id)
