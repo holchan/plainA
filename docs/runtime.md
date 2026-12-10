@@ -8,6 +8,12 @@ The runtime provides the `plaina.local/1` interface.
 `describe()` reports available operations, limits and disabled capabilities.
 `require_capabilities(runtime, interface_sha256, operations)` rejects a mismatched
 interface checksum or unavailable required operation before author code runs.
+The connection-removal extension reports a new interface checksum while continuing
+to accept the previous contract pin for existing operations. To require specific
+edit commands, use `require_capabilities(runtime, INTERFACE_SHA256, ["graph.edit"],
+graph_edits=["disconnect", "unroute"])`, importing `INTERFACE_SHA256` from
+`plaina.api`. Missing edit capabilities return `unsupported_operation`.
+`describe()["capabilities"]["graph_edits"]` lists supported edit kinds.
 
 ## Run the example
 
@@ -56,13 +62,70 @@ acceptance, not terminal execution or remote acknowledgement.
 
 `composition.create` returns an empty editable composition. `definition.put`
 returns an immutable definition ref; inspect it to obtain its revision.
-`graph.edit` supports add/connect/route/adopt only. Added instances appear in the
+`graph.edit` supports add/connect/disconnect/route/unroute/adopt. Added instances appear in the
 Receipt's named refs and the composition snapshot's children map. Connections
 use explicit unique `order` values at each input. A `many` input is passed to a
 leaf as one Observation: a tagged JSON list of the ordered tagged Values, with
 their combined sources. `Port.type` validates each element. Explicit submission
 of a `many` input is currently unsupported; use graph bindings. Many output
 ports are refused at declaration time.
+
+### Correct persisted connections
+
+Select a binding from `inspect(composition)["body"]["graph"]["bindings"]`.
+`disconnect` requires that complete Binding record: `source`, `target`, `order`
+and `read` must all match. `unroute` selects exactly one action by its existing
+unique `edge` string, irrespective of its endpoints or gate. Removal preserves
+the other bindings' list order and numeric orders, and the remaining action
+records and identities. It does not delete nodes, state cells or artifacts.
+
+For example, given an editable `composition` ref and a selected `old_binding`
+feeding the one-input Output, replace its wire atomically:
+
+```python
+snapshot = runtime.inspect(composition)
+receipt = runtime.invoke({
+    "id": "replace-output-wire", "op": "graph.edit",
+    "args": {
+        "composition": composition,
+        "expected_revision": snapshot["body"]["graph_revision"],
+        "edits": [
+            {"kind": "disconnect", "binding": old_binding},
+            {"kind": "connect", "binding": {
+                "source": {"child": "replacement", "port": "value"},
+                "target": {"child": "output", "port": "input"},
+                "order": 0, "read": "current"}},
+        ],
+    },
+})
+```
+
+To remove an action route instead, use a fresh command id, the current graph
+revision, and `"edits": [{"kind": "unroute", "edge": "write"}]`. To remove
+just a value connection, use only the `disconnect` edit from the example.
+Editing creates no execution or file effect. A subsequent explicit submit uses
+the replacement wire; a saved output continues to return its original value.
+
+Edits apply in request order within one revision-checked workspace transaction;
+the final graph must validate. A connect/disconnect replacement can therefore
+temporarily have two wires in the batch. Unknown selectors or a second removal
+of the same connection return `missing_reference`. A stale `expected_revision`
+returns `conflict`. Invalid final topology returns `invalid_declaration`.
+Any failure rolls back the entire batch, including added instances, state and
+enclosing definition/graph revisions. Concurrent edits starting from the same
+revision have at most one winner. Inspect the new revision before trying again
+with a fresh id. Retrying an identical accepted command returns its original
+receipt even after later edits or reopen; changing its payload while reusing
+its id returns `command_conflict`.
+
+Accepted executions retain their immutable code and topology closure. Removing
+a route from the authored graph does not remove it from an already accepted
+execution: that execution can still dispatch its captured child. Subsequent
+root submissions use the edited topology. Historical execution outputs and
+closure snapshots remain readable after closing and reopening the workspace;
+instance identities and state cells survive connection edits.
+
+### State and definition revisions
 
 An exposed input can distribute to several children. Its destination cannot also
 receive a binding or another exposure, including from a different outer input.
@@ -200,7 +263,7 @@ draft clearing are unsupported. Their absence does not prevent Text/output.
 With the complete wheel installed, run sequentially:
 
 ```powershell
-python -m pytest tests/test_definitions.py tests/test_runtime.py tests/test_workspace.py -q
+python -m pytest tests/test_graph_edits.py tests/test_runtime.py tests/test_definitions.py tests/test_workspace.py -q
 ```
 
 The tests exercise declarations, source validation, SQLite state conflicts,
