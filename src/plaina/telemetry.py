@@ -6,7 +6,9 @@ from datetime import datetime
 import math
 import re
 
-from .run_history import RunHistory
+from plaina.api import ApiError, detached, validate_record, validate_schema
+from plaina.run_history import RunHistory
+from plaina.serialization import SerializationError, decode_json, encode_json
 
 
 _TIMESTAMP = re.compile(
@@ -88,3 +90,59 @@ class Telemetry:
         page = self.history.page(limit=limit, cursor=cursor, status=status, target=target)
         return {"executions": [_execution(record, labels) for record in page["records"]],
                 "next_cursor": deepcopy(page["next_cursor"]), "through": page["through"]}
+
+
+_JSON = {"type": "object", "required": ["kind", "value"],
+         "additionalProperties": False,
+         "properties": {"kind": {"const": "json"}, "value": {}}}
+_REQUEST = deepcopy(_JSON)
+_REQUEST["properties"]["value"] = {
+    "type": "object", "additionalProperties": False,
+    "properties": {"limit": {}, "cursor": {}, "status": {}, "target": {},
+                   "labels": {"type": ["object", "null"],
+                              "additionalProperties": {"type": "string"}}}}
+
+
+def telemetry_definition(code):
+    """Declare a read node backed by caller-retained source and artifact pins."""
+    code = detached(code)
+    code["entrypoint"] = "execute_snapshot"
+    return detached({
+        "ports": [
+            {"id": "run", "direction": "in", "mode": "action", "cardinality": "one",
+             "type": {"type": "null"}},
+            {"id": "request", "direction": "in", "mode": "value", "cardinality": "one",
+             "type": _REQUEST},
+            {"id": "value", "direction": "out", "mode": "value", "cardinality": "one",
+             "type": _JSON}],
+        "defaults": {},
+        "state": {"schema": {"type": "object", "additionalProperties": False},
+                  "initial": {}},
+        "execution": {"behavior": "read", "effects": ["local_read"]},
+        "implementation": {"kind": "python", "code": code}})
+
+
+def _bounded_json(value):
+    try:
+        return decode_json(encode_json(value))
+    except SerializationError as error:
+        code = "size_limit" if error.code in {
+            "byte_limit", "depth_limit", "value_limit", "number_limit"} else "invalid_selection"
+        raise ApiError(code, "Telemetry value rejected: " + error.code) from None
+
+
+def execute_snapshot(context, inputs):
+    """Observe one bounded canonical page using the runtime's open workspace.
+
+    The Runtime supplies Observations on input and retains output only for an
+    explicit occurrence. Current evaluation creates no execution or saved result.
+    """
+    inputs = _bounded_json(inputs)
+    if type(inputs) is not dict or set(inputs) != {"request"}:
+        raise ApiError("invalid_selection", "Telemetry requires one request observation")
+    observation = inputs["request"]
+    validate_record("Observation", observation, "invalid_selection")
+    validate_schema(_REQUEST, observation["value"], "invalid_selection")
+    request = observation["value"]["value"]
+    snapshot = Telemetry(RunHistory(context.runtime.workspace)).snapshot(**request)
+    return {"value": {"kind": "json", "value": _bounded_json(snapshot)}}

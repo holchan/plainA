@@ -103,17 +103,98 @@ revisions. Input/output payloads and error messages remain excluded by its
 summary contract. This module supplies no HTTP endpoint, collector, historical
 name index or persistent derived telemetry store.
 
+## Compose a snapshot read node
+
+`telemetry_definition(code)` declares an ordinary retained-source Python leaf.
+Capture the actual `plaina.telemetry` module bytes in FileStore and supply their
+SHA-256, capture Ref and installed wheel `artifact_sha256` in `code`, as for other
+[retained Python definitions](runtime.md). The helper selects `execute_snapshot`;
+`definition.put` validates the source and artifact pins. Absolute public imports
+allow the captured module to load through the existing `load_leaf` mechanism.
+
+The node has empty state and defaults, `behavior="read"`, and only the
+`local_read` effect. Its ports are:
+
+| Port | Direction | Envelope |
+| --- | --- | --- |
+| `run` | action input | One null occurrence, submitted explicitly |
+| `request` | required value input | `{"kind":"json","value":{...}}` |
+| `value` | value output | `{"kind":"json","value":{"executions":[],"next_cursor":null,"through":"workspace:sequence"}}` |
+
+The request object permits only `limit`, `cursor`, `status`, `target` and
+`labels`, with the direct API's defaults above. `{}` requests the default current
+page. `labels` is null or an object of string labels. The Runtime passes each
+value input in an Observation, so the retained entrypoint receives:
+
+```python
+inputs = {"request": {
+    "value": {"kind": "json", "value": {"limit": 25, "status": "failed"}},
+    "sources": []}}
+# execute_snapshot returns a port map of tagged Values; Runtime adds provenance.
+```
+
+For example, place the snapshot node with the following settings, then connect
+its `value` output to the existing `node_library` Select node's `input`, with
+Select's `path` set to `{"kind":"json","value":["executions",0,"status"]}`.
+Connect Select's `value` to Encode JSON's `input` to obtain JSON text:
+
+```python
+settings = {"request": {"kind": "json", "value": {"limit": 25}}}
+# Snapshot.value -> Select.input -> Encode JSON.input
+# For an empty page, select ["executions"] instead of indexing its first row.
+```
+
+The output uses the same generic tagged JSON schema as those consumers. A
+request source wired to `request` must declare the same tagged object schema
+as that port, following Runtime's conservative schema compatibility rule.
+
+Each read detaches and bounds its request before delegating exactly once to
+`Telemetry(RunHistory(context.runtime.workspace)).snapshot`. It borrows the
+already open workspace. It never reopens it, refreshes sources, submits work,
+collects usage, replays effects or infers completion. Malformed envelopes and
+unknown request fields fail before delegation; invalid selections, foreign or
+changed cursors and storage failures propagate visibly. Request and response
+JSON each use the serialization budgets: 1 MiB UTF-8, 64 container levels and
+100,000 value occurrences (including object keys). Budget violations report
+`size_limit`; other codec refusals report `invalid_selection`. Runtime's own
+Observation and explicit-retention bounds also apply. Oversized results fail
+without truncation or an empty-page substitute. The direct Python API retains
+its existing row bound and compatibility.
+
+The caller owns continuation: preserve the cursor **object** unchanged, along
+with its status/target filters. It remains bound to its original event boundary
+across workspace reopen; a fresh request without a cursor observes new work.
+Current evaluation is an unsaved observation. Only explicit `run` submission
+retains the result as an execution output. Later work and changed request inputs
+affect current/new observations; the saved output survives close/reopen and
+command replay unchanged. Retaining this observation does not publish a file or
+archive. Publication remains a separate explicit operation.
+
+An unfiltered explicit query can include its own accepted/running record. Its
+saved snapshot cannot observe the future completion of that occurrence; inspect
+a later current page for that newer evidence. Target filters may select separate
+producers without suppressing records implicitly. Receipt acceptance, execution
+status, dispatch, parent evidence and unknown metrics keep their independent
+meanings described above.
+
 ## Verification
 
-From the repository root, using the configured Python dependency environment
-with the checkout's `src` on `PYTHONPATH`:
+From the repository root, build and install the candidate wheel into dedicated
+temporary wheel/target directories as described in [development](development.md).
+Use that installed target on `PYTHONPATH`; do not install into a shared dependency
+cache. The retained-node suite requires the installed artifact identity:
 
 ```powershell
-python -m pytest tests/test_telemetry.py tests/test_run_history.py -q -s
+python -B -m pytest tests/test_telemetry_node.py tests/test_telemetry.py tests/test_run_history.py -q -s -p no:cacheprovider
 node --test tests/browser/test_dashboard.mjs
 ```
 
-The Python telemetry suite uses real temporary workspaces, persisted commands,
+The node suite retains actual installed module bytes, composes JSON consumers,
+compares all persisted rows and independent effects across repeated and invalid
+reads, continues pages across reopen, and checks saved output and command replay.
+It also observes real child-process crash recovery without replaying the effect.
+Its transparent query counter delegates to real RunHistory storage/validation.
+The existing Python telemetry suite uses real temporary workspaces, persisted commands,
 host reopen, synchronized accepted/running observations and a child-process
 crash with independent file-effect readback. Its browser integration fixture
 appends a persisted-page scenario to an isolated copy of the existing dashboard
@@ -125,4 +206,4 @@ dashboard, including a clock tick and absent/null/valid finish controls; it does
 not establish persisted timing support. Node.js 22+ and a Chromium browser are
 required; `PLAINA_BROWSER` can select its executable. Missing prerequisites
 fail rather than skip. Browser delivery is explicit fixture delivery, not a
-claim of a production host telemetry route or installed-wheel qualification.
+claim of a production host telemetry route.
