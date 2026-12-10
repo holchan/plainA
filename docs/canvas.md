@@ -41,16 +41,28 @@ shown and when viewport or node layout changes. Each mount owns its resize
 observer and disconnects it on destroy.
 
 `onChange(nextState)` receives a fresh graph snapshot after a completed node
-drag, accepted connection, or deletion. Panning, zooming, mounting, cancelled
-gestures, and invalid updates do not call it. The host owns persistence and can
-accept or reject the proposed edit by supplying a later state through
-`setState`.
+drag, accepted keyboard move, connection, or deletion. Panning, zooming, mounting,
+cancelled gestures, and invalid updates do not call it. The host owns persistence and can
+accept or override the proposed edit through `setState`, including synchronously
+inside `onChange`. The supplied graph wins without another callback. If a node
+card has focus, replacement restores focus and selection to that node's stable
+ID when it still exists. Invalid replacement leaves the usable graph intact.
 
 ## Interaction
 
 - Drag a node with the primary pointer. Pointer capture keeps coordinates stable
   when the pointer leaves the viewport, including while zoomed. Press Escape to
   cancel the current node or pan gesture.
+- Tab to a node card, then use ArrowLeft/Right/Up/Down to move it by one canvas
+  unit; Shift plus an arrow moves it by ten. Each accepted keydown, including
+  each held-key repeat, emits one detached `onChange` snapshot, selects that node
+  and retains card focus. Deltas use graph coordinates regardless of zoom, pan
+  or native viewport scroll. Ports, connections and the background are not
+  movement targets. Control, Meta, Alt, AltGraph, host-cancelled events and IME
+  composition suppress movement, as do pending pointer gestures or keyboard
+  port connections. Nonfinite resulting coordinates are rejected without an edit.
+  Positioning is presentation only: it never runs nodes or changes connections,
+  and the host owns acceptance and persistence.
 - Drag from either port to the opposite direction. The view normalizes the
   orientation to output-to-input, previews the wire, rejects same-direction and
   duplicate connections, and reports accepted wires through `onChange`.
