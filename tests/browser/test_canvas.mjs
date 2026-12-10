@@ -57,9 +57,9 @@ after(async () => {
 });
 
 const graph = {nodes: [{id: 'source', label: 'Source', x: 80, y: 120, ports: [{id: 'out', label: 'Value', direction: 'out'}]}, {id: 'sink', label: 'Sink', x: 420, y: 120, ports: [{id: 'in', label: 'Input', direction: 'in'}]}], edges: []};
-async function load({state = graph, hidden = false} = {}) {
+async function load({state = graph, hidden = false, onChange = 'value=>changes.push(value)', setup = ''} = {}) {
   await cdp.call('Page.navigate', {url: `${origin}/`}); await waitFor(() => cdp.evaluate(`document.readyState === 'complete'`));
-  await cdp.evaluate(`(async () => { const {mountCanvas} = await import('/canvas.js'); window.mountCanvas=mountCanvas; window.changes=[]; window.runs=[]; window.input=${JSON.stringify(state)}; const container=document.querySelector('#one'); if (${hidden}) container.style.display='none'; window.view=mountCanvas({container, state:input, onChange:value=>changes.push(value), onRun:ids=>runs.push(ids)}); })()`);
+  await cdp.evaluate(`(async () => { const {mountCanvas} = await import('/canvas.js'); window.mountCanvas=mountCanvas; window.changes=[]; window.runs=[]; window.input=${JSON.stringify(state)}; const container=document.querySelector('#one'); if (${hidden}) container.style.display='none'; ${setup}; window.view=mountCanvas({container, state:input, onChange:${onChange}, onRun:ids=>runs.push(ids)}); })()`);
   await waitFor(() => cdp.evaluate(`document.querySelector('.plaina-canvas-node') !== null`));
 }
 async function pointer(type, x, y, extra = {}) { return cdp.call('Input.dispatchMouseEvent', {type, x, y, button: extra.button || 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: type === 'mouseMoved' ? 0 : 1, ...extra}); }
@@ -874,4 +874,305 @@ test('mounted instances and destroy own their DOM, gestures, and callbacks', asy
   assert.deepEqual(await cdp.evaluate('secondChanges.at(-1).nodes.map(n=>n.id)'), ['sink']);
   assert.deepEqual(await cdp.evaluate('changes'), []);
   await cdp.evaluate('secondView.destroy()');
+});
+
+// Complete independent oracles: never derive expected positions or topology
+// from a callback argument or the component's DOM.
+const reportMoved = {
+  nodes: [
+    {id:'source',label:'Source',x:110,y:140,ports:[{id:'out',label:'Value',direction:'out'}]},
+    {id:'sink',label:'Sink',x:420,y:120,ports:[{id:'in',label:'Input',direction:'in'}]},
+  ], edges: [],
+};
+const reportKeyboard = {
+  nodes: [
+    {id:'source',label:'Source',x:81,y:120,ports:[{id:'out',label:'Value',direction:'out'}]},
+    {id:'sink',label:'Sink',x:420,y:120,ports:[{id:'in',label:'Input',direction:'in'}]},
+  ], edges: [],
+};
+const reportConnected = {
+  nodes: [
+    {id:'source',label:'Source',x:80,y:120,ports:[{id:'out',label:'Value',direction:'out'}]},
+    {id:'sink',label:'Sink',x:420,y:120,ports:[{id:'in',label:'Input',direction:'in'}]},
+  ], edges: [{id:'edge-1',source:{node:'source',port:'out'},target:{node:'sink',port:'in'}}],
+};
+const reportDeleted = {
+  nodes: [{id:'sink',label:'Sink',x:420,y:120,ports:[{id:'in',label:'Input',direction:'in'}]}], edges: [],
+};
+const reportReplacement = {
+  nodes: [
+    {id:'sink',label:'Host sink',x:400,y:100,ports:[{id:'in',label:'Input',direction:'in'}]},
+    {id:'source',label:'Host source',x:200,y:160,ports:[{id:'out',label:'Value',direction:'out'}]},
+  ], edges: [{id:'host-wire',source:{node:'source',port:'out'},target:{node:'sink',port:'in'}}],
+};
+
+async function loadReporting({state = graph, action = '', mutate = false, form = false} = {}) {
+  await load({state, setup:`
+    window.failReport=true;window.effects=[];window.submissions=0;
+    window.reportArguments=[];window.reportBytes=[];
+    // Observe real APIs without replacing their behavior or contacting a backend.
+    for(const [owner,name] of [[window,'fetch'],[XMLHttpRequest.prototype,'send'],
+      [Navigator.prototype,'sendBeacon'],[Storage.prototype,'setItem'],
+      [Storage.prototype,'removeItem'],[Storage.prototype,'clear'],
+      [IDBFactory.prototype,'open'],[IDBFactory.prototype,'deleteDatabase'],
+      [CacheStorage.prototype,'open']]) {
+      const original=owner[name];owner[name]=function(...args){effects.push(name);return Reflect.apply(original,this,args)};
+    }
+    if(${form}){const form=document.createElement('form');container.before(form);form.append(container);
+      form.addEventListener('submit',e=>{e.preventDefault();submissions++})}
+  `, onChange:`value=>{
+    reportArguments.push(value);reportBytes.push(JSON.stringify(value));
+    changes.push(structuredClone(value));
+    ${mutate ? "value.nodes[0].x=999;value.nodes[0].ports[0].label='Callback mutation';value.nodes.splice(1);value.edges.length=0;" : ''}
+    ${action}
+    if(failReport)throw new Error('FAKE_PRIVATE_ERROR graph='+JSON.stringify(value));
+    return false; // A normal return, including false, is not an acknowledgement.
+  }`});
+}
+
+async function assertReporting(available, scope = '#one') {
+  const observed = await cdp.evaluate(`(()=>{const r=document.querySelector('${scope} .plaina-canvas-retry');
+    const s=document.querySelector('${scope} .plaina-canvas-report-status');return {
+      available:!!r && !r.disabled && !r.hidden && r.getClientRects().length>0,
+      type:r?.type,label:r?.textContent,status:s?.textContent,role:s?.getAttribute('role')
+    }})()`);
+  assert.equal(observed.available, available);
+  assert.equal(observed.type, 'button');
+  assert.equal(observed.label, 'Retry edit');
+  assert.equal(observed.role, 'status');
+  if (available) {
+    assert.equal(observed.status, 'Edit reporting is unconfirmed. Check with the host before choosing Retry edit.');
+    assert.doesNotMatch(observed.status, /FAKE_PRIVATE_ERROR|Error:|stack|nodes|ports|source|sink/);
+  } else assert.equal(observed.status, '');
+}
+
+async function assertVisibleGraph(expected, scope = '#one') {
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('${scope} .plaina-canvas-node')).map(n=>({id:n.dataset.node,label:n.querySelector('h3').textContent,x:n.style.left,y:n.style.top}))`),
+    expected.nodes.map(n=>({id:n.id,label:n.label,x:`${n.x}px`,y:`${n.y}px`})), 'Completed edit remains visible');
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('${scope} .plaina-canvas-edge')).map(e=>e.dataset.edge)`), expected.edges.map(e=>e.id));
+}
+
+async function assertPresentationOnly(input = graph) {
+  assert.deepEqual(await cdp.evaluate('input'), input, 'Caller input is unchanged');
+  assert.deepEqual(await cdp.evaluate('[runs,effects,submissions]'), [[],[],0], 'Recovery performs no execution, network/storage call or form submission');
+}
+
+async function tabToRetry() {
+  // Native Tab traverses the toolbar after Run; hidden/disabled controls cannot
+  // pass this check. Activate with an actual browser Enter event.
+  await cdp.evaluate(`document.querySelector('#one .plaina-canvas-run').focus()`);
+  for (let i = 0; i < 6; i++) {
+    await key('Tab');
+    if (await cdp.evaluate(`document.activeElement.matches('#one .plaina-canvas-retry')`)) return;
+  }
+  assert.fail('Retry edit is not reachable by Tab');
+}
+
+for (const operation of ['drag','keyboard','wire','node deletion','edge deletion']) {
+  test(`failed reporting retains exact ${operation} proposal for pointer retry`, async () => {
+    const initial = operation.endsWith('deletion') ? savedGraph : graph;
+    await loadReporting({state:initial,form:true});
+    await assertReporting(false);
+    let expected;
+    if (operation === 'drag') {
+      await drag('[data-node="source"] .plaina-canvas-node-title',30,20);
+      expected = reportMoved;
+    } else if (operation === 'keyboard') {
+      await tabToCard('source',1); await key('ArrowRight');
+      expected = reportKeyboard;
+    } else if (operation === 'wire') {
+      await wire('[data-node="source"] .out','[data-node="sink"] .in');
+      expected = reportConnected;
+    } else if (operation === 'node deletion') {
+      await click('[data-node="source"] .plaina-canvas-node-title'); await key('Delete');
+      expected = reportDeleted;
+    } else {
+      const middle = await cdp.evaluate(`(()=>{const path=document.querySelector('.plaina-canvas-edge');const p=path.getPointAtLength(path.getTotalLength()/2).matrixTransform(path.getScreenCTM());return {x:p.x,y:p.y}})()`);
+      await pointer('mousePressed',middle.x,middle.y); await pointer('mouseReleased',middle.x,middle.y);
+      await key('Backspace'); expected = graph;
+    }
+    assert.deepEqual(await cdp.evaluate('changes'), [expected]);
+    await assertVisibleGraph(expected); await assertReporting(true);
+    // Deletion leaves no selection: Retry still reports its entire proposal.
+    if (operation.endsWith('deletion')) assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-delete').disabled`), true);
+    await click('.plaina-canvas-retry');
+    assert.deepEqual(await cdp.evaluate('changes'), [expected,expected]);
+    await assertReporting(true); await assertVisibleGraph(expected);
+    await cdp.evaluate('failReport=false');
+    await click('.plaina-canvas-retry');
+    assert.deepEqual(await cdp.evaluate('changes'), [expected,expected,expected]);
+    await assertReporting(false); await assertVisibleGraph(expected);
+    await assertPresentationOnly(initial);
+    await click('.plaina-canvas-run');
+    assert.equal(await cdp.evaluate('runs.length'), 1, 'Only the explicit Run control calls its handler');
+    assert.equal(await cdp.evaluate('changes.length'), 3);
+    assert.deepEqual(await cdp.evaluate('[effects,submissions]'), [[],0]);
+  });
+}
+
+test('Tab and Enter retry detached proposals despite callback mutation and repeated throws', async () => {
+  await loadReporting({mutate:true,form:true});
+  await wire('[data-node="source"] .out','[data-node="sink"] .in');
+  assert.deepEqual(await cdp.evaluate('changes'), [reportConnected]);
+  await assertVisibleGraph(reportConnected); await assertWireEndpoints();
+  await tabToRetry(); await key('Enter');
+  assert.deepEqual(await cdp.evaluate('changes'), [reportConnected,reportConnected]);
+  await assertReporting(true); await assertVisibleGraph(reportConnected);
+  await cdp.evaluate('failReport=false');
+  await tabToRetry(); await key('Enter');
+  await assertReporting(false);
+  assert.deepEqual(await cdp.evaluate('reportBytes'), Array(3).fill(JSON.stringify(reportConnected)), 'Retry preserves exact proposal bytes before callback mutation');
+  assert.equal(await cdp.evaluate('new Set(reportArguments).size'), 3, 'Every report receives a fresh detached object');
+  await cdp.evaluate(`document.querySelector('article[data-node="source"]').focus()`);
+  await key('ArrowRight');
+  const further = {
+    nodes:[
+      {id:'source',label:'Source',x:81,y:120,ports:[{id:'out',label:'Value',direction:'out'}]},
+      {id:'sink',label:'Sink',x:420,y:120,ports:[{id:'in',label:'Input',direction:'in'}]},
+    ],edges:[{id:'edge-1',source:{node:'source',port:'out'},target:{node:'sink',port:'in'}}],
+  };
+  assert.deepEqual(await cdp.evaluate('changes'), [reportConnected,reportConnected,reportConnected,further]);
+  await assertVisibleGraph(further); await assertReporting(false);
+  await assertPresentationOnly();
+});
+
+test('later ordinary edits replace the failed proposal and normal reporting clears it', async () => {
+  await loadReporting();
+  await drag('[data-node="source"] .plaina-canvas-node-title',30,20);
+  await key('ArrowRight');
+  const latest = {
+    nodes:[
+      {id:'source',label:'Source',x:111,y:140,ports:[{id:'out',label:'Value',direction:'out'}]},
+      {id:'sink',label:'Sink',x:420,y:120,ports:[{id:'in',label:'Input',direction:'in'}]},
+    ],edges:[],
+  };
+  await click('.plaina-canvas-retry');
+  assert.deepEqual(await cdp.evaluate('changes'), [reportMoved,latest,latest]);
+  await assertVisibleGraph(latest); await assertReporting(true);
+  await cdp.evaluate('failReport=false');
+  await click('[data-node="source"] .plaina-canvas-node-title'); await key('Delete');
+  assert.deepEqual(await cdp.evaluate('changes'), [reportMoved,latest,latest,reportDeleted]);
+  await assertReporting(false); await assertPresentationOnly();
+});
+
+test('view changes, selection, focus and cancellation preserve a completed failed proposal', async () => {
+  await loadReporting();
+  await drag('[data-node="source"] .plaina-canvas-node-title',30,20);
+  await click('.plaina-canvas-zoom-in'); await click('.plaina-canvas-zoom-reset');
+  const background = await cdp.evaluate(`(()=>{const r=document.querySelector('.plaina-canvas-viewport').getBoundingClientRect();return {x:r.left+700,y:r.top+400}})()`);
+  await pointer('mousePressed',background.x,background.y);
+  await pointer('mouseMoved',background.x+20,background.y+10);
+  await pointer('mouseReleased',background.x+20,background.y+10);
+  await click('[data-node="sink"] .plaina-canvas-node-title');
+  const p = await point('[data-node="source"] .plaina-canvas-node-title');
+  await pointer('mousePressed',p.x,p.y); await pointer('mouseMoved',p.x+50,p.y+30);
+  await key('Escape'); await pointer('mouseReleased',p.x+50,p.y+30);
+  await cdp.evaluate(`document.querySelector('.plaina-canvas-run').focus()`);
+  assert.deepEqual(await cdp.evaluate('changes'), [reportMoved]);
+  await assertReporting(true); await assertVisibleGraph(reportMoved);
+  await click('.plaina-canvas-retry');
+  assert.deepEqual(await cdp.evaluate('changes'), [reportMoved,reportMoved]);
+  await assertPresentationOnly();
+});
+
+test('invalid replacement preserves recovery while authoritative replacement supersedes it silently', async () => {
+  await loadReporting();
+  await drag('[data-node="source"] .plaina-canvas-node-title',30,20);
+  assert.equal(await cdp.evaluate(`(()=>{try{view.setState({nodes:[],edges:[{id:'bad'}]});return false}catch(e){return e instanceof TypeError}})()`), true);
+  await assertVisibleGraph(reportMoved); await assertReporting(true);
+  await click('.plaina-canvas-retry');
+  assert.deepEqual(await cdp.evaluate('changes'), [reportMoved,reportMoved]);
+  await cdp.evaluate(`window.oldRetry=document.querySelector('.plaina-canvas-retry');window.replacement=${JSON.stringify(reportReplacement)};view.setState(replacement);replacement.nodes[0].x=999;oldRetry.click()`);
+  await assertVisibleGraph(reportReplacement); await assertReporting(false);
+  assert.deepEqual(await cdp.evaluate('changes'), [reportMoved,reportMoved]);
+  await assertPresentationOnly();
+});
+
+for (const duringRetry of [false,true]) {
+  test(`synchronous authoritative replacement wins over a subsequent throw${duringRetry ? ' during retry' : ''}`, async () => {
+    await loadReporting({action:`if(${duringRetry ? 'changes.length===2' : 'true'})view.setState(${JSON.stringify(reportReplacement)});`});
+    await tabToCard('source',1); await key('ArrowRight');
+    if (duringRetry) { await assertReporting(true); await tabToRetry(); await key('Enter'); }
+    await assertVisibleGraph(reportReplacement); await assertReporting(false);
+    assert.deepEqual(await cdp.evaluate('changes'), duringRetry ? [reportKeyboard,reportKeyboard] : [reportKeyboard]);
+    if (!duringRetry) assert.equal(await cdp.evaluate(`document.activeElement.matches('article[data-node="source"]')`), true, 'Replacement preserves focus by stable ID');
+    await cdp.evaluate(`document.querySelector('.plaina-canvas-retry').click()`);
+    assert.equal(await cdp.evaluate('changes.length'), duringRetry ? 2 : 1);
+    await assertPresentationOnly();
+  });
+}
+
+test('an invalid synchronous replacement followed by a throw retains the attempted proposal', async () => {
+  await loadReporting({action:`try{view.setState({nodes:[],edges:[{id:'bad'}]})}catch(e){if(!(e instanceof TypeError))throw e}`});
+  await tabToCard('source',1); await key('ArrowRight');
+  await assertVisibleGraph(reportKeyboard); await assertReporting(true);
+  await click('.plaina-canvas-retry');
+  assert.deepEqual(await cdp.evaluate('changes'), [reportKeyboard,reportKeyboard]);
+  await assertPresentationOnly();
+});
+
+for (const unfinished of ['node drag','pointer wire','keyboard wire']) {
+  test(`retry cancels an unfinished ${unfinished} before reporting the completed proposal`, async () => {
+    await loadReporting();
+    await drag('[data-node="source"] .plaina-canvas-node-title',30,20);
+    let p;
+    if (unfinished === 'keyboard wire') {
+      await cdp.evaluate(`document.querySelector('[data-node="source"] .out').focus()`); await key('Enter');
+      assert.equal(await cdp.evaluate(`document.querySelector('[data-node="source"] .out').getAttribute('aria-pressed')`), 'true');
+    } else {
+      p = await point(unfinished === 'node drag' ? '[data-node="source"] .plaina-canvas-node-title' : '[data-node="source"] .out');
+      await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').addEventListener('pointerdown',e=>window.capturedId=e.pointerId,{once:true})`);
+      await pointer('mousePressed',p.x,p.y); await pointer('mouseMoved',p.x+50,p.y+30);
+      assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').hasPointerCapture(capturedId)`), true);
+    }
+    // Keyboard activation works while the original pointer is still captured.
+    await tabToRetry(); await key('Enter');
+    assert.deepEqual(await cdp.evaluate('changes'), [reportMoved,reportMoved]);
+    await assertVisibleGraph(reportMoved); await assertReporting(true);
+    assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-preview').style.display`), 'none');
+    assert.equal(await cdp.evaluate(`document.querySelector('[aria-pressed="true"]')`), null);
+    if (p) {
+      assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').hasPointerCapture(capturedId)`), false);
+      // Drop on a valid target: a stale wire would otherwise publish a connection.
+      const end = await point('[data-node="sink"] .in');
+      await pointer('mouseReleased',end.x,end.y);
+    } else {
+      await cdp.evaluate(`document.querySelector('[data-node="sink"] .in').focus()`); await key('Enter');
+    }
+    assert.deepEqual(await cdp.evaluate('changes'), [reportMoved,reportMoved], 'No stale gesture publishes after retry');
+    await assertPresentationOnly();
+  });
+}
+
+for (const duringRetry of [false,true]) {
+  test(`destroy during reporting prevents subsequent writes and disables retained Retry DOM${duringRetry ? ' during retry' : ''}`, async () => {
+    await loadReporting({action:`if(${duringRetry ? 'changes.length===2' : 'true'}){window.detachedRoot=document.querySelector('.plaina-canvas');window.detachedRetry=detachedRoot.querySelector('.plaina-canvas-retry');view.destroy();
+      window.destroyWrites=[];window.destroyObserver=new MutationObserver(records=>destroyWrites.push(...records.map(r=>r.type)));destroyObserver.observe(detachedRoot,{subtree:true,childList:true,attributes:true,characterData:true});}`});
+    await tabToCard('source',1); await key('ArrowRight');
+    if (duringRetry) await click('.plaina-canvas-retry');
+    assert.equal(await cdp.evaluate(`document.querySelector('#one').children.length`), 0);
+    assert.deepEqual(await cdp.evaluate('destroyWrites'), [], 'No reporting status/DOM writes after callback destruction');
+    await cdp.evaluate(`destroyObserver.disconnect();document.querySelector('#one').append(detachedRoot);detachedRetry.hidden=false;detachedRetry.disabled=false;view.setState(${JSON.stringify(graph)})`);
+    await click('.plaina-canvas-retry');
+    await cdp.evaluate('detachedRetry.focus()'); await key('Enter');
+    assert.deepEqual(await cdp.evaluate('changes'), duringRetry ? [reportKeyboard,reportKeyboard] : [reportKeyboard], 'Reinserted controls have no listener');
+    await assertPresentationOnly();
+  });
+}
+
+test('two mounts own independent failed proposals and authoritative recovery', async () => {
+  await loadReporting();
+  await cdp.evaluate(`const second=document.createElement('main');second.id='two';second.style.cssText='left:500px;top:20px;width:450px;height:400px';document.body.append(second);
+    window.secondChanges=[];window.secondRuns=[];window.secondView=mountCanvas({container:second,state:input,
+      onChange:s=>{secondChanges.push(structuredClone(s));throw new Error('FAKE_PRIVATE_ERROR')},onRun:ids=>secondRuns.push(ids)})`);
+  await cdp.evaluate(`document.querySelector('#one article[data-node="source"]').focus()`); await key('ArrowRight');
+  await cdp.evaluate(`document.querySelector('#two article[data-node="source"]').focus()`); await key('ArrowRight');
+  await assertReporting(true); await assertReporting(true,'#two');
+  await cdp.evaluate(`view.setState(${JSON.stringify(reportReplacement)})`);
+  await assertReporting(false); await assertReporting(true,'#two');
+  await click('#two .plaina-canvas-retry');
+  assert.deepEqual(await cdp.evaluate('changes'), [reportKeyboard]);
+  assert.deepEqual(await cdp.evaluate('secondChanges'), [reportKeyboard,reportKeyboard]);
+  await assertVisibleGraph(reportReplacement); await assertVisibleGraph(reportKeyboard,'#two');
+  await assertPresentationOnly(); assert.deepEqual(await cdp.evaluate('secondRuns'), []);
 });

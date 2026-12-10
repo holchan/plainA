@@ -113,9 +113,13 @@ export function mountCanvas({ container, state, onChange, onRun }) {
   const zoomReset = makeElement(document, 'button', 'plaina-canvas-zoom-reset', '100%');
   zoomReset.type = 'button'; zoomReset.setAttribute('aria-label', 'Reset zoom');
   const hint = makeElement(document, 'span', 'plaina-canvas-hint', 'Drag nodes · connect ports · Delete removes selection');
-  toolbar.append(run, remove, zoomOut, zoomIn, zoomReset, hint);
+  const retry = makeElement(document, 'button', 'plaina-canvas-retry', 'Retry edit');
+  retry.type = 'button'; retry.hidden = true; retry.disabled = true;
+  toolbar.append(run, remove, zoomOut, zoomIn, zoomReset, retry, hint);
   const status = makeElement(document, 'span', 'plaina-canvas-status');
   status.setAttribute('role', 'status');
+  const reportStatus = makeElement(document, 'span', 'plaina-canvas-report-status');
+  reportStatus.setAttribute('role', 'status');
   const viewport = makeElement(document, 'div', 'plaina-canvas-viewport');
   viewport.tabIndex = 0;
   viewport.setAttribute('aria-label', 'Canvas workspace');
@@ -125,7 +129,7 @@ export function mountCanvas({ container, state, onChange, onRun }) {
   edgesSvg.setAttribute('aria-label', 'Connections');
   scene.append(edgesSvg);
   viewport.append(scene);
-  root.append(toolbar, viewport, status);
+  root.append(toolbar, viewport, status, reportStatus);
   container.append(root);
 
   const AbortController = document.defaultView.AbortController;
@@ -136,6 +140,8 @@ export function mountCanvas({ container, state, onChange, onRun }) {
   let selection = null;
   let interaction = null;
   let destroyed = false;
+  let failedProposal = null;
+  let reportGeneration = 0;
   let edgeSequence = 0;
   let pendingPort = null;
   let composing = false;
@@ -147,8 +153,21 @@ export function mountCanvas({ container, state, onChange, onRun }) {
   preview.setAttribute('aria-hidden', 'true');
   edgesSvg.append(preview);
 
-  function emit() {
-    onChange(copy(snapshot));
+  function reportingFailure(proposal) {
+    failedProposal = proposal;
+    retry.hidden = !proposal; retry.disabled = !proposal;
+    reportStatus.textContent = proposal
+      ? 'Edit reporting is unconfirmed. Check with the host before choosing Retry edit.' : '';
+  }
+
+  function emit(proposal = copy(snapshot)) {
+    const generation = ++reportGeneration;
+    let failed = false;
+    try { onChange(copy(proposal)); }
+    catch { failed = true; }
+    // Authoritative replacement (even followed by a throw) and destruction win.
+    if (destroyed || generation !== reportGeneration) return;
+    reportingFailure(failed ? proposal : null);
   }
 
   function nodeById(id) { return snapshot.nodes.find(node => node.id === id); }
@@ -168,6 +187,7 @@ export function mountCanvas({ container, state, onChange, onRun }) {
   }
 
   function paint(rebuild = false) {
+    if (destroyed) return;
     scene.style.transform = `translate(${view.panX}px, ${view.panY}px) scale(${view.zoom})`;
     viewport.style.backgroundPosition = `${view.panX}px ${view.panY}px`;
     viewport.style.backgroundSize = `${20 * view.zoom}px ${20 * view.zoom}px`;
@@ -432,6 +452,11 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     }
   });
   listen(remove, 'click', deleteSelection);
+  listen(retry, 'click', () => {
+    if (!failedProposal) return;
+    cancelInteraction();
+    emit(failedProposal);
+  });
   listen(run, 'click', () => {
     cancelInteraction();
     onRun(selection?.kind === 'node' ? [selection.id] : snapshot.nodes.map(node => node.id));
@@ -450,6 +475,8 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     setState(nextState) {
       if (destroyed) return;
       const next = validateState(nextState);
+      reportGeneration += 1;
+      reportingFailure(null);
       const focusedNode = [...nodeElements].find(([, card]) => card === document.activeElement)?.[0];
       cancelInteraction();
       if (scene.contains(document.activeElement)) viewport.focus({ preventScroll: true });
@@ -458,7 +485,8 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     },
     destroy() {
       if (destroyed) return;
-      destroyed = true; events.abort(); layoutObserver.disconnect(); cancelInteraction(); root.remove();
+      destroyed = true; reportGeneration += 1; failedProposal = null;
+      events.abort(); layoutObserver.disconnect(); cancelInteraction(); root.remove();
       nodeElements.clear(); portElements.clear(); edgeElements.clear(); selection = null;
     },
   };
