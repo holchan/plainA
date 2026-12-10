@@ -9,8 +9,11 @@ do not activate work.
 
 ## Ports and values
 
-Each node has one output named `value`. Inputs and outputs use the Runtime's
-tagged Values: text is `{"kind":"text","value":"..."}` and JSON is
+Each node has one output named `value` and an ordinary input action named `run`
+with cardinality `one` and schema `{"type":"null"}`. The action explicitly retains
+one transformation occurrence through `execution.submit`; no custom sink is
+needed. Value ports remain pure and composable. Value inputs and outputs use the
+Runtime's tagged Values: text is `{"kind":"text","value":"..."}` and JSON is
 `{"kind":"json","value":...}`. A JSON string remains a JSON Value; it is not
 implicitly converted to a text Value.
 Runtime detaches and normalizes JSON records, so object key order and original
@@ -32,7 +35,8 @@ An unbound `many` input produces `[]` for `collect`/`concat` and `{}` for `merge
 Bindings use unique integer `order` values, independent of insertion order.
 The Runtime supplies a many input as one Observation whose payload is an array
 of tagged Values. These adapters consume that actual ABI. Explicit submission
-of many inputs is unsupported by Runtime; use graph bindings. Outputs always
+of many inputs (including overrides on `run` submission) is unsupported by Runtime
+and returns `unsupported_operation`; use graph bindings. Outputs always
 have cardinality `one`, including JSON array outputs.
 
 Use `path: {"kind":"json","value":["rows",0,"name"]}` in instance settings or
@@ -60,12 +64,14 @@ Null, false, zero, arrays and nested objects remain distinct JSON payloads.
 Connect several `object` outputs to `merge.items` to assemble a larger object;
 duplicate constructed keys fail at `merge`, even when their values agree.
 
-## Run a composition
+## Preview and explicitly capture a composition
 
 From the repository, make `src` importable (`$env:PYTHONPATH = 'src'` in
 PowerShell) or use an installed package containing these modules. The following
 example captures actual adapter source, gives two independently parsed values
 named fields, merges the objects and serializes the result through real Runtime.
+It previews without creating an execution, explicitly captures the formatter's
+result, then reads that occurrence after closing and reopening the workspace.
 It owns a temporary workspace and removes it after closing the host.
 
 ```python
@@ -124,6 +130,27 @@ with TemporaryDirectory() as directory:
         result = runtime.evaluate({"node": nodes["format"], "port": "value"})
         assert result["value"] == {"kind": "text", "value": '{"a/b":false,"names":["Ada","Lin"]}'}
         assert {"kind": "definition", **definitions["object"]} in result["sources"]
+
+        # The caller owns the command ID and retains the exact command for retry.
+        capture_command = {"id": uuid4().hex, "op": "execution.submit", "args": {
+            "target": {"node": nodes["format"], "port": "run"},
+            "expected_definition": definitions["encode_json"]["revision"],
+            "inputs": {}, "parent": None}}
+        receipt = runtime.invoke(capture_command)
+        assert receipt["error"] is None  # durable local acceptance
+        execution = runtime.inspect(receipt["refs"]["execution"])["body"]
+        assert execution["status"] == "succeeded"  # separate execution outcome
+        assert execution["inputs"]["input"]["value"] == {
+            "kind": "json", "value": {"a/b": False, "names": ["Ada", "Lin"]}}
+        request = {"kind": "execution_output", "execution": receipt["refs"]["execution"], "port": "value"}
+        saved = runtime.read(request)
+        assert saved["value"] == {"kind": "text", "value": '{"a/b":false,"names":["Ada","Lin"]}'}
+        assert {"kind": "definition", **definitions["object"]} in saved["sources"]
+
+    with open_workspace(directory) as runtime:
+        assert runtime.read(request) == saved  # historical read, no evaluation
+        assert runtime.inspect(receipt["refs"]["execution"])["body"] == execution
+        assert runtime.invoke(capture_command) == receipt  # no second occurrence
 ```
 
 The example's `a` digest is an explicit author pin for a source checkout with no
@@ -144,20 +171,47 @@ trusted-Python and reopening limits.
 Adapters return Values; Runtime adds the consumed input sources and definition
 revision to output Observations. Selection/formatting do not promote data into
 instructions or overwrite its provenance. Current evaluation recomputes using
-current upstream state. Explicit downstream activation captures the inputs and
-revisions it consumes; saved execution outputs retain those facts across later
-edits and reopening. Pure nodes have no `run` action and do not implicitly start
-an explicit producer. Use an ordinary explicit consumer to publish an occurrence.
+current upstream state and creates no occurrence. Submit a node's `run` action to
+capture its resolved inputs and result; inspect the returned execution reference
+for its consumed Observations and outcome, and use `execution_output` to read the
+saved output. Later edits affect current evaluation and new submissions, while
+the saved occurrence retains its original values and source revisions after
+reopening. Connecting a value consumer does not activate it: capturing a formatter
+does not run a connected file writer. Submit the writer independently when wanted.
 
-Codec failures retain the existing safe codes, such as `invalid_json`,
+Reuse the exact caller-owned command ID and arguments to retrieve its identical
+receipt without reevaluating inputs or creating another execution. Changed
+arguments with the same ID return `command_conflict`. Use a fresh ID for a new
+occurrence, including a retry after correcting failed input. Reopening, preview,
+publication, placement, connection and autosave never submit `run` automatically.
+Existing persisted value-only declarations remain unchanged and return
+`missing_port` on `run`; publish the new declaration and explicitly adopt it with
+`graph.edit` (`kind: "adopt"`) to enable capture on that instance.
+
+Unframed preview failures retain the existing safe codes, such as `invalid_json`,
 `duplicate_key`, `invalid_unicode`, `invalid_utf8`, `non_finite_number`,
 `byte_limit`, `depth_limit` and `value_limit`. Selection reports `missing_key`,
 `invalid_index` or `invalid_selection`. Collection member-shape errors report
 `invalid_collection`; merge collisions report `duplicate_key`. Runtime returns
 its own schema/type errors before calling the adapter when a tagged input is
-incompatible. Unknown operation names raise `ApiError` with `invalid_declaration`.
-Errors contain no input payloads. Fix the input or binding and explicitly retry
-the intended consumer; no node retries automatically.
+incompatible. Missing required inputs return `missing_port`; incompatible settings
+return `invalid_result`, while incompatible submitted single-input overrides
+return `invalid_command`. These pre-admission refusals create no execution/output.
+Unknown operation names raise `ApiError` with `invalid_declaration`.
+
+A well-typed input can be invalid for the transformation: malformed JSON, invalid
+UTF-8, an absent selection, a non-array concat member or a duplicate merge key.
+Direct `run` submission can then be locally accepted (`receipt.error is None`)
+while the execution records `status: "failed"`, its sanitized transformation error
+and no output. Runtime's persisted Error vocabulary is closed: leaf-specific
+codes such as `invalid_json`, `missing_key`, `invalid_collection` and `duplicate_key`
+become `invalid_result` with message `Data transformation rejected: <code>` during
+execution. Supported Runtime codes such as `invalid_utf8` remain unchanged;
+unframed preview retains the original leaf-specific codes. Inspect that outcome;
+reading its output returns `execution_unsuccessful`. An error while resolving an upstream transform instead
+refuses the downstream submission before admission. Errors contain no input
+payloads. Fix the input or binding and explicitly retry with a fresh ID; the old
+failed occurrence stays inspectable and no node retries automatically.
 
 The existing [serialization limits](serialization.md#resource-limits) apply:
 1 MiB UTF-8, 64 container levels and 100,000 value occurrences by default.

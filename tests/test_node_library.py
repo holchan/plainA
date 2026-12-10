@@ -78,8 +78,6 @@ def execute(context, inputs):
 '''
     body = library.node_definition(captured, "encode_json")
     body["ports"][0]["type"] = body["ports"][1]["type"]
-    body["ports"].insert(0, {"id": "run", "direction": "in", "type": {"type": "null"},
-                             "cardinality": "one", "mode": "action"})
     body["execution"] = {"behavior": "explicit", "effects": ["local_commit"]}
     body["implementation"]["code"].update(source=runtime.sources.retain(source),
         sha256=hashlib.sha256(source).hexdigest(), entrypoint="execute")
@@ -114,6 +112,16 @@ def execution_count(runtime):
         return database.execute("SELECT count(*) FROM executions").fetchone()[0]
 
 
+def submission(runtime, node, inputs=None):
+    return {"target": {"node": node, "port": "run"},
+            "expected_definition": runtime.inspect(node)["body"]["definition"]["revision"],
+            "inputs": inputs or {}, "parent": None}
+
+
+def output_request(receipt):
+    return {"kind": "execution_output", "execution": receipt["refs"]["execution"], "port": "value"}
+
+
 @pytest.fixture
 def graph(tmp_path):
     with open_workspace(tmp_path / "workspace") as runtime:
@@ -142,6 +150,8 @@ def leaf(graph, operation, settings=None):
                 "path": json_value(["a/b", 0, ""])}, json_value(None)),
     ("select", {"input": json_value({"0": False}), "path": json_value(["0"])}, json_value(False)),
     ("select", {"input": json_value([1, 2]), "path": json_value([])}, json_value([1, 2])),
+    ("object", {"key": text_value("a/b.\U0001f680"), "input": json_value([None, False, 0])},
+     json_value({"a/b.\U0001f680": [None, False, 0]})),
     ("collect", {}, json_value([])),
     ("concat", {}, json_value([])),
     ("merge", {}, json_value({})),
@@ -154,6 +164,26 @@ def test_runtime_transform_values(graph, operation, settings, expected):
     definition = runtime.inspect(node)["body"]["definition"]
     assert {"kind": "definition", **definition} in result["sources"]
     assert runtime.inspect(definition["ref"])["body"]["execution"] == {"behavior": "pure", "effects": []}
+    assert isinstance(runtime.sources, FileStore)
+    assert evaluate(runtime, node) == result
+    assert execution_count(runtime) == 0
+    receipt = command(runtime, "execution.submit", submission(runtime, node), "capture")
+    execution = runtime.inspect(receipt["refs"]["execution"])["body"]
+    assert execution["status"] == "succeeded"
+    expected_inputs = settings or {"items": json_value([])}
+    assert {key: observation["value"] for key, observation in execution["inputs"].items()} == expected_inputs
+    for key, observation in execution["inputs"].items():
+        if expected_inputs[key]["kind"] == "text":
+            assert len(observation["sources"]) == 1
+            source = observation["sources"][0]
+            assert source["kind"] == "capture"
+            assert runtime.read({"kind": "capture", "capture": source["ref"]}) == observation
+        else:
+            assert observation["sources"] == []
+    saved = runtime.read(output_request(receipt))
+    assert saved["value"] == expected
+    assert saved == execution["outputs"]["value"]
+    assert execution_count(runtime) == 1
 
 
 @pytest.mark.parametrize("key,payload", [
@@ -183,7 +213,8 @@ def test_object_declaration_uses_existing_tagged_schemas(graph):
     assert body["ports"] == [
         {"id": "key", "direction": "in", "type": text_schema, "cardinality": "one", "mode": "value"},
         {"id": "input", "direction": "in", "type": json_schema, "cardinality": "one", "mode": "value"},
-        {"id": "value", "direction": "out", "type": json_schema, "cardinality": "one", "mode": "value"}]
+        {"id": "value", "direction": "out", "type": json_schema, "cardinality": "one", "mode": "value"},
+        {"id": "run", "direction": "in", "type": {"type": "null"}, "cardinality": "one", "mode": "action"}]
     assert body["state"] == {"schema": {"type": "object", "additionalProperties": False}, "initial": {}}
     assert body["defaults"] == {}
     assert body["execution"] == {"behavior": "pure", "effects": []}
@@ -291,12 +322,12 @@ def test_invalid_runtime_inputs_are_visible_without_payloads(graph, operation, s
     assert "private-payload" not in str(result)
 
 
-@pytest.mark.parametrize("operation,documents,expected", [
-    ("collect", ['null', 'false', 'null'], [None, False, None]),
-    ("concat", ['[1,null]', '[]', '[false,[2]]'], [1, None, False, [2]]),
-    ("merge", ['{"a":null}', '{}', '{"b":false}'], {"a": None, "b": False}),
+@pytest.mark.parametrize("operation,documents,members,expected", [
+    ("collect", ['null', 'false', 'null'], [None, False, None], [None, False, None]),
+    ("concat", ['[1,null]', '[]', '[false,[2]]'], [[1, None], [], [False, [2]]], [1, None, False, [2]]),
+    ("merge", ['{"a":null}', '{}', '{"b":false}'], [{"a": None}, {}, {"b": False}], {"a": None, "b": False}),
 ])
-def test_ordered_many_bindings_use_tagged_json_values(graph, operation, documents, expected):
+def test_ordered_many_bindings_use_tagged_json_values(graph, operation, documents, members, expected):
     runtime, root, captured = graph
     decode = put(runtime, library.node_definition(captured, "decode_json"))
     transform = put(runtime, library.node_definition(captured, operation))
@@ -311,6 +342,17 @@ def test_ordered_many_bindings_use_tagged_json_values(graph, operation, document
     assert result["value"] == json_value(expected)
     assert {"kind": "definition", **decode} in result["sources"]
     assert {"kind": "definition", **transform} in result["sources"]
+    assert execution_count(runtime) == 0
+    receipt = command(runtime, "execution.submit", submission(runtime, refs["transform"]), "capture-many")
+    execution = runtime.inspect(receipt["refs"]["execution"])["body"]
+    assert execution["status"] == "succeeded"
+    assert execution["inputs"] == {"items": {
+        "value": json_value([json_value(member) for member in members]),
+        "sources": [{"kind": "definition", **decode}]}}
+    assert runtime.read(output_request(receipt)) == {
+        "value": json_value(expected),
+        "sources": [{"kind": "definition", **decode}, {"kind": "definition", **transform}]}
+    assert execution_count(runtime) == 1
 
 
 @pytest.mark.parametrize("operation,documents,error", [
@@ -399,49 +441,59 @@ def test_adoption_runs_new_captured_code_and_retains_old_source(tmp_path):
         assert hashlib.sha256(old_bytes["value"]["value"].encode()).hexdigest() == original["sha256"]
 
 
-def test_composition_captures_revisions_and_saved_outputs_survive_edits_and_reopen(tmp_path):
+def test_composition_captures_revisions_and_saved_outputs_survive_edits_and_reopen(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
+    sink_path = tmp_path / "sink.json"
     with open_workspace(workspace) as runtime:
+        assert isinstance(runtime.sources, FileStore)
         captured = code(runtime, library)
         root = command(runtime, "composition.create", {"name": "Report"})["refs"]["composition"]
         definitions = {operation: put(runtime, library.node_definition(captured, operation))
                        for operation in ("decode_json", "select", "collect", "encode_json")}
         text = put(runtime, text_definition(code(runtime, importlib.import_module("plaina.text"))))
-        # A real explicit sink records inputs via the ordinary activation path.
-        # It performs no external effect and is not a second execution engine.
-        sink_source = b'def execute(context, inputs):\n    return {"value": inputs["input"]}\n'
-        sink_body = library.node_definition(captured, "encode_json")
-        sink_body["ports"][0]["type"] = sink_body["ports"][1]["type"]
-        sink_body["ports"].insert(0, {"id": "run", "direction": "in", "type": {"type": "null"},
-                                    "cardinality": "one", "mode": "action"})
-        sink_body["execution"] = {"behavior": "explicit", "effects": []}
-        sink_body["implementation"]["code"].update(source=runtime.sources.retain(sink_source),
-            sha256=hashlib.sha256(sink_source).hexdigest(), entrypoint="execute")
-        sink = put(runtime, sink_body)
+        sink = file_sink(runtime, captured)
+        assert execution_count(runtime) == 0
         edits = [add("source", text, state={"text": '{"rows":[{"name":"Ada"}]}'}),
                  add("parse", definitions["decode_json"]),
                  add("select", definitions["select"], {"path": json_value(["rows", 0, "name"])}),
                  add("collect", definitions["collect"]), add("encode", definitions["encode_json"]),
-                 add("sink", sink), connect("source", "parse"), connect("parse", "select"),
-                 connect("select", "collect", "items", 0), connect("select", "collect", "items", 1),
+                 add("sink", sink, {"sink": str(sink_path)}),
+                 connect("source", "parse"), connect("parse", "select"),
+                 connect("select", "collect", "items", 20), connect("select", "collect", "items", 10),
                  connect("collect", "encode"), connect("encode", "sink")]
         refs = edit(runtime, root, edits)
+        assert execution_count(runtime) == 0
         original_state = runtime.inspect(refs["source"])["body"]["state_revision"]
         preview = evaluate(runtime, refs["encode"])
         assert preview["value"] == text_value('["Ada","Ada"]')
+        assert evaluate(runtime, refs["encode"]) == preview
         assert evaluate(runtime, refs["sink"])["error"]["code"] == "activation_required"
-        with closing(sqlite3.connect(runtime.workspace.database)) as database:
-            assert database.execute("SELECT count(*) FROM executions").fetchone()[0] == 0
-        args = {"target": {"node": refs["sink"], "port": "run"}, "expected_definition": sink["revision"],
-                "inputs": {}, "parent": None}
+        assert not sink_path.exists()
+        assert execution_count(runtime) == 0
+        args = submission(runtime, refs["encode"])
         receipt = command(runtime, "execution.submit", args, "first")
-        request = {"kind": "execution_output", "execution": receipt["refs"]["execution"], "port": "value"}
+        request = output_request(receipt)
         saved = runtime.read(request)
-        assert saved["value"] == preview["value"]
-        assert {"kind": "state", "ref": refs["source"], "revision": original_state} in saved["sources"]
+        execution = runtime.inspect(receipt["refs"]["execution"])["body"]
+        assert execution["status"] == "succeeded"
+        # Exact input observation and provenance order, authored separately from
+        # preview. The formatter consumes JSON; Text's state revision is retained.
+        consumed = {"input": {"value": json_value(["Ada", "Ada"]), "sources": [
+            {"kind": "state", "ref": refs["source"], "revision": original_state},
+            {"kind": "definition", **text},
+            *[{"kind": "definition", **definitions[operation]}
+              for operation in ("decode_json", "select", "collect")]]}}
+        assert execution["inputs"] == consumed
+        assert saved == {"value": text_value('["Ada","Ada"]'), "sources": [
+            *consumed["input"]["sources"], {"kind": "definition", **definitions["encode_json"]}]}
+        assert execution_count(runtime) == 1
+        assert not sink_path.exists()
+        adapter = runtime.read({"kind": "capture", "capture": captured["source"]})
+        assert adapter["value"] == text_value(Path(library.__file__).read_bytes().decode("utf-8"))
         for definition in definitions.values():
-            assert {"kind": "definition", **definition} in saved["sources"]
-        assert any(source["kind"] == "capture" for source in saved["sources"])
+            assert runtime.inspect(definition["ref"])["body"]["implementation"]["code"]["source"] == captured["source"]
+        text_source = runtime.inspect(text["ref"])["body"]["implementation"]["code"]["source"]
+        original_text_source = runtime.read({"kind": "capture", "capture": text_source})
         command(runtime, "state.compare_set", {"instance": refs["source"],
             "expected_revision": original_state, "value": {"text": '{"rows":[{"name":"Lin"}]}'}})
         revised = evaluate(runtime, refs["encode"])
@@ -449,22 +501,49 @@ def test_composition_captures_revisions_and_saved_outputs_survive_edits_and_reop
         assert {"kind": "state", "ref": refs["source"], "revision": original_state} not in revised["sources"]
         assert command(runtime, "execution.submit", args, "first") == receipt
         assert runtime.read(request) == saved
+        assert runtime.inspect(receipt["refs"]["execution"])["body"] == execution
         second = command(runtime, "execution.submit", args, "second")
-        assert runtime.read({**request, "execution": second["refs"]["execution"]})["value"] == revised["value"]
+        assert runtime.read(output_request(second))["value"] == text_value('["Lin","Lin"]')
+        assert execution_count(runtime) == 2
+        assert not sink_path.exists()
+        sink_args = submission(runtime, refs["sink"])
+        sink_receipt = command(runtime, "execution.submit", sink_args, "write-file")
+        assert sink_path.read_bytes() == b'["Lin","Lin"]'
+        assert command(runtime, "execution.submit", sink_args, "write-file") == sink_receipt
+        assert sink_path.read_bytes() == b'["Lin","Lin"]'
+        assert execution_count(runtime) == 3
         state = runtime.inspect(refs["source"])["body"]["state_revision"]
         command(runtime, "state.compare_set", {"instance": refs["source"], "expected_revision": state,
             "value": {"text": '{"rows":[]}'}})
         failed = runtime.invoke({"id": "invalid-input", "op": "execution.submit", "args": args})
         assert failed["error"]["code"] == "invalid_index"
-        with closing(sqlite3.connect(runtime.workspace.database)) as database:
-            assert database.execute("SELECT count(*) FROM executions").fetchone()[0] == 2
+        assert execution_count(runtime) == 3
         assert runtime.read(request) == saved
     with open_workspace(workspace) as runtime:
         assert runtime.read(request) == saved
-        assert command(runtime, "execution.submit", args, "first") == receipt
+        assert runtime.inspect(receipt["refs"]["execution"])["body"] == execution
+        # Guards only cover replay: persistence stays real, and any fresh source
+        # read (including Text's state_current), retention or evaluation fails.
+        def unexpected_read(*args, **kwargs):
+            pytest.fail("Accepted-command replay read a source")
+
+        with monkeypatch.context() as guard:
+            guard.setattr(runtime, "read", unexpected_read)
+            guard.setattr(runtime.sources, "read", unexpected_read)
+            guard.setattr(runtime.sources, "retain", unexpected_read)
+            assert command(runtime, "execution.submit", args, "first") == receipt
+            assert command(runtime, "execution.submit", sink_args, "write-file") == sink_receipt
+        conflicting = runtime.invoke({"id": "first", "op": "execution.submit",
+            "args": {**args, "inputs": {"input": json_value("changed")}}})
+        assert conflicting["error"]["code"] == "command_conflict"
+        assert not conflicting["refs"]
+        assert execution_count(runtime) == 3
+        assert sink_path.read_bytes() == b'["Lin","Lin"]'
         assert evaluate(runtime, refs["encode"])["error"]["code"] == "invalid_index"
         capture = runtime.read({"kind": "capture", "capture": captured["source"]})
+        assert capture == adapter
         assert hashlib.sha256(capture["value"]["value"].encode()).hexdigest() == captured["sha256"]
+        assert runtime.read({"kind": "capture", "capture": text_source}) == original_text_source
 
 
 @pytest.mark.parametrize("changed_source,new_text,expected_object,expected_text", [
@@ -567,6 +646,176 @@ def test_dynamic_duplicate_keys_fail_at_merge_and_allow_explicit_retry(graph, tm
                          "port": "value"})["value"] == text_value(expected)
     assert sink_path.read_bytes() == expected.encode("utf-8")
     assert execution_count(runtime) == 1
+
+
+@pytest.mark.parametrize("operation,value_ports", [
+    ("decode_json", ["input", "value"]), ("encode_json", ["input", "value"]),
+    ("encode_text", ["input", "value"]), ("decode_text", ["input", "value"]),
+    ("select", ["input", "path", "value"]), ("object", ["key", "input", "value"]),
+    ("collect", ["items", "value"]), ("concat", ["items", "value"]), ("merge", ["items", "value"]),
+])
+def test_run_declaration_preserves_pure_value_contract(graph, operation, value_ports):
+    _, _, captured = graph
+    body = library.node_definition(captured, operation)
+    assert [port["id"] for port in body["ports"][:-1]] == value_ports
+    assert all(port["mode"] == "value" for port in body["ports"][:-1])
+    assert body["ports"][-1] == {"id": "run", "direction": "in", "type": {"type": "null"},
+                                 "cardinality": "one", "mode": "action"}
+    assert body["defaults"] == {}
+    assert body["state"] == {"schema": {"type": "object", "additionalProperties": False}, "initial": {}}
+    assert body["execution"] == {"behavior": "pure", "effects": []}
+    assert body["implementation"]["code"] == {**captured, "entrypoint": "execute_" + operation}
+    body["ports"][-1]["type"]["type"] = "string"
+    assert library.node_definition(captured, operation)["ports"][-1]["type"] == {"type": "null"}
+
+
+def test_legacy_value_only_definition_requires_explicit_adoption(tmp_path):
+    workspace = tmp_path / "workspace"
+    with open_workspace(workspace) as runtime:
+        captured = code(runtime, library)
+        # Explicit pre-action declaration fixture, independent of today's builder.
+        legacy_body = {
+            "ports": [
+                {"id": "input", "direction": "in", "cardinality": "one", "mode": "value",
+                 "type": {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
+                          "properties": {"kind": {"const": "json"}, "value": {}}}},
+                {"id": "value", "direction": "out", "cardinality": "one", "mode": "value",
+                 "type": {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
+                          "properties": {"kind": {"const": "text"}, "value": {"type": "string"}}}}],
+            "defaults": {},
+            "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
+            "execution": {"behavior": "pure", "effects": []},
+            "implementation": {"kind": "python", "code": {**captured, "entrypoint": "execute_encode_json"}}}
+        legacy = put(runtime, legacy_body)
+        root = command(runtime, "composition.create", {"name": "Legacy values"})["refs"]["composition"]
+        node = edit(runtime, root, [add("format", legacy, {"input": json_value([None, False, "caf\u00e9"])})])["format"]
+        assert evaluate(runtime, node)["value"] == text_value('[null,false,"caf\u00e9"]')
+        args = submission(runtime, node)
+        refused = runtime.invoke({"id": "legacy-run", "op": "execution.submit", "args": args})
+        assert refused["error"]["code"] == "missing_port"
+        assert not refused["refs"]
+        assert execution_count(runtime) == 0
+    with open_workspace(workspace) as runtime:
+        assert runtime.inspect(legacy["ref"])["body"] == legacy_body
+        assert runtime.inspect(node)["body"]["definition"] == legacy
+        assert evaluate(runtime, node)["value"] == text_value('[null,false,"caf\u00e9"]')
+        new = put(runtime, library.node_definition(captured, "encode_json"))
+        # Publication does not replace stored declarations or placements.
+        assert runtime.inspect(node)["body"]["definition"] == legacy
+        fresh_refusal = runtime.invoke({"id": "still-legacy", "op": "execution.submit", "args": args})
+        assert fresh_refusal["error"]["code"] == "missing_port"
+        edit(runtime, root, [{"kind": "adopt", "child": "format", "definition": new}])
+        receipt = command(runtime, "execution.submit", submission(runtime, node), "adopted-run")
+        assert runtime.inspect(receipt["refs"]["execution"])["body"]["status"] == "succeeded"
+        saved = runtime.read(output_request(receipt))
+        assert saved["value"] == text_value('[null,false,"caf\u00e9"]')
+        assert {"kind": "definition", **new} in saved["sources"]
+        assert runtime.inspect(legacy["ref"])["body"] == legacy_body
+        assert execution_count(runtime) == 1
+    with open_workspace(workspace) as runtime:
+        assert runtime.inspect(legacy["ref"])["body"] == legacy_body
+        assert runtime.inspect(legacy["ref"])["revision"] == legacy["revision"]
+        assert runtime.inspect(node)["body"]["definition"] == new
+        assert runtime.read(output_request(receipt)) == saved
+        assert runtime.invoke({"id": "legacy-run", "op": "execution.submit", "args": args}) == refused
+        assert execution_count(runtime) == 1
+
+
+@pytest.mark.parametrize("operation,settings,overrides,error", [
+    ("decode_json", {}, {}, "missing_port"),
+    ("object", {"key": text_value("private-payload")}, {}, "missing_port"),
+    ("decode_json", {"input": json_value("private-payload")}, {}, "invalid_result"),
+    ("encode_json", {"input": text_value("private-payload")}, {}, "invalid_result"),
+    ("decode_json", {}, {"input": json_value("private-payload")}, "invalid_command"),
+    ("collect", {}, {"items": json_value([json_value(1)])}, "unsupported_operation"),
+    ("concat", {}, {"items": json_value([])}, "unsupported_operation"),
+    ("merge", {}, {"items": json_value([])}, "unsupported_operation"),
+])
+def test_run_admission_refuses_invalid_inputs_without_an_occurrence(graph, operation, settings, overrides, error):
+    runtime, _, _ = graph
+    node = leaf(graph, operation, settings)
+    receipt = runtime.invoke({"id": "refused", "op": "execution.submit",
+                              "args": submission(runtime, node, overrides)})
+    assert receipt["disposition"] == "rejected"
+    assert receipt["error"]["code"] == error
+    assert not receipt["refs"]
+    assert "private-payload" not in str(receipt)
+    assert execution_count(runtime) == 0
+
+
+@pytest.mark.parametrize("operation,settings,documents,correction,expected,error,runtime_error", [
+    ("decode_json", {"input": text_value("private-payload")}, [],
+     {"input": text_value('{"ok":null}')}, json_value({"ok": None}), "invalid_json", "invalid_result"),
+    ("decode_json", {"input": text_value('{"private-payload":1,"private-payload":1}')}, [],
+     {"input": text_value("false")}, json_value(False), "duplicate_key", "invalid_result"),
+    ("decode_text", {"input": json_value([255])}, [],
+     {"input": json_value([195, 169, 0])}, text_value("\u00e9\x00"), "invalid_utf8", "invalid_utf8"),
+    ("select", {"input": json_value({"private-payload": None}), "path": json_value(["absent"])}, [],
+     {"path": json_value(["private-payload"])}, json_value(None), "missing_key", "invalid_result"),
+    ("concat", {}, ['[1]', '"private-payload"'], '[]', json_value([1]), "invalid_collection", "invalid_result"),
+    ("merge", {}, ['{"a":null}', '["private-payload"]'], '{}', json_value({"a": None}),
+     "invalid_collection", "invalid_result"),
+    ("merge", {}, ['{"private-payload":1}', '{"private-payload":1}'], '{"ok":false}',
+     json_value({"private-payload": 1, "ok": False}), "duplicate_key", "invalid_result"),
+])
+def test_failed_transform_occurrences_survive_recovery_without_activating_sink(
+        tmp_path, operation, settings, documents, correction, expected, error, runtime_error):
+    workspace = tmp_path / "workspace"
+    sink_path = tmp_path / "sink.json"
+    with open_workspace(workspace) as runtime:
+        captured = code(runtime, library)
+        root = command(runtime, "composition.create", {"name": "Failed capture"})["refs"]["composition"]
+        target = put(runtime, library.node_definition(captured, operation))
+        formatter = put(runtime, library.node_definition(captured, "encode_json"))
+        sink = file_sink(runtime, captured)
+        edits = [add("target", target, settings), add("sink", sink, {"sink": str(sink_path)})]
+        if operation == "decode_text":
+            edits.append(connect("target", "sink"))
+        else:
+            edits += [add("format", formatter), connect("target", "format"), connect("format", "sink")]
+        if documents:
+            text = put(runtime, text_definition(code(runtime, importlib.import_module("plaina.text"))))
+            decode = put(runtime, library.node_definition(captured, "decode_json"))
+            for index in reversed(range(len(documents))):
+                edits += [add("source" + str(index), text, state={"text": documents[index]}),
+                          add("parse" + str(index), decode),
+                          connect("source" + str(index), "parse" + str(index)),
+                          connect("parse" + str(index), "target", "items", index * 10)]
+        refs = edit(runtime, root, edits)
+        args = submission(runtime, refs["target"])
+        receipt = command(runtime, "execution.submit", args, "failed-transform")
+        assert receipt["disposition"] == "accepted"
+        failed = runtime.inspect(receipt["refs"]["execution"])["body"]
+        assert failed["status"] == "failed"
+        assert failed["error"] == {"code": runtime_error, "message": "Data transformation rejected: " + error,
+                                   "refs": [], "evidence": []}
+        assert "private-payload" not in str(failed["error"])
+        assert failed["outputs"] is None
+        assert runtime.read(output_request(receipt))["error"]["code"] == "execution_unsuccessful"
+        assert execution_count(runtime) == 1
+        assert not sink_path.exists()
+        if documents:
+            source = refs["source1"]
+            revision = runtime.inspect(source)["body"]["state_revision"]
+            command(runtime, "state.compare_set", {"instance": source, "expected_revision": revision,
+                                                   "value": {"text": correction}})
+            corrected_args = args
+        else:
+            corrected_args = submission(runtime, refs["target"], correction)
+        corrected = command(runtime, "execution.submit", corrected_args, "corrected-transform")
+        recovered = runtime.inspect(corrected["refs"]["execution"])["body"]
+        assert recovered["status"] == "succeeded"
+        assert runtime.read(output_request(corrected))["value"] == expected
+        assert runtime.inspect(receipt["refs"]["execution"])["body"] == failed
+        assert execution_count(runtime) == 2
+        assert not sink_path.exists()
+    with open_workspace(workspace) as runtime:
+        assert runtime.inspect(receipt["refs"]["execution"])["body"] == failed
+        assert runtime.read(output_request(receipt))["error"]["code"] == "execution_unsuccessful"
+        assert runtime.read(output_request(corrected))["value"] == expected
+        assert command(runtime, "execution.submit", args, "failed-transform") == receipt
+        assert execution_count(runtime) == 2
+        assert not sink_path.exists()
 
 
 def test_documented_runtime_example():
