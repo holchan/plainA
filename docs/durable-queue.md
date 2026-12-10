@@ -47,8 +47,8 @@ Each item contains `id`, `payload`, `priority`, `queued_at`, `sequence`, `state`
 requires `expected_revision`; a mismatch raises `QueueError("stale_revision")`
 without changing any item. The revision covers the entire queue, so an unrelated
 item's mutation also invalidates it. After a conflict or lost acknowledgement,
-inspect the durable snapshot and reconcile the intended operation before deciding
-whether to make another explicit call.
+inspect the identified item with `inspect(item_id)` and reconcile the intended
+operation before deciding whether to make another explicit call.
 
 `claim(..., batch_size=1, policy=None)` orders all retained items through the
 existing pure [queue policy](queue-policy.md), projecting only `queued` items as
@@ -66,6 +66,54 @@ than `now`. The caller must preserve clock consistency across processes and
 restarts; the store checks regression against the affected attempt's last update
 and requires a retry claim's time to reach its persisted reconciliation time.
 It cannot detect every clock change. No clock runs inside the adapter.
+
+## Inspect one retained item
+
+`inspect(item_id)` returns a frozen `ItemSnapshot(revision, item)`. Its complete
+item dictionary matches that item's entry in `snapshot()`, including exact
+`Fraction` values, insertion sequence, current state and ordered original attempts
+with their separate reconciliation evidence. It reads the queue revision and only
+the identified row in one SQLite read transaction; unrelated work and attempt
+payloads are not decoded. No storage format or mutation interface changes.
+
+For example, after a lost settlement acknowledgement, observe the retained item
+before deciding whether reconciliation is needed:
+
+```python
+observed = queue.inspect("export-1")
+item = observed.item
+if item["state"] == "unknown":
+    # The caller first checks the actual effect and establishes worker quiescence.
+    # These example findings are caller evidence, not checks performed by the queue.
+    revision = queue.reconcile(item["id"], expected_revision=observed.revision,
+        resolution="retry", now=100,
+        evidence={"readback": "effect absent", "prior_worker": "stopped"})
+# A retained completed state/evidence can instead acknowledge the earlier commit.
+# Only a subsequent deliberate claim can start a permitted retry.
+```
+
+This is a live observation at one revision, not a reservation or permission for
+a later consequence. Another caller may change any item immediately afterwards;
+using the old revision for a mutation still raises `stale_revision`. Read again
+and reassess the current record. Original evidence remains retained through
+explicit reconciliation and later attempts; inspection does not reinterpret it
+as a new governing decision. An expired lease still reads as stored `leased`
+and remains ineligible for ordinary claim until explicit reconciliation.
+
+The outer result is frozen, but its nested JSON dictionaries/lists are mutable.
+They are detached from storage, earlier results and full snapshots. Editing a
+returned payload or evidence changes only that local result. Inspection samples
+no clock, advances no revision, executes no work and neither renews nor revokes a
+lease, recovers work, claims work or reconciles an outcome.
+
+IDs use the same strict identifier rules as admission and are validated before
+opening a transaction. A malformed ID raises `invalid_identity`; a valid absent
+ID raises `missing_item`. Correct the ID and explicitly read again. A closed
+handle raises `closed`; reopen explicitly if needed. Native contention and read
+failures remain `busy` or `storage_error`, with their SQLite cause, rather than
+an empty successful observation. Resolve the storage problem and explicitly
+retry the read. Successful, missing and failed reads publish no queue or external
+effect changes and grant no retry authority.
 
 ## Correct priority before the first claim
 
@@ -105,11 +153,11 @@ the new count and is checked against `max_payload_bytes`. Inclusive boundaries
 are permitted. `record_too_large`, `payload_budget` and storage refusals leave all
 records and the revision unchanged. The existing storage format is retained.
 
-After a lost edit acknowledgement, explicitly inspect a fresh `snapshot()` and
-the selected item's priority, state and attempts. If the intended priority is
+After a lost edit acknowledgement, explicitly call `inspect(item_id)` and
+check the item's priority, state and attempts. If the intended priority is
 present, do not infer that the edit failed or enqueue another identity. If it is
 still different and the item remains unattempted and queued, decide whether to
-issue another edit using that snapshot's revision. A later claim may already have
+issue another edit using that observation's revision. A later claim may already have
 captured the committed priority; a stale revision is not evidence of a failed
 edit. Reprioritizing executes no work or callbacks. It provides no cancellation,
 payload editing, retry permission or scheduler integration.
@@ -327,3 +375,10 @@ Cancellation tests compare exact retained rows, verify capacity retention and
 claim exclusion, and cover ordered and competing claim/cancel calls. Independently
 authored format-1 stores and a delegating SQLite connection with a late injected
 failure exercise byte-preserving migration and complete transactional rollback.
+Point-inspection tests use independently authored multi-item SQLite stores,
+literal and committed-row oracles, public state transitions and committed
+acknowledgement loss. Delegated decoding/SQL observation checks selection without
+replacing real reads or validation. Event synchronization forces a writer commit
+between revision and item reads in WAL mode. Native read denial and lock contention,
+complete row/sentinel comparisons and detached-result edits check visible errors,
+no effects and explicit read recovery.
