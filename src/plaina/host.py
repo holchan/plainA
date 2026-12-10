@@ -22,6 +22,7 @@ for _name in ("components", "workbench", "canvas", "tabs", "inspector", "palette
     ASSETS[f"/{_name}.css"] = "text/css; charset=utf-8"
 
 REQUEST_TIMEOUT = 5
+ERROR_CLEANUP_TIMEOUT = 1
 MAX_CONNECTIONS = 16
 REJECTION_TIMEOUT = 1
 MAX_TELEMETRY_QUERY = 4096
@@ -194,9 +195,19 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             try:
                 self.connection.shutdown(socket.SHUT_WR)
+                deadline = time.monotonic() + ERROR_CLEANUP_TIMEOUT
                 remaining = MAX_BYTES
-                while remaining:
-                    chunk = self.rfile.read1(min(65536, remaining))
+                while remaining and not self.server._closing.is_set():
+                    budget = deadline - time.monotonic()
+                    if budget <= 0:
+                        break
+                    self.connection.settimeout(min(0.05, budget))
+                    try:
+                        # Buffered bytes are already off the native socket. Use
+                        # recv so a timeout does not poison the buffered reader.
+                        chunk = self.connection.recv(min(65536, remaining))
+                    except TimeoutError:
+                        continue
                     if not chunk:
                         break
                     remaining -= len(chunk)
