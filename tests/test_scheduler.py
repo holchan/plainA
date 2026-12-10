@@ -1594,8 +1594,24 @@ def test_real_nonhead_cancellation_refuses_without_mutation(tmp_path, durable_ty
         assert [row.status for row in scheduler.history()] == ["cancelled", "cancelled"]
 
 
-def test_real_revision_refusal_leaves_work_accepted_and_stops_visibly(tmp_path, durable_types):
+@pytest.mark.parametrize("stop_before_refusal", [False, True])
+def test_real_revision_refusal_leaves_work_accepted_and_stops_visibly(
+        tmp_path, durable_types, monkeypatch, stop_before_refusal):
     DurableQueue, _, _, Record = durable_types
+    import plaina.scheduler as module
+
+    run_worker, worker_exited = Event(), Event()
+
+    def thread_factory(*, target, **kwargs):
+        def run():
+            try:
+                assert run_worker.wait(5)
+                target()
+            finally:
+                worker_exited.set()
+        return threading.Thread(target=run, **kwargs)
+
+    monkeypatch.setattr(module, "Thread", thread_factory)
 
     class RacingQueue(DurableQueue):
         def claim(self, **kwargs):
@@ -1607,11 +1623,87 @@ def test_real_revision_refusal_leaves_work_accepted_and_stops_visibly(tmp_path, 
         scheduler = Scheduler(DurableQueueAdapter(queue), lambda item: pytest.fail("claim refused"))
         scheduler.admit("report", {})
         scheduler.start()
-        scheduler.stop()
+        try:
+            if stop_before_refusal:
+                scheduler.stop(wait=False)
+            run_worker.set()
+            assert worker_exited.wait(5)
+        finally:
+            run_worker.set()
+            scheduler.stop()
         assert scheduler.error.code == "stale_revision"
         assert scheduler.inspect("report").status == "accepted"
         assert [row["state"] for row in queue.snapshot().items] == ["queued", "queued"]
         assert [row["attempts"] for row in queue.snapshot().items] == [[], []]
+        refused = queue.snapshot()
+        scheduler.stop()
+        assert scheduler.error.code == "stale_revision"
+        assert queue.snapshot() == refused
+
+
+def test_real_admission_acknowledged_after_claim_refusal_is_not_cancelled(
+        tmp_path, durable_types, monkeypatch):
+    DurableQueue, _, _, Record = durable_types
+    import plaina.scheduler as module
+
+    admitted, acknowledge = Event(), Event()
+    run_worker, worker_exited = Event(), Event()
+    result, errors = [], []
+
+    def thread_factory(*, target, **kwargs):
+        def run():
+            try:
+                assert run_worker.wait(5)
+                target()
+            finally:
+                worker_exited.set()
+        return threading.Thread(target=run, **kwargs)
+
+    monkeypatch.setattr(module, "Thread", thread_factory)
+
+    class RacingQueue(DurableQueue):
+        def claim(self, **kwargs):
+            self.enqueue([Record("external", {}, queued_at=0)],
+                         expected_revision=self.snapshot().revision)
+            return super().claim(**kwargs)
+
+    class DelayedAdapter(DurableQueueAdapter):
+        def enqueue(self, record):
+            row = super().enqueue(record)
+            if record["id"] == "late":
+                admitted.set()
+                assert acknowledge.wait(5)
+            return row
+
+    with RacingQueue(tmp_path / "queue.db") as queue:
+        scheduler = Scheduler(DelayedAdapter(queue), lambda item: pytest.fail("claim refused"))
+        scheduler.admit("report", {})
+        scheduler.start()
+
+        def admit():
+            try:
+                result.append(scheduler.admit("late", {}))
+            except BaseException as error:
+                errors.append(error)
+
+        admission = threading.Thread(target=admit)
+        admission.start()
+        try:
+            assert admitted.wait(5)
+            run_worker.set()
+            assert worker_exited.wait(5)
+            assert scheduler.error.code == "stale_revision"
+        finally:
+            run_worker.set()
+            acknowledge.set()
+            admission.join(5)
+            scheduler.stop()
+        assert not admission.is_alive()
+        assert errors == [] and result == ["late"]
+        assert scheduler.error.code == "stale_revision"
+        assert scheduler.inspect("late").status == "accepted"
+        assert {row["id"]: (row["state"], row["attempts"]) for row in queue.snapshot().items} == {
+            "report": ("queued", []), "late": ("queued", []), "external": ("queued", [])}
 
 
 def test_real_later_external_head_blocks_drain_visibly_without_claiming_it(tmp_path, durable_types):

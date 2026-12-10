@@ -347,6 +347,7 @@ class Scheduler:
         self._started = False
         self._stopping = False
         self._drain = False
+        self._cancel_pending = False
         self._drain_scope: set[str] | None = None
         self._error: BaseException | None = None
         self._joined = False
@@ -461,7 +462,7 @@ class Scheduler:
         item = deepcopy(admitted)
         cancel_after_admission = False
         with self._condition:
-            if self._stopping and not self._drain:
+            if self._cancel_pending:
                 cancel_after_admission = True
                 self._record_locked(Observation(item_id, "accepted", item=item))
             else:
@@ -614,11 +615,15 @@ class Scheduler:
         ordered = ()
         with self._condition:
             already_stopping = self._stopping
-            # A later default stop cannot undo an earlier cancellation fence.
-            effective_cancel = cancel_pending or (already_stopping and not self._drain)
+            # A claim-loop failure halts draining but does not authorize queue
+            # cancellation. Preserve that halt and explicit cancellation intent
+            # separately across later calls that only join the workers.
+            halted = already_stopping and not self._drain
+            self._cancel_pending = self._cancel_pending or cancel_pending
+            effective_cancel = self._cancel_pending
             self._stopping = True
-            self._drain = not effective_cancel
-            if self._drain_scope is None:
+            self._drain = not (halted or effective_cancel)
+            if self._drain_scope is None and (self._drain or effective_cancel):
                 # Capture one finite queue scope after fencing admission. Work
                 # published by other hosts afterwards belongs to a later run.
                 self._drain_scope = set(self._records)
