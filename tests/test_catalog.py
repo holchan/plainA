@@ -19,8 +19,24 @@ from test_runtime import (EMPTY_STATE, JSON, TEXT, add, binding, command, edit, 
                           port, put, saved, submit)
 
 
+class StringSelection(str):
+    pass
+
+
+@pytest.mark.parametrize("value", [
+    True, False, 1, 0.5, "", "ONE", "private-marker", ["private-marker"],
+    {"private-marker": "many"}, ("many",), {"many"}, b"many",
+    StringSelection("one"), StringSelection("many"),
+])
+def test_invalid_cardinality_is_sanitized_before_workspace_access(value):
+    with pytest.raises(ApiError) as failure:
+        DefinitionCatalog(None).query(cardinality=value)
+    assert failure.value.error["code"] == "invalid_selection"
+    assert "private-marker" not in json.dumps(failure.value.error)
+
+
 def persist_leaf(runtime, owner, path, name="render_text", *, behavior="pure", effects=(),
-                 schema=TEXT):
+                 schema=TEXT, declared_ports=None):
     # Both module import and invocation have independently observable effects.
     source = (f"from pathlib import Path\n"
               f"Path({str(path / 'imported')!r}).write_text('imported')\n"
@@ -30,8 +46,9 @@ def persist_leaf(runtime, owner, path, name="render_text", *, behavior="pure", e
     file = command(runtime, "file.create", {"owner": owner, "relative_path": name + ".py",
         "content": source, "encoding": "utf-8", "immutable": True})["refs"]["file"]
     capture = command(runtime, "source.capture", {"file": file})["refs"]["capture"]
-    body = {"ports": [port("items", "in", many=True),
-                      port("run", "in", action=True), port("result", schema=schema)],
+    body = {"ports": declared_ports if declared_ports is not None else [
+                port("items", "in", many=True), port("run", "in", action=True),
+                port("result", schema=schema)],
             "defaults": {}, "state": EMPTY_STATE,
             "execution": {"behavior": behavior, "effects": list(effects)},
             "implementation": {"kind": "python", "code": {
@@ -254,7 +271,10 @@ def canonical_page(database, entries, *, total=None, offset=0):
             assert revision == entry["definition"]["revision"]
             assert body["ports"] == entry["ports"]
             assert body["execution"] == entry["execution"]
-            assert body["implementation"]["code"]["entrypoint"] == entry["label"]
+            if entry["implementation_kind"] == "python":
+                assert body["implementation"]["code"]["entrypoint"] == entry["label"]
+            else:
+                assert body["implementation"]["kind"] == entry["label"]
         workspace = connection.execute("SELECT value FROM meta WHERE key='workspace'").fetchone()[0]
         sequence = connection.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
     return {"entries": entries, "total": len(entries) if total is None else total,
@@ -264,6 +284,125 @@ def canonical_page(database, entries, *, total=None, offset=0):
 def assert_no_discovered_effects(path):
     assert not (path / "imported").exists()
     assert not (path / "executed").exists()
+
+
+def test_cardinality_filters_real_leaves_and_compositions_on_the_same_port(query_host, tmp_path):
+    runtime, root, _, _, _ = query_host
+    catalog = DefinitionCatalog(runtime.workspace)
+    entries = {}
+    declarations = {}
+    for shape in ("one", "many", "decoy"):
+        declared_ports = [
+            {"id": "shape_items", "direction": "in", "mode": "value",
+             "cardinality": "many" if shape == "many" else "one", "type": deepcopy(TEXT)},
+            {"id": "result", "direction": "out", "mode": "value",
+             "cardinality": "one", "type": deepcopy(TEXT)},
+            {"id": "run", "direction": "in", "mode": "action",
+             "cardinality": "one", "type": {"type": "null"}},
+            {"id": "finished", "direction": "out", "mode": "action",
+             "cardinality": "one", "type": {"type": "null"}},
+        ]
+        if shape == "decoy":
+            # A legal cross-port decoy: its many input has a different schema.
+            declared_ports.append({"id": "batches", "direction": "in", "mode": "value",
+                                   "cardinality": "many", "type": deepcopy(JSON)})
+        ref, body = persist_leaf(runtime, root, tmp_path, "shape_" + shape,
+                                 declared_ports=declared_ports)
+        declarations[shape] = (ref, deepcopy(body))
+        entries[shape] = {"definition": ref, "label": "shape_" + shape,
+            "label_source": "python_entrypoint", "implementation_kind": "python",
+            "ports": deepcopy(declared_ports), "execution": {"behavior": "pure", "effects": []},
+            "capabilities": None}
+
+    for shape in ("one", "many"):
+        child = declarations[shape][0]
+        body = {"ports": [port("shape_items", "in", many=shape == "many"), port("result")],
+            "defaults": {}, "state": deepcopy(EMPTY_STATE),
+            "execution": {"behavior": "pure", "effects": []},
+            "implementation": {"kind": "composition", "children": [
+                {"key": "leaf", "definition": child, "settings": {}}],
+                "bindings": [], "actions": [], "exposed": {
+                    key: [{"source": {"child": "leaf", "port": key},
+                           "read": "current", "gate": None}]
+                    for key in ("shape_items", "result")}}}
+        ref = put(runtime, body)
+        key = "composition_" + shape
+        declarations[key] = (ref, deepcopy(body))
+        entries[key] = {"definition": ref, "label": "composition",
+            "label_source": "implementation_kind", "implementation_kind": "composition",
+            "ports": [port("shape_items", "in", many=shape == "many"), port("result")],
+            "execution": {"behavior": "pure", "effects": []}, "capabilities": None}
+
+    cases = [
+        ({}, ["one", "many", "decoy", "composition_one", "composition_many"]),
+        ({"cardinality": None}, ["one", "many", "decoy", "composition_one", "composition_many"]),
+        ({"cardinality": "one"}, ["one", "many", "decoy", "composition_one", "composition_many"]),
+        ({"cardinality": "many"}, ["many", "decoy", "composition_many"]),
+        ({"cardinality": "one", "direction": "in", "mode": "value", "port_type": TEXT},
+         ["one", "decoy", "composition_one"]),
+        ({"cardinality": "many", "direction": "in", "mode": "value", "port_type": TEXT},
+         ["many", "composition_many"]),
+        ({"cardinality": "many", "direction": "in", "port_type": JSON}, ["decoy"]),
+        ({"cardinality": "many", "direction": "out"}, []),
+        ({"cardinality": "one", "direction": "out", "mode": "value", "port_type": TEXT},
+         ["one", "many", "decoy", "composition_one", "composition_many"]),
+        ({"cardinality": "many", "mode": "action"}, []),
+        ({"cardinality": "one", "direction": "in", "mode": "action", "port_type": {"type": "null"}},
+         ["one", "many", "decoy"]),
+        ({"cardinality": "one", "direction": "out", "mode": "action"}, ["one", "many", "decoy"]),
+        ({"cardinality": "many", "mode": "action", "port_type": TEXT}, []),
+        ({"cardinality": "many", "direction": "in", "port_type": {}}, []),
+        ({"cardinality": "many", "port_type": TEXT, "implementation_kind": "composition",
+          "behavior": "pure"}, ["composition_many"]),
+        ({"cardinality": "many", "port_type": TEXT, "implementation_kind": "python"}, ["many"]),
+        ({"cardinality": "many", "behavior": "explicit"}, []),
+        ({"cardinality": "many", "effect": "local_read"}, []),
+    ]
+    many = sorted([entries[key] for key in ("many", "decoy", "composition_many")],
+                  key=lambda entry: entry["definition"]["ref"]["object"])
+    for offset in range(4):
+        cases.append(({"cardinality": "many", "offset": offset, "limit": 1},
+                      [key for key, entry in entries.items() if entry in many[offset:offset + 1]]))
+    for filters, keys in cases:
+        expected = sorted([entries[key] for key in keys],
+                          key=lambda entry: entry["definition"]["ref"]["object"])
+        before = records(runtime.workspace.database)
+        total = 3 if "offset" in filters else len(expected)
+        assert catalog.query("shape_", **filters) == canonical_page(
+            runtime.workspace.database, expected, total=total, offset=filters.get("offset", 0))
+        for ref, body in declarations.values():
+            assert catalog.inspect(ref)["body"] == body
+        assert records(runtime.workspace.database) == before
+        assert before["executions"] == []
+        assert_no_discovered_effects(tmp_path)
+
+    node, consumer = place_query(query_host, {"kind": "json", "value": {
+        "text": "shape_", "direction": "in", "mode": "value", "cardinality": "many",
+        "port_type": deepcopy(TEXT)}}, "many-shapes")
+    expected = sorted([entries["many"], entries["composition_many"]],
+                      key=lambda entry: entry["definition"]["ref"]["object"])
+    before = records(runtime.workspace.database)
+    answer = canonical_page(runtime.workspace.database, expected)
+    result = runtime.evaluate({"node": node, "port": "value"})
+    assert result["value"] == {"kind": "json", "value": answer}
+    result["value"]["value"]["entries"][0]["ports"].clear()
+    assert runtime.evaluate({"node": consumer, "port": "value"})["value"] == {
+        "kind": "json", "value": answer}
+    assert records(runtime.workspace.database) == before
+    assert before["executions"] == []
+    assert_no_discovered_effects(tmp_path)
+
+    # Keep the native publication boundary: many outputs cannot be admitted yet.
+    unsupported = deepcopy(declarations["decoy"][1])
+    unsupported["ports"][-1]["direction"] = "out"
+    before = records(runtime.workspace.database)
+    refused = runtime.invoke({"id": "many-output-decoy", "op": "definition.put",
+                              "args": {"body": unsupported}})
+    assert refused["error"]["code"] == "unsupported_operation"
+    after = records(runtime.workspace.database)
+    for table in ("objects", "code", "executions"):
+        assert after[table] == before[table]
+    assert_no_discovered_effects(tmp_path)
 
 
 def test_composed_catalog_reads_exact_records_filters_unicode_and_bounded_pages(query_host, tmp_path):
@@ -332,7 +471,13 @@ def test_query_occurrence_keeps_original_result_across_live_changes_reopen_and_r
     runtime, root, _, definition, _ = query_host
     first, _ = persist_leaf(runtime, root, tmp_path, "retained_match")
     expected = [expected_leaf(first, "retained_match", "pure", [])]
-    query, consumer = place_query(query_host, {"kind": "json", "value": {"text": "retained_match"}})
+    persist_leaf(runtime, root, tmp_path, "retained_match_single", declared_ports=[
+        port("items", "in"), port("run", "in", action=True), port("result")])
+    request = {"kind": "json", "value": {"text": "retained_match", "cardinality": "many",
+               "direction": "in", "mode": "value", "port_type": deepcopy(TEXT)}}
+    query, consumer = place_query(query_host, request)
+    request["value"]["cardinality"] = "one"
+    request["value"]["port_type"].clear()
     database = runtime.workspace.database
     assert records(database)["executions"] == []
     before = records(database)
@@ -354,6 +499,9 @@ def test_query_occurrence_keeps_original_result_across_live_changes_reopen_and_r
     assert len(records(database)["executions"]) == 1
     assert records(database) != before  # Only this explicit occurrence may persist evidence.
     assert_no_discovered_effects(tmp_path)
+    changed = saved(runtime, receipt)
+    changed["value"]["value"]["entries"][0]["ports"].clear()
+    assert saved(runtime, receipt) == original
 
     second, _ = persist_leaf(runtime, root, tmp_path, "retained_match_later")
     expected.append(expected_leaf(second, "retained_match_later", "pure", []))
@@ -389,6 +537,10 @@ def test_query_occurrence_keeps_original_result_across_live_changes_reopen_and_r
     ({"kind": "json", "value": {"implementation_kind": 5}}, "invalid_selection"),
     ({"kind": "json", "value": {"direction": "private-marker"}}, "invalid_selection"),
     ({"kind": "json", "value": {"mode": "private-marker"}}, "invalid_selection"),
+    ({"kind": "json", "value": {"cardinality": "private-marker"}}, "invalid_selection"),
+    ({"kind": "json", "value": {"cardinality": True}}, "invalid_selection"),
+    ({"kind": "json", "value": {"cardinality": ["private-marker"]}}, "invalid_selection"),
+    ({"kind": "json", "value": {"cardinality": {"private-marker": "many"}}}, "invalid_selection"),
     ({"kind": "json", "value": {"port_type": True}}, "invalid_selection"),
     ({"kind": "json", "value": {"offset": True}}, "invalid_selection"),
     ({"kind": "json", "value": {"limit": 1001}}, "invalid_selection"),
@@ -417,6 +569,9 @@ def test_query_errors_are_sanitized_read_only_and_correctable(query_host, tmp_pa
     ({"kind": "text", "value": "private-marker"}, "invalid_selection"),
     ({"kind": "json"}, "invalid_selection"),
     ({"kind": "json", "value": {"limit": True}}, "invalid_selection"),
+    ({"kind": "json", "value": {"cardinality": "private-marker"}}, "invalid_selection"),
+    ({"kind": "json", "value": {"cardinality": False}}, "invalid_selection"),
+    ({"kind": "json", "value": {"cardinality": ["private-marker"]}}, "invalid_selection"),
     ({"kind": "json", "value": {"port_type": {"format": "private-marker"}}}, "unsupported_schema"),
     ({"kind": "json", "value": {"text": "private-marker" * 6000}}, "size_limit"),
 ])
@@ -430,12 +585,14 @@ def test_complete_request_validation_precedes_workspace_access(value, code):
 
 def test_leaf_detaches_request_before_observing_workspace(query_host):
     runtime, _, _, _, _ = query_host
-    request = {"text": "no matching definition", "port_type": {"type": "null"}}
+    request = {"text": "no matching definition", "port_type": {"type": "null"},
+               "cardinality": "many"}
 
     class WorkspaceBoundary:
         @property
         def workspace(self):
             request["text"] = ""
+            request["cardinality"] = "invalid"
             request["port_type"]["format"] = "unsupported"
             return runtime.workspace
 
@@ -443,6 +600,64 @@ def test_leaf_detaches_request_before_observing_workspace(query_host):
     result = execute_query(SimpleNamespace(runtime=WorkspaceBoundary()), {
         "request": {"value": {"kind": "json", "value": request}, "sources": []}})
     assert result["value"]["value"] == canonical_page(runtime.workspace.database, [])
+    assert records(runtime.workspace.database) == before
+
+
+def test_malformed_cardinality_never_reaches_query_boundary(query_host, monkeypatch):
+    runtime, _, _, _, _ = query_host
+
+    def forbidden_query(*args, **kwargs):
+        pytest.fail("Malformed request reached DefinitionCatalog.query")
+
+    monkeypatch.setattr(DefinitionCatalog, "query", forbidden_query)
+    before = records(runtime.workspace.database)
+    for value in ("private-marker", True, [], {"private-marker": 1}):
+        with pytest.raises(ApiError) as failure:
+            execute_query(SimpleNamespace(runtime=runtime), {"request": {
+                "value": {"kind": "json", "value": {"cardinality": value}}, "sources": []}})
+        assert failure.value.error["code"] == "invalid_selection"
+        assert "private-marker" not in json.dumps(failure.value.error)
+    assert records(runtime.workspace.database) == before
+
+
+def test_failed_cardinality_occurrence_remains_evidence_after_correction(query_host, tmp_path):
+    runtime, _, _, definition, _ = query_host
+    request = {"kind": "json", "value": {"cardinality": "private-marker"}}
+    node, _ = place_query(query_host, request)
+    accepted = {"id": "failed-selection", "op": "execution.submit", "args": {
+        "target": {"node": node, "port": "run"}, "expected_definition": definition["revision"],
+        "inputs": {}, "parent": None}}
+    failed = runtime.invoke(accepted)
+    assert failed["disposition"] == "accepted", failed
+    original = runtime.inspect(failed["refs"]["execution"])["body"]
+    assert original["status"] == "failed"
+    assert original["error"]["code"] == "invalid_selection"
+    corrected = submit(runtime, node, "fresh-selection", {
+        "request": {"kind": "json", "value": {"cardinality": "many"}}})
+    assert saved(runtime, corrected)["value"]["value"]["total"] == 0
+    assert runtime.inspect(failed["refs"]["execution"])["body"] == original
+    assert runtime.invoke(accepted) == failed
+    assert len(records(runtime.workspace.database)["executions"]) == 2
+    assert_no_discovered_effects(tmp_path)
+
+
+def test_additive_cardinality_field_keeps_persisted_query_declarations(query_host):
+    runtime, root, code, _, _ = query_host
+    previous = catalog_definition(code)
+    del previous["ports"][1]["type"]["properties"]["value"]["properties"]["cardinality"]
+    old = put(runtime, previous)
+    node = edit(runtime, root, [add("old-query", old, {"request": {
+        "kind": "json", "value": {}}})])["refs"]["old-query"]
+    published = put(runtime, catalog_definition(code))
+    assert old["revision"] != published["revision"]
+    assert runtime.inspect(old["ref"])["body"] == previous
+    assert "error" not in runtime.evaluate({"node": node, "port": "value"})
+    assert "cardinality" in runtime.inspect(published["ref"])["body"]["ports"][1][
+        "type"]["properties"]["value"]["properties"]
+    null_node, _ = place_query(query_host, {"kind": "json", "value": {"cardinality": None}}, "null")
+    before = records(runtime.workspace.database)
+    assert runtime.evaluate({"node": null_node, "port": "value"})["value"] == runtime.evaluate(
+        {"node": node, "port": "value"})["value"]
     assert records(runtime.workspace.database) == before
 
 
