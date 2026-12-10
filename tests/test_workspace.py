@@ -273,6 +273,106 @@ def test_incompatible_existing_database_is_preserved(tmp_path, version, message)
         assert db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [("original",)]
 
 
+@pytest.mark.parametrize("kind,name,sql,value", [
+    ("view", "foreign_view", "CREATE VIEW foreign_view AS SELECT 'view literal' AS value", "view literal"),
+    ("table", "sqliteBackup", "CREATE TABLE sqliteBackup(value TEXT);"
+     "INSERT INTO sqliteBackup VALUES('backup literal')", "backup literal"),
+    ("table", "SqLiTeBackup", "CREATE TABLE SqLiTeBackup(value TEXT);"
+     "INSERT INTO SqLiTeBackup VALUES('mixed-case literal')", "mixed-case literal"),
+], ids=["view-only", "sqlite-lookalike", "mixed-case-lookalike"])
+def test_foreign_unversioned_schema_refusal_and_test_owned_recovery(tmp_path, kind, name, sql, value):
+    directory = tmp_path / ".plaina"
+    directory.mkdir()
+    database = directory / "workspace.sqlite3"
+    sink = tmp_path / "effects.txt"
+    sink.write_bytes(b"existing scratch effect\n")
+    sentinel = sink.read_bytes()
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+        db.executescript(sql)
+        db.commit()
+    before = database_contents(database)
+    assert before["version"] == 0
+    assert before["journal_mode"] == "delete"
+    assert [row[:3] for row in before["schema"]] == [(kind, name, name)]
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute(f'SELECT value FROM "{name}"').fetchall() == [(value,)]
+
+    # A real host lock still takes precedence over incompatible format admission.
+    with (directory / "host.lock").open("w+b") as owner:
+        owner.write(b"0")
+        owner.flush()
+        owner.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(owner.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with pytest.raises(ApiError, match="foreground host") as busy:
+                with open_workspace(tmp_path):
+                    pass
+            assert busy.value.error["code"] == "conflict"
+            assert database_contents(database) == before
+            assert sink.read_bytes() == sentinel
+        finally:
+            owner.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(owner.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(owner.fileno(), fcntl.LOCK_UN)
+
+    for _ in range(2):
+        with pytest.raises(ApiError) as refused:
+            with open_workspace(tmp_path):
+                pass
+        assert refused.value.error["code"] == "invalid_version"
+        assert str(refused.value) == "Unversioned workspace records require their original reader"
+        assert refused.value.error["refs"] == []
+        assert refused.value.error["evidence"] == []
+        assert database_contents(database) == before
+        with closing(sqlite3.connect(database)) as db:
+            assert db.execute(f'SELECT value FROM "{name}"').fetchall() == [(value,)]
+        assert sink.read_bytes() == sentinel
+
+    # Only the test host removes its own scratch object; the product never repairs it.
+    with closing(sqlite3.connect(database)) as db:
+        db.execute(f'DROP {kind.upper()} "{name}"')
+        db.commit()
+        assert db.execute("SELECT * FROM sqlite_master").fetchall() == []
+    with open_workspace(tmp_path) as runtime:
+        workspace_id = runtime.workspace.id
+        leaf = definition(runtime, runtime.sources, f'''
+from pathlib import Path
+sink = Path({str(sink)!r})
+with sink.open("ab") as stream:
+    stream.write(b"loaded\\n")
+
+def execute(context, inputs):
+    with sink.open("ab") as stream:
+        stream.write(b"executed\\n")
+    return {{}}
+''', [port("run", "in", action=True)], "explicit", ["local_commit"],
+            state={"schema": {"type": "object", "required": ["text"],
+                   "additionalProperties": False, "properties": {"text": {"type": "string"}}},
+                   "initial": {"text": "initial draft"}})
+        root = page(runtime)
+        node = edit(runtime, root, [add("writer", leaf)])["refs"]["writer"]
+        command(runtime, "state.compare_set", {"instance": node, "expected_revision": "s0",
+                "value": {"text": "persisted unsent draft"}}, "save-draft")
+    assert sink.read_bytes() == sentinel
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 0
+    with open_workspace(tmp_path) as runtime:
+        assert runtime.workspace.id == workspace_id
+        assert runtime.inspect(root)["body"]["children"] == {"writer": node}
+        assert runtime.inspect(node)["body"]["state"] == {"text": "persisted unsent draft"}
+    assert sink.read_bytes() == sentinel
+
+
 def test_unsupported_workspace_preserves_evidence_and_releases_host(tmp_path):
     sink = tmp_path / "effects.txt"
     with open_workspace(tmp_path) as runtime:
@@ -343,15 +443,20 @@ def execute(context, inputs):
     assert sink.read_bytes() == sentinel
 
 
-@pytest.mark.parametrize("existing_empty_database", [False, True], ids=["new", "empty-version-zero"])
-def test_workspace_creation_and_supported_reopen_use_wal(tmp_path, existing_empty_database):
+@pytest.mark.parametrize("database_kind", ["new", "empty-version-zero", "internal-only-version-zero"])
+def test_workspace_creation_and_supported_reopen_use_wal(tmp_path, database_kind):
     database = tmp_path / ".plaina" / "workspace.sqlite3"
-    if existing_empty_database:
+    if database_kind != "new":
         database.parent.mkdir()
         with closing(sqlite3.connect(database)) as db:
             assert db.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
             assert db.execute("PRAGMA user_version").fetchone()[0] == 0
             assert db.execute("SELECT * FROM sqlite_master").fetchall() == []
+            if database_kind == "internal-only-version-zero":
+                db.execute("CREATE TABLE scratch(id INTEGER PRIMARY KEY AUTOINCREMENT)")
+                db.execute("DROP TABLE scratch")
+                db.commit()
+                assert db.execute("SELECT name FROM sqlite_master").fetchall() == [("sqlite_sequence",)]
     with open_workspace(tmp_path) as runtime:
         workspace_id = runtime.workspace.id
         root = page(runtime)

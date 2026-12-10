@@ -16,16 +16,24 @@ Completed execution outputs remain readable without resubmission.
 ## Refused formats
 
 Unsupported versions raise `ApiError` with code `invalid_version` and message
-`Unsupported workspace format`. Version 0 with an existing application table
-raises the same code with message
+`Unsupported workspace format`. Version 0 with any non-internal application
+schema object in `sqlite_master` is nonempty and raises the same code with message
 `Unversioned workspace records require their original reader`.
+
+This tightens compatibility: a view-only database (for example, `foreign_view`)
+and application tables such as `sqliteBackup` or `SqLiTeBackup` are refused.
+Only names beginning with the literal internal prefix `sqlite_` are excluded;
+the underscore is a literal character, not SQL `LIKE`'s single-character wildcard.
+The error does not include supplied schema names or values.
 
 These checks run before changing journal mode, creating workspace schema,
 assigning workspace identity or recovering executions. A refused database keeps
 its contents, format version and journal mode, including an existing DELETE
 journal mode. Repeating the refused open does not initialize or migrate it.
-Use the original compatible reader to inspect or recover the stored records;
-changing the version number is not a supported conversion procedure.
+Use the original compatible reader to inspect or recover the stored records,
+or choose a fresh destination for a new workspace. Changing the version number
+or deleting foreign schema is not a supported conversion procedure. The error
+codes and foreground lock semantics are unchanged.
 
 Foreground ownership remains a separate boundary: opening first acquires the
 existing `.plaina/host.lock` OS lock and may create or initialize that lock file.
