@@ -26,7 +26,7 @@ is a separate runtime operation with its documented recovery behavior.
 ## Query results
 
 `query(text="", *, implementation_kind=None, behavior=None, effect=None,
-direction=None, mode=None, port_type=None, offset=0, limit=100)` returns:
+direction=None, mode=None, cardinality=None, port_type=None, offset=0, limit=100)` returns:
 
 | Field | Meaning |
 | --- | --- |
@@ -69,14 +69,27 @@ All supplied filters combine with AND. `implementation_kind`, `behavior` and
 `effect` match exact, case-sensitive declarations. Unknown nonempty names match
 nothing; they do not imply a supported capability. `effect` requires membership
 in the declared effects list. `direction` is `in` or `out`; `mode` is `value`
-or `action`.
+or `action`. `cardinality` accepts the built-in strings `one` and `many`, matching
+the exact declared shape. Omitting it or passing `None` leaves cardinality
+unrestricted. Other values, including booleans, containers and string subclasses,
+raise sanitized `invalid_selection` before workspace access.
 
 Port filters must all match the **same port**. Inside the open-workspace block:
 
 ```python
 matches = catalog.query(direction="in", mode="value",
-                        port_type={"type": "string"})
+                        cardinality="many", port_type={"type": "string"})
+single = catalog.query(direction="in", mode="value",
+                       cardinality="one", port_type={"type": "string"})
 ```
+
+The first query finds a declared many string input; the second finds a single
+string input. A definition with a single string input and a many JSON input does
+not match the first query. Direction, mode, cardinality and schema must agree on
+one port. Results still include every port's complete declaration. Neither Python
+implementation kind nor runtime values determine cardinality. Current publication
+validation rejects many outputs and requires single action occurrences; discovery
+does not expand those runtime capabilities.
 
 `port_type` accepts a supported schema object and matches its canonical JSON
 encoding exactly: object key order is ignored, array order and JSON scalar
@@ -131,18 +144,27 @@ entrypoint to `execute_query`; it does not publish or place anything.
 For example, the request Value is:
 
 ```json
-{"kind":"json","value":{"text":"text","behavior":"pure","direction":"out","limit":20}}
+{"kind":"json","value":{"behavior":"pure","direction":"in","mode":"value","cardinality":"many","limit":20}}
 ```
 
 The retained entrypoint receives an Observation, so its Python ABI input is
 `{"request":{"value":<that Value>,"sources":[]}}`. Its output is
 `{"value":{"kind":"json","value":{"entries":[...],"total":3,"offset":0,"cursor":"..."}}}`.
-Only the nine documented query parameter names are admitted. An explicit
+Only the ten documented query parameter names are admitted. An explicit
 `{"kind":"json","value":{}}` uses the direct API defaults. Null option values
 have the same meaning as `None` in the Python API; `text`, `offset` and `limit`
 still require their documented types. The complete tagged request is detached
 and limited to 65,536 canonical UTF-8 JSON bytes before accessing the workspace.
 The runtime's JSON depth and cumulative output byte budgets also apply.
+
+`cardinality` is an additive request field in newly published declarations.
+Previously persisted query declarations remain unchanged: they retain their
+original request schema and source capture. Publish a new declaration to admit
+the selector; no migration or new runtime command is needed. Empty requests and
+omitted or JSON `null` cardinality preserve the existing defaults. The same live
+pagination rules below apply to filtered queries; cardinality does not pin a
+snapshot or establish connection compatibility, implementation verification or
+delivery approval.
 
 This installed-package example retains and publishes both the query node and the
 existing JSON `select` consumer. The graph reads the catalogue's numeric total:

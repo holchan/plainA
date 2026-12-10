@@ -6,11 +6,12 @@ from plaina.api import (ApiError, check_schema, decode, detached, encode, plain,
 
 MAX_REQUEST_BYTES = 65536
 _QUERY_FIELDS = frozenset(("text", "implementation_kind", "behavior", "effect",
-                           "direction", "mode", "port_type", "offset", "limit"))
+                           "direction", "mode", "cardinality", "port_type", "offset", "limit"))
 
 
 def _query_parameters(text="", *, implementation_kind=None, behavior=None, effect=None,
-                      direction=None, mode=None, port_type=None, offset=0, limit=100):
+                      direction=None, mode=None, cardinality=None, port_type=None,
+                      offset=0, limit=100):
     if type(text) is not str:
         raise ApiError("invalid_selection", "Search text must be a string")
     for name, value in (("implementation_kind", implementation_kind),
@@ -21,6 +22,9 @@ def _query_parameters(text="", *, implementation_kind=None, behavior=None, effec
         raise ApiError("invalid_selection", "Direction must be in, out or None")
     if mode is not None and mode not in ("value", "action"):
         raise ApiError("invalid_selection", "Mode must be value, action or None")
+    if cardinality is not None and (type(cardinality) is not str
+                                    or cardinality not in ("one", "many")):
+        raise ApiError("invalid_selection", "Cardinality must be one, many or None")
     if (type(offset) is not int or offset < 0
             or type(limit) is not int or not 1 <= limit <= 1000):
         raise ApiError("invalid_selection", "Offset must be nonnegative; limit must be 1..1000")
@@ -67,7 +71,8 @@ class DefinitionCatalog:
                     "body": row["body"], "cursor": self.workspace.cursor(connection)}
 
     def query(self, text="", *, implementation_kind=None, behavior=None, effect=None,
-              direction=None, mode=None, port_type=None, offset=0, limit=100):
+              direction=None, mode=None, cardinality=None, port_type=None,
+              offset=0, limit=100):
         """Search declaration metadata, combining supplied filters with AND.
 
         Port filters must match the same port. Schema equality is a declaration
@@ -75,7 +80,8 @@ class DefinitionCatalog:
         """
         needle, encoded_type = _query_parameters(
             text, implementation_kind=implementation_kind, behavior=behavior, effect=effect,
-            direction=direction, mode=mode, port_type=port_type, offset=offset, limit=limit)
+            direction=direction, mode=mode, cardinality=cardinality, port_type=port_type,
+            offset=offset, limit=limit)
         entries = []
         total = 0
         with self.workspace.read() as connection:
@@ -89,9 +95,10 @@ class DefinitionCatalog:
                         or behavior is not None and behavior != execution["behavior"]
                         or effect is not None and effect not in execution["effects"]):
                     continue
-                if any(value is not None for value in (direction, mode, port_type)):
+                if any(value is not None for value in (direction, mode, cardinality, port_type)):
                     if not any((direction is None or port["direction"] == direction)
                                and (mode is None or port["mode"] == mode)
+                               and (cardinality is None or port["cardinality"] == cardinality)
                                and (encoded_type is None or encode(port["type"]) == encoded_type)
                                for port in entry["ports"]):
                         continue
