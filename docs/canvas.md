@@ -71,6 +71,19 @@ ID when it still exists. Invalid replacement leaves the usable graph intact.
 - Click a node or connection to select it. Delete/Backspace or the toolbar's
   Delete selection button removes the selection; deleting a node also removes
   its incident connections.
+- Canvas Delete/Backspace, Escape, and Enter/Space on node cards or connections
+  require no Shift, Control, Meta or Alt modifier. Like arrow positioning, they
+  ignore keys already cancelled by the host, active composition in this mount,
+  `isComposing`, legacy key code 229 and AltGraph. A refused key leaves selection,
+  focus, the graph, gesture previews and pending keyboard connections intact;
+  the canvas neither cancels nor stops that event and calls neither `onChange`
+  nor `onRun`. After the guard ends, ordinary Escape still rolls back a gesture
+  to its starting position or cancels a pending keyboard connection.
+  Composition ends on `compositionend` or when focus leaves the entire mount,
+  so a missed end event outside the canvas cannot leave its commands disabled.
+  Moving focus within the mount retains composition; other mounts have their
+  own lifecycle. These rules cover the canvas keyboard handlers, not the
+  browser's native Enter/Space activation of buttons such as ports or Run.
 - Drag empty space to pan. The wheel zooms around the pointer; the toolbar has
   zoom in, zoom out, and reset controls. These view changes are local and do
   not alter graph coordinates or call `onChange`.

@@ -79,7 +79,7 @@ async function drag(selector, dx, dy) {
   await pointer('mouseReleased', p.x + dx, p.y + dy);
 }
 async function key(key, code = key, options = {}) {
-  const windowsVirtualKeyCode = {Enter:13,Tab:9,Delete:46,Backspace:8,Escape:27,ArrowLeft:37,ArrowUp:38,ArrowRight:39,ArrowDown:40}[key];
+  const windowsVirtualKeyCode = {Enter:13,' ':32,Tab:9,Delete:46,Backspace:8,Escape:27,ArrowLeft:37,ArrowUp:38,ArrowRight:39,ArrowDown:40}[key];
   await cdp.call('Input.dispatchKeyEvent', {type:'keyDown', key, code, windowsVirtualKeyCode, ...(key === 'Enter' ? {text:'\r'} : {}), ...options});
   await cdp.call('Input.dispatchKeyEvent', {type:'keyUp', key, code, windowsVirtualKeyCode, modifiers:options.modifiers || 0});
 }
@@ -99,6 +99,220 @@ async function assertWireEndpoints(output = 'out') {
 }
 
 const savedGraph = {...graph, edges: [{id:'wire', source:{node:'source',port:'out'}, target:{node:'sink',port:'in'}}]};
+
+const guardedGraph = structuredClone(savedGraph);
+guardedGraph.nodes[0].details = {kind:'text', tags:['unsent draft']};
+guardedGraph.nodes[0].ports[0].format = {type:'text'};
+guardedGraph.nodes[0].ports.push({id:'other',label:'Other value',direction:'out',format:{type:'text'}});
+guardedGraph.nodes[1].details = {kind:'display'};
+guardedGraph.edges[0].details = {label:'Authored connection'};
+
+async function observeKeys(selector) {
+  await cdp.evaluate(`document.querySelector('#one .plaina-canvas-viewport').focus()`);
+  // Real Tab input establishes browser focus before observing selection; an
+  // inactive page can defer focusin after a programmatic focus() until input.
+  for (let tabs = 0; tabs < 10; tabs++) {
+    await key('Tab');
+    if (await cdp.evaluate(`document.activeElement.matches(${JSON.stringify(selector)})`)) break;
+  }
+  assert.equal(await cdp.evaluate(`document.activeElement.matches(${JSON.stringify(selector)}) && document.activeElement.classList.contains('is-selected')`), true);
+  await cdp.evaluate(`(()=>{window.selectedElement=document.activeElement;
+    window.keyEvents=[];window.consumeKeys=false;window.focusCalls=0;
+    window.keyObservation?.abort();window.keyObservation=new AbortController();
+    const focus=selectedElement.focus.bind(selectedElement);selectedElement.focus=(...args)=>{focusCalls++;return focus(...args)};
+    document.addEventListener('keydown',e=>{if(consumeKeys && ['Delete','Backspace','Escape','Enter',' '].includes(e.key))e.preventDefault()},{capture:true,signal:keyObservation.signal});
+    document.addEventListener('keydown',e=>keyEvents.push({key:e.key,prevented:e.defaultPrevented}),{signal:keyObservation.signal});})()`);
+}
+
+async function canvasAppearance() {
+  return cdp.evaluate(`(()=>{const root=document.querySelector('#one .plaina-canvas');return {
+    nodes:Array.from(root.querySelectorAll('article')).map(n=>({id:n.dataset.node,label:n.querySelector('h3').textContent,x:n.style.left,y:n.style.top,selected:n.classList.contains('is-selected')})),
+    edges:Array.from(root.querySelectorAll('.plaina-canvas-edge')).map(e=>({id:e.dataset.edge,path:e.getAttribute('d'),selected:e.classList.contains('is-selected')})),
+    ports:Array.from(root.querySelectorAll('.plaina-canvas-port')).map(p=>({node:p.dataset.node,port:p.dataset.port,pressed:p.getAttribute('aria-pressed')})),
+    focused:document.activeElement===selectedElement && selectedElement.isConnected,
+    status:root.querySelector('[role="status"]').textContent,
+    preview:root.querySelector('.plaina-canvas-preview').getAttribute('d'),
+    previewDisplay:root.querySelector('.plaina-canvas-preview').style.display,
+    deleteDisabled:root.querySelector('.plaina-canvas-delete').disabled
+  }})()`);
+}
+
+async function assertNoKeyEdit(before, state = guardedGraph) {
+  assert.deepEqual(await canvasAppearance(), before, 'Visible identities, selection, focus and gesture preview survive');
+  assert.deepEqual(await cdp.evaluate('[changes,runs,focusCalls]'), [[],[],0]);
+  assert.deepEqual(await cdp.evaluate('input'), state, 'Caller graph and metadata remain unchanged');
+}
+
+async function assertRetainedGraph(state = guardedGraph) {
+  // There is no graph getter: read the complete component-owned graph through
+  // the next ordinary edit, comparing it to an independently authored oracle.
+  await cdp.evaluate(`document.querySelector('#one article[data-node="source"]').focus()`);
+  await key('ArrowRight');
+  const expected = structuredClone(state); expected.nodes[0].x++;
+  assert.deepEqual(await cdp.evaluate('changes'), [expected]);
+  assert.deepEqual(await cdp.evaluate('runs'), []);
+  assert.deepEqual(await cdp.evaluate('input'), state);
+  await assertWireEndpoints();
+}
+
+for (const selector of ['article[data-node="source"]','[data-edge="wire"]']) {
+  test(`capturing host cancellation preserves ${selector} during real destructive and activation keys`, async () => {
+    await load({state:guardedGraph});
+    await observeKeys(selector);
+    const before = await canvasAppearance();
+    await cdp.evaluate('consumeKeys=true');
+    for (const command of ['Delete','Backspace','Escape','Enter',' ']) {
+      await key(command,command === ' ' ? 'Space' : command);
+      await assertNoKeyEdit(before);
+    }
+    assert.deepEqual(await cdp.evaluate('keyEvents'), ['Delete','Backspace','Escape','Enter',' '].map(key=>({key,prevented:true})), 'Refused keys still reach the host bubble listener');
+    await cdp.evaluate('consumeKeys=false;keyEvents=[]');
+    await key('Enter'); await key(' ','Space');
+    assert.deepEqual(await cdp.evaluate('[changes,runs,focusCalls,keyEvents]'), [[],[],2,[{key:'Enter',prevented:true},{key:' ',prevented:true}]], 'Ordinary node/edge activation commands retain their own focus handling');
+    assert.deepEqual(await canvasAppearance(), before);
+    await assertRetainedGraph();
+  });
+
+  test(`injected composition lifecycle preserves ${selector} during real destructive keys and recovers`, async () => {
+    await load({state:guardedGraph});
+    await observeKeys(selector);
+    const before = await canvasAppearance();
+    // Lifecycle is injected; intervening keys are actual Chromium input, not OS IME conformance.
+    await cdp.evaluate(`selectedElement.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}))`);
+    for (const command of ['Delete','Backspace','Escape','Enter',' ']) {
+      await key(command,command === ' ' ? 'Space' : command);
+      await assertNoKeyEdit(before);
+    }
+    assert.deepEqual(await cdp.evaluate('keyEvents'), ['Delete','Backspace','Escape','Enter',' '].map(key=>({key,prevented:false})), 'Canvas neither cancels nor stops composing keys');
+    await cdp.evaluate(`selectedElement.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}))`);
+    await assertRetainedGraph();
+    await cdp.evaluate(`selectedElement.focus()`);
+    await key('Backspace');
+    const expected = structuredClone(guardedGraph);
+    expected.nodes[0].x++;
+    if (selector.startsWith('article')) expected.nodes.shift();
+    expected.edges = [];
+    assert.deepEqual(await cdp.evaluate('changes.at(-1)'), expected, 'Ordinary deletion works without remounting');
+    assert.equal(await cdp.evaluate('changes.length'), 2);
+    assert.deepEqual(await cdp.evaluate('runs'), []);
+  });
+}
+
+test('injected composing, legacy 229 and AltGraph signals and real modifiers refuse nonmovement commands', async () => {
+  await load({state:guardedGraph});
+  for (const selector of ['article[data-node="source"]','[data-edge="wire"]']) {
+    await observeKeys(selector);
+    const before = await canvasAppearance();
+    for (const command of ['Delete','Backspace','Escape','Enter',' ']) {
+      // Shift, Control, Meta and Alt use real Chromium keyboard input.
+      for (const modifiers of [8,2,4,1]) {
+        await key(command,command === ' ' ? 'Space' : command,{modifiers});
+        await assertNoKeyEdit(before);
+      }
+      for (const flags of ['{isComposing:true}','{keyCode:229}','{modifierAltGraph:true}']) {
+        assert.deepEqual(await cdp.evaluate(`(()=>{const e=new KeyboardEvent('keydown',{key:${JSON.stringify(command)},bubbles:true,cancelable:true,...${flags}});
+          const signal=e.isComposing || e.keyCode===229 || e.getModifierState('AltGraph');selectedElement.dispatchEvent(e);return {signal,prevented:e.defaultPrevented}})()`), {signal:true,prevented:false}, 'Injected signal is present and the canvas does not cancel it');
+        await assertNoKeyEdit(before);
+      }
+    }
+    assert.equal(await cdp.evaluate('keyEvents.length'), 35, 'Every refused key continues bubbling');
+    assert.equal(await cdp.evaluate('keyEvents.every(e=>!e.prevented)'), true);
+  }
+  await assertRetainedGraph();
+});
+
+for (const refusal of ['host cancellation','injected composition lifecycle']) {
+  test(`${refusal} preserves an unfinished real captured drag and its Escape rollback point`, async () => {
+    await load({state:guardedGraph});
+    await observeKeys('article[data-node="source"]');
+    const original = await canvasAppearance();
+    await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').addEventListener('pointerdown',e=>window.pointerId=e.pointerId,{once:true})`);
+    const p = await point('[data-node="source"] h3');
+    await pointer('mousePressed',p.x,p.y);
+    await pointer('mouseMoved',p.x+70,p.y+30);
+    await cdp.evaluate('focusCalls=0');
+    const preview = await canvasAppearance();
+    assert.equal(preview.nodes[0].x, '150px');
+    assert.equal(preview.nodes[0].y, '150px');
+    if (refusal === 'host cancellation') await cdp.evaluate('consumeKeys=true');
+    else await cdp.evaluate(`selectedElement.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}))`);
+    await key('Escape');
+    await assertNoKeyEdit(preview);
+    assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').hasPointerCapture(pointerId)`), true);
+    if (refusal === 'host cancellation') await cdp.evaluate('consumeKeys=false');
+    else await cdp.evaluate(`selectedElement.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}))`);
+    await key('Escape');
+    assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').hasPointerCapture(pointerId)`), false);
+    await pointer('mouseReleased',p.x+70,p.y+30);
+    const rolledBack = await canvasAppearance();
+    assert.deepEqual(rolledBack.nodes, original.nodes);
+    assert.deepEqual(rolledBack.edges, original.edges);
+    assert.deepEqual(await cdp.evaluate('[changes,runs]'), [[],[]]);
+    await assertRetainedGraph();
+  });
+
+  test(`${refusal} preserves the original pending keyboard port until explicit completion`, async () => {
+    await load({state:guardedGraph});
+    await observeKeys('article[data-node="source"]');
+    await cdp.evaluate(`document.querySelector('[data-port="other"]').focus()`);
+    await key('Enter');
+    await cdp.evaluate(`selectedElement.focus();focusCalls=0`);
+    const pending = await canvasAppearance();
+    assert.equal(pending.ports.find(p=>p.port==='other').pressed, 'true');
+    if (refusal === 'host cancellation') await cdp.evaluate('consumeKeys=true');
+    else await cdp.evaluate(`selectedElement.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}))`);
+    await key('Escape');
+    await assertNoKeyEdit(pending);
+    if (refusal === 'host cancellation') await cdp.evaluate('consumeKeys=false');
+    else await cdp.evaluate(`selectedElement.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}))`);
+    await cdp.evaluate(`document.querySelector('[data-node="sink"] .in').focus()`);
+    await key('Enter');
+    const expected = structuredClone(guardedGraph);
+    expected.edges.push({id:'edge-1',source:{node:'source',port:'other'},target:{node:'sink',port:'in'}});
+    assert.deepEqual(await cdp.evaluate('changes'), [expected]);
+    assert.deepEqual(await cdp.evaluate('input'), guardedGraph);
+    assert.deepEqual(await cdp.evaluate('runs'), []);
+    assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('.plaina-canvas-edge')).map(e=>e.dataset.edge)`), ['wire','edge-1']);
+  });
+}
+
+test('composition belongs to each mount, recovers on focus departure and leaves destroyed listeners inactive', async () => {
+  await load({state:guardedGraph});
+  await observeKeys('article[data-node="source"]');
+  await cdp.evaluate(`const second=document.createElement('main');second.id='two';second.style.left='1000px';document.body.append(second);
+    window.secondChanges=[];window.secondRuns=[];window.secondView=mountCanvas({container:second,state:input,onChange:s=>secondChanges.push(s),onRun:ids=>secondRuns.push(ids)});
+    window.oldRoot=document.querySelector('#one .plaina-canvas');`);
+  // A lifecycle in a different mount must not disable the focused first mount.
+  await cdp.evaluate(`document.querySelector('#two article').dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}))`);
+  await assertRetainedGraph();
+  await cdp.evaluate(`changes.length=0;view.setState(input);selectedElement=document.querySelector('#one article[data-node="source"]');selectedElement.focus();
+    selectedElement.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+    document.querySelector('#one .plaina-canvas-run').focus();selectedElement.focus();focusCalls=0;`);
+  const before = await canvasAppearance();
+  await key('Delete'); // Moving focus inside the mount does not end composition.
+  await assertNoKeyEdit(before);
+  // Focus leaving the first mount clears a missed compositionend there, while
+  // the second mount's still-active lifecycle continues to protect its graph.
+  await cdp.evaluate(`document.querySelector('#two article').focus()`);
+  await key('Delete');
+  assert.deepEqual(await cdp.evaluate('[secondChanges,secondRuns]'), [[],[]]);
+  assert.equal(await cdp.evaluate(`document.querySelectorAll('#two article').length`), 2);
+  assert.equal(await cdp.evaluate(`document.querySelectorAll('#two [data-edge="wire"]').length`), 1);
+  await cdp.evaluate('selectedElement.focus()');
+  await key('Backspace');
+  assert.deepEqual(await cdp.evaluate('changes'), [{nodes:[guardedGraph.nodes[1]],edges:[]}]);
+  await cdp.evaluate(`window.oldCard=oldRoot.querySelector('article');view.destroy();view.destroy();document.querySelector('#one').append(oldRoot);oldCard.focus();`);
+  for (const command of ['Delete','Backspace','Escape','Enter',' ']) {
+    assert.equal(await cdp.evaluate(`(()=>{const e=new KeyboardEvent('keydown',{key:${JSON.stringify(command)},bubbles:true,cancelable:true});oldCard.dispatchEvent(e);return e.defaultPrevented})()`), false, 'Destroyed key listeners do not consume events');
+  }
+  await cdp.evaluate(`oldCard.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));oldCard.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}));oldRoot.querySelector('.plaina-canvas-run').click();view.setState(input)`);
+  assert.deepEqual(await cdp.evaluate('changes'), [{nodes:[guardedGraph.nodes[1]],edges:[]}]);
+  assert.deepEqual(await cdp.evaluate('[runs,secondChanges,secondRuns]'), [[],[],[]]);
+  assert.deepEqual(await cdp.evaluate('input'), guardedGraph);
+  await cdp.evaluate(`document.querySelector('#two article').focus()`); // Departure also recovers the second mount.
+  await key('Delete');
+  assert.deepEqual(await cdp.evaluate('secondChanges'), [{nodes:[guardedGraph.nodes[1]],edges:[]}]);
+});
 
 test('Tab-focused cards move in exact canvas units, repeat once per keydown and detach snapshots', async () => {
   const state = structuredClone(savedGraph);
