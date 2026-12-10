@@ -186,7 +186,8 @@ def test_original_output_sources_digest_rejection_and_reopen_replay(tmp_path):
         assert body["execution"] == {"behavior": "pure", "effects": []}
         assert body["state"] == {"schema": {"type": "object", "additionalProperties": False}, "initial": {}}
         assert [(p["id"], p["direction"], p["mode"], p["cardinality"]) for p in body["ports"]] == [
-            ("pattern", "in", "value", "one"), ("values", "in", "value", "one"), ("value", "out", "value", "one")]
+            ("pattern", "in", "value", "one"), ("values", "in", "value", "one"), ("value", "out", "value", "one"),
+            ("run", "in", "action", "one")]
         body["implementation"]["code"]["sha256"] = "0" * 64
         rejected = runtime.invoke({"id": "bad-digest", "op": "definition.put", "args": {"body": body}})
         assert rejected["disposition"] == "rejected"

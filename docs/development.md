@@ -140,6 +140,96 @@ sink's text input as in `examples/graph.py`; only an explicit `execution.submit`
 on the sink's action port writes output. Publishing, placing, connecting and
 evaluating create no execution records or sink effects.
 
+### Retain an explicit text result
+
+New Text, Join and Template declarations append a `run` input after their value
+ports. It has mode `action`, cardinality `one` and schema `{"type": "null"}`.
+Their behavior stays `pure` with no effects. Submit `run` through the ordinary
+`execution.submit` command to retain an occurrence and its output. Join retains
+its ordered consumed parts; Template retains its consumed pattern and values;
+Text output identifies the state revision actually read. This action does not
+activate downstream nodes, refresh sources or write a sink. A connected sink
+still needs its own explicit submission.
+
+Current evaluation is a preview, not a saved occurrence. A locally accepted
+receipt means an occurrence was admitted; inspect its status before treating its
+output as successful. A well-typed Template can be accepted and then fail with
+sanitized `invalid_result` and null outputs for a missing name or malformed
+placeholder. Missing required inputs, wrong tagged types and explicit overrides
+of Join's many input are refused before admission. Output budget failures never
+publish a truncated successful result. Correct inputs through state editing or
+graph commands and submit a fresh command ID to recover; earlier evidence stays
+readable. State is observed at its existing consumption boundary, not frozen at
+initial command acceptance.
+
+The caller owns command IDs: keep the original request to reconcile/replay it.
+Replaying that ID returns its original receipt without executing again; using it
+for a different request returns `command_conflict`. Deliberately capturing a later
+value requires a new ID.
+
+Run this example from a scratch directory with an installed wheel and a new
+`capture-demo` workspace. Its fixed IDs identify the individual caller requests;
+the assertions check the retained output after a real close/reopen.
+
+<!-- text-capture-example -->
+```python
+import hashlib
+import importlib
+from pathlib import Path
+
+from plaina.definitions import text_definition
+from plaina.runtime import open_workspace
+
+
+def invoke(runtime, command_id, operation, args):
+    receipt = runtime.invoke({"id": command_id, "op": operation, "args": args})
+    assert receipt["error"] is None, receipt
+    return receipt["refs"]
+
+
+with open_workspace("capture-demo") as runtime:
+    root = invoke(runtime, "create-page", "composition.create", {"name": "Notes"})["composition"]
+    source = Path(importlib.import_module("plaina.text").__file__).resolve()
+    file = invoke(runtime, "reference-code", "file.reference", {"owner": root, "path": str(source)})["file"]
+    capture = invoke(runtime, "capture-code", "source.capture", {"file": file})["capture"]
+    code = {"source": capture, "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "artifact_sha256": runtime.describe()["artifact_sha256"], "entrypoint": "plaina.text:text"}
+    assert code["artifact_sha256"] is not None
+    ref = invoke(runtime, "publish-text", "definition.put", {"body": text_definition(code)})["definition"]
+    declaration = {"ref": ref, "revision": runtime.inspect(ref)["revision"]}
+    node = invoke(runtime, "place-text", "graph.edit", {"composition": root,
+        "expected_revision": runtime.inspect(root)["body"]["graph_revision"], "edits": [
+            {"kind": "add", "child": {"key": "note", "definition": declaration, "settings": {}}}]})["note"]
+    invoke(runtime, "edit-text", "state.compare_set", {"instance": node,
+        "expected_revision": "s0", "value": {"text": "Review café\r\n"}})
+    assert runtime.evaluate({"node": node, "port": "value"})["value"] == {
+        "kind": "text", "value": "Review café\r\n"}
+    request = {"id": "retain-note", "op": "execution.submit", "args": {
+        "target": {"node": node, "port": "run"}, "expected_definition": declaration["revision"],
+        "inputs": {}, "parent": None}}
+    receipt = runtime.invoke(request)
+    assert receipt["error"] is None
+    execution = receipt["refs"]["execution"]
+    assert runtime.inspect(execution)["body"]["status"] == "succeeded"
+    output_request = {"kind": "execution_output", "execution": execution, "port": "value"}
+    original = runtime.read(output_request)
+    assert original["value"] == {"kind": "text", "value": "Review café\r\n"}
+
+with open_workspace("capture-demo") as runtime:
+    assert runtime.read(output_request) == original
+    assert runtime.invoke(request) == receipt
+```
+<!-- /text-capture-example -->
+
+Previously stored value-only declarations remain unchanged, preview normally and
+refuse direct `run` submission with `missing_port`. Publish a new factory
+declaration, then explicitly adopt it using `graph.edit` with the composition's
+current `expected_revision` and an edit of the form
+`{"kind": "adopt", "child": "note", "definition": declaration}`. Adoption keeps
+the same instance and compatible Text state; old definitions and historical
+results remain intact. Nothing migrates automatically. These capture, failure,
+adoption and example behaviors are exercised in `tests/test_text_capture.py`.
+
 Template preserves Unicode and CR/LF bytes when encoded as UTF-8. Replacement text
 such as `${another_name}` stays literal after one substitution. Missing or
 case-mismatched names, malformed placeholders and invalid identifiers (even unused
