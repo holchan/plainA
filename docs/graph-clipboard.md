@@ -1,9 +1,10 @@
-# Copy, paste and delete graph selections
+# Copy, paste, delete and move graph selections
 
 `plaina.graph_clipboard` copies selected canvas nodes and their internal edges,
 then pastes them with fresh node/edge identities and an explicit position offset.
 It also deletes selected presentation nodes together with every incident wire,
-or removes exact selected wires while retaining all nodes.
+removes exact selected wires while retaining all nodes, or translates a selected
+group while retaining every identity and wire.
 These are synchronous Python data transformations. The caller owns the graph,
 clipboard, ID allocation and publication of an accepted edit. These operations never
 save, execute nodes, invoke graph callbacks, access the system clipboard,
@@ -70,6 +71,59 @@ Every new ID must differ from all destination and clipboard node/edge IDs and
 all previously generated IDs, across both namespaces. Port IDs remain local to
 their node and are not regenerated. An empty paste never invokes the factory.
 The maps associate original IDs with the corresponding new IDs.
+
+## Move a group and undo
+
+`translate_selection(graph, selected_node_ids, *, offset)` returns a detached,
+complete graph dictionary. Selection uses the same built-in list of unique,
+existing node IDs as copy. Only selected nodes' top-level `x` and `y` coordinates
+change, each by the same requested delta. Node, port and edge identities,
+collection order, endpoints, unselected positions and all opaque metadata remain
+intact. Incoming/outgoing boundary wires, self edges, parallel edges and cycles
+are preserved. References remain literal; referenced files are never read.
+
+`offset` must be a built-in dict containing exactly `x` and `y`, both built-in
+integers or finite floats within the coordinate limits below, excluding booleans.
+A zero delta on an axis leaves its existing numeric representation unchanged:
+integer coordinates stay integers and floating `-0.0` retains its sign, even if
+the supplied zero is `0.0` or `-0.0`. Other deltas use ordinary exact-integer or
+Python floating addition, without layout, rounding or snapping.
+
+The complete input, selection, offset and proposed output are validated before
+returning. Output codec budgets apply even when a shift only makes the encoded
+coordinate one byte longer. Empty selections return detached unchanged graphs
+but still validate every input. Invalid selections, malformed unselected records,
+invalid offsets, out-of-range shifted coordinates or output overflow raise a
+sanitized `ClipboardError`, with no partial result or mutation of caller data or
+previous results. Offset shape errors use `invalid_offset`; invalid coordinate
+types/ranges use `invalid_position`. Non-finite numbers and codec budget failures
+retain their serialization error codes. Correct the rejected input or reduce the
+shift before retrying. No ID factory or callback is accepted or invoked.
+
+Using the original `graph` from the first example, the host can record a group
+translation as one transition with real [`EditHistory`](edit-history.md):
+
+```python
+from plaina.edit_history import EditHistory
+from plaina.graph_clipboard import translate_selection
+
+move_history = EditHistory(graph)
+moved = translate_selection(graph, ["notes", "preview"], offset={"x": -5, "y": 2.5})
+assert moved["nodes"][0]["x"] == 5
+assert moved["nodes"][1]["x"] == 195
+assert moved["edges"] == graph["edges"]
+assert move_history.record(graph, moved, label="Move composed group")
+assert len(move_history) == 1
+assert move_history.undo() == graph
+assert move_history.redo() == moved
+assert graph["nodes"][0]["x"] == 10  # Caller input stays unchanged.
+```
+
+Record only after translation succeeds; a refused translation creates no history
+transition. Undo and redo restore complete presentation snapshots, including
+identities and metadata. This is a Python presentation boundary: it supplies no
+browser drag gesture, Runtime graph mutation, autosave, execution integration or
+effect reversal. The host owns applying or publishing the accepted snapshot.
 
 ## Delete and undo
 
@@ -190,7 +244,8 @@ Graphs allow at most 1,000 nodes, 5,000 edges and 256 ports per node. IDs contai
 1–256 UTF-8 bytes without C0 controls or DEL. Coordinates and offsets are finite
 numbers in canvas units within ±1,000,000,000, excluding booleans. Shifted
 coordinates must also remain in range. These fixed limits include combined paste
-output; a small clipboard can still overflow a nearly full destination.
+output and translated graphs; a small clipboard or a longer encoded coordinate
+can still overflow a nearly full graph.
 
 ## Failures and ownership
 
@@ -223,11 +278,14 @@ python -m pytest tests/test_graph_clipboard.py tests/test_edit_history.py tests/
 ```
 
 Tests use independent expected graph records for copy, JSON roundtrip, paste and
-recopy; partial/empty/complete node and edge deletion; incoming/outgoing boundary edges; offsets;
+recopy; partial/empty/complete node and edge deletion and group translation;
+incoming/outgoing boundary edges; offsets and zero-axis numeric preservation;
 cycles, self and parallel edges; preserved
 ports, values and attributes; collisions and allocator failures; hostile objects;
 finite size/depth/count limits; and independent nested mutation checks. Deletion
-tests use real `EditHistory` undo/redo and a scratch process/file effect sentinel
-to check that editing neither replays effects nor changes referenced files. This
-establishes the Python graph-edit boundary. Actual browser clipboard gestures and
-publishing the edit to workspace storage are outside this API.
+and translation tests use real `EditHistory` undo/redo and scratch effect/reference
+file sentinels. Translation tests also guard file reads, process calls and ID
+allocation, and test output byte growth beyond the actual codec budget. Deletion
+tests additionally run a scratch process to establish a prior file effect. These
+checks establish the Python graph-edit boundary. Actual browser clipboard
+gestures and publishing the edit to workspace storage are outside this API.
