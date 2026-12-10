@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from math import copysign
 from typing import TypeAlias
 
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
@@ -64,13 +65,15 @@ def _detach(value: object) -> JSONValue:
 
 def _same(left: JSONValue, right: JSONValue) -> bool:
     # Python equality aliases True with 1, including inside lists and mappings.
-    # Retain scalar types while ignoring object key insertion order.
+    # Retain scalar types and floating zero signs, ignoring object key order.
     if type(left) is not type(right):
         return False
     if type(left) is dict:
         return left.keys() == right.keys() and all(_same(left[key], right[key]) for key in left)
     if type(left) is list:
         return len(left) == len(right) and all(_same(a, b) for a, b in zip(left, right))
+    if type(left) is float and left == 0.0:
+        return right == 0.0 and copysign(1.0, left) == copysign(1.0, right)
     return left == right
 
 

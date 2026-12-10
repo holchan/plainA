@@ -1,6 +1,7 @@
 """Behavioral checks for local graph-edit undo/redo."""
 
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -174,6 +175,177 @@ def test_json_boolean_and_number_are_distinct_snapshots():
     assert history.record({"value": True}, {"value": 1}) is True
     assert history.undo()["value"] is True
     assert type(history.redo()["value"]) is int
+
+
+def assert_zero(value, sign):
+    assert type(value) is float and value == 0.0
+    assert math.copysign(1.0, value) == sign
+
+
+def history_preimage(history):
+    # Standard-library bytes retain signs that Python container equality aliases.
+    return json.dumps({
+        "current": history.current,
+        "edits": [[edit.before, edit.after, edit.label] for edit in history],
+        "counts": [len(history), history.undo_count, history.redo_count],
+        "flags": [history.has_current, history.can_undo, history.can_redo],
+        "retained_bytes": history.retained_bytes,
+    }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0], ids=["positive-to-negative", "negative-to-positive"])
+@pytest.mark.parametrize("path", [(), ("value",), (0,), ("values", 0, "value"), (0, "values", 0)])
+def test_signed_zero_records_one_reversible_edit_at_root_and_nested_locations(sign, path):
+    before, after = math.copysign(0.0, sign), math.copysign(0.0, -sign)
+    for key in reversed(path):
+        before = [before] if key == 0 else {key: before}
+        after = [after] if key == 0 else {key: after}
+
+    def check(snapshot, expected_sign):
+        for key in path:
+            snapshot = snapshot[key]
+        assert_zero(snapshot, expected_sign)
+
+    history = EditHistory(before)
+    assert history.record(before, after, label="zero sign") is True
+    assert (len(history), history.undo_count, history.redo_count) == (1, 1, 0)
+    edit, = history.edits
+    assert edit.label == "zero sign"
+    check(edit.before, sign)
+    check(edit.after, -sign)
+    check(history.current, -sign)
+    check(history.undo(), sign)
+    check(history.current, sign)
+    check(history.redo(), -sign)
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+@pytest.mark.parametrize("operation", ["record", "begin_group", "grouped_record"])
+def test_opposite_zero_sign_is_stale_and_preserves_complete_preimage_until_corrected(sign, operation):
+    start = {"value": math.copysign(0.0, sign)}
+    changed = {"value": math.copysign(0.0, -sign)}
+    history = EditHistory({"value": 2.0})
+    assert history.record({"value": 2.0}, start, label="first")
+    assert history.record(start, {"value": 3.0}, label="retained redo")
+    assert_zero(history.undo()["value"], sign)
+    if operation == "grouped_record":
+        history.begin_group()
+    preimage = history_preimage(history)
+    with pytest.raises(EditHistoryError, match="^stale_before$") as rejected:
+        if operation == "begin_group":
+            history.begin_group(changed, label="rejected")
+        else:
+            history.record(changed, changed, label="rejected")
+    assert rejected.value.code == "stale_before"
+    assert history_preimage(history) == preimage
+    if operation == "begin_group":
+        history.begin_group(start, label="corrected")
+        assert history.end_group(changed)
+    else:
+        assert history.record(start, changed, label="corrected")
+        if operation == "grouped_record":
+            assert history.end_group()
+    assert [edit.label for edit in history] == ["first", "corrected"]
+    assert (history.undo_count, history.redo_count) == (2, 0)
+    assert_zero(history.undo()["value"], sign)
+    assert_zero(history.redo()["value"], -sign)
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_same_sign_noop_preserves_redo_and_sign_change_after_undo_replaces_branch(sign):
+    start = math.copysign(0.0, sign)
+    changed = math.copysign(0.0, -sign)
+    history = EditHistory(start)
+    assert history.record(start, 1.0, label="old branch")
+    assert_zero(history.undo(), sign)
+    preimage = history_preimage(history)
+    assert history.record(start, start, label="ignored") is False
+    assert history_preimage(history) == preimage
+    assert history.redo() == 1.0
+    assert_zero(history.undo(), sign)
+    assert history.record(start, changed, label="new branch") is True
+    assert history.redo() is None
+    assert [edit.label for edit in history] == ["new branch"]
+    assert_zero(history.undo(), sign)
+    assert_zero(history.redo(), -sign)
+
+
+@pytest.mark.parametrize("completion", ["preview", "final", "context"])
+def test_grouped_sign_only_changes_commit_one_transition_and_discard_redo(completion):
+    history = EditHistory(0.0)
+    assert history.record(0.0, 1.0, label="old branch")
+    assert_zero(history.undo(), 1.0)
+    preimage = history_preimage(history)
+    if completion == "context":
+        with history.group(label="sign") as group:
+            assert group.update_group(-0.0) is True
+            assert group.update_group(-0.0) is False
+            assert_zero(group.current, -1.0)
+            assert (group.undo_count, group.redo_count) == (0, 1)
+    else:
+        history.begin_group()
+        assert history.record(0.0, -0.0, label="sign") is True
+        assert history.record(-0.0, -0.0) is False
+        assert history.update_group(0.0) is True
+        assert history_preimage(history) == preimage
+        if completion == "preview":
+            assert history.update_group(-0.0) is True
+            assert history.end_group() is True
+        else:
+            assert history.end_group(-0.0) is True
+    assert (len(history), history.undo_count, history.redo_count) == (1, 1, 0)
+    assert history.edits[0].label == "sign"
+    assert history.retained_bytes == len(b'0.0') + len(b'-0.0') + len(b'sign')
+    assert_zero(history.undo(), 1.0)
+    assert_zero(history.redo(), -1.0)
+
+
+@pytest.mark.parametrize("completion", ["round-trip", "cancel", "exception"])
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_sign_group_round_trip_or_cancellation_restores_start_and_retained_branch(sign, completion):
+    start = {"value": math.copysign(0.0, sign)}
+    changed = {"value": math.copysign(0.0, -sign)}
+    history = EditHistory(start)
+    assert history.record(start, {"value": 1.0}, label="retained branch")
+    assert_zero(history.undo()["value"], sign)
+    preimage = history_preimage(history)
+    if completion == "exception":
+        with pytest.raises(RuntimeError, match="cancelled"):
+            with history.group(label="sign"):
+                assert history.update_group(changed) is True
+                raise RuntimeError("cancelled")
+    else:
+        history.begin_group(label="sign")
+        assert history.update_group(changed) is True
+        changed["value"] = 42.0  # The group owns its detached preview.
+        assert_zero(history.current["value"], -sign)
+        if completion == "round-trip":
+            assert history.update_group(start) is True
+            assert history.end_group() is False
+        else:
+            restored = history.cancel_group()
+            assert_zero(restored["value"], sign)
+            restored["value"] = 42.0
+    assert history_preimage(history) == preimage
+    assert history.redo() == {"value": 1.0}
+
+
+@pytest.mark.parametrize("before,after", [(0.0, 0.0), (-0.0, -0.0), (1.25, 1.25), (-2.5, -2.5)])
+def test_equal_floats_remain_noops_with_reordered_object_keys(before, after):
+    history = EditHistory({"value": before, "other": [1, True]})
+    preimage = history_preimage(history)
+    assert history.record({"other": [1, True], "value": before},
+                          {"value": after, "other": [1, True]}) is False
+    assert history_preimage(history) == preimage
+
+
+@pytest.mark.parametrize("before,after", [(0, 0.0), (0, -0.0), (False, -0.0), (1, 1.0),
+                                         ([0.0, -0.0], [-0.0, 0.0]), (1.25, -1.25)])
+def test_scalar_types_nonzero_values_and_signed_zero_list_order_remain_distinct(before, after):
+    history = EditHistory(before)
+    assert history.record(before, after) is True
+    assert json.dumps(history.undo()) == json.dumps(before)
+    assert json.dumps(history.redo()) == json.dumps(after)
 
 
 def test_object_key_order_is_a_noop_but_nested_scalar_type_changes_are_edits():
@@ -394,6 +566,125 @@ def test_literal_utf8_cost_is_inclusive_and_one_byte_over_is_atomic(
     restored = history.redo()
     assert restored == after and type(restored) is type(after)
     assert (history.undo_count, history.redo_count, history.retained_bytes) == (1, 0, cost)
+
+
+@pytest.mark.parametrize("before,after", [(0.0, -0.0), (-0.0, 0.0)])
+@pytest.mark.parametrize("label,label_wire", [(None, b''), ("\u03a9", b'\xce\xa9')])
+@pytest.mark.parametrize("completion", ["record", "preview", "final", "context"])
+def test_signed_zero_literal_byte_budget_is_exact_and_refusal_preserves_branch(
+    before, after, label, label_wire, completion,
+):
+    cost = len(b'0.0') + len(b'-0.0') + len(label_wire)
+    assert cost == 7 + len(label_wire)
+    before_sign, after_sign = math.copysign(1.0, before), math.copysign(1.0, after)
+
+    def commit(history):
+        if completion == "record":
+            return history.record(before, after, label=label)
+        if completion == "context":
+            with history.group(label=label):
+                assert history.update_group(after) is True
+            return True
+        history.begin_group(label=label)
+        if completion == "preview":
+            assert history.update_group(after) is True
+            return history.end_group()
+        return history.end_group(after)
+
+    for budget in (cost - 1, cost):
+        history = EditHistory(before, max_history_bytes=budget)
+        assert history.record(before, 0)  # Distinct int, a smaller retained branch.
+        assert_zero(history.undo(), before_sign)
+        preimage = history_preimage(history)
+        if budget < cost:
+            with pytest.raises(EditHistoryError, match="^history_byte_limit$") as rejected:
+                commit(history)
+            assert rejected.value.code == "history_byte_limit"
+            assert history_preimage(history) == preimage
+            history.begin_group()  # A refused completion also clears its group.
+            assert_zero(history.cancel_group(), before_sign)
+            assert type(history.redo()) is int
+            assert_zero(history.undo(), before_sign)
+        else:
+            assert commit(history) is True
+            assert (len(history), history.undo_count, history.redo_count) == (1, 1, 0)
+            assert history.retained_bytes == cost
+            edit, = history.edits
+            assert edit.label == label
+            assert_zero(edit.before, before_sign)
+            assert_zero(edit.after, after_sign)
+            assert_zero(history.current, after_sign)
+            assert_zero(history.undo(), before_sign)
+            assert_zero(history.redo(), after_sign)
+            assert history.retained_bytes == cost
+
+
+def test_signed_zero_byte_refusal_does_not_establish_an_initial_snapshot():
+    history = EditHistory(max_history_bytes=len(b'0.0') + len(b'-0.0') - 1)
+    preimage = history_preimage(history)
+    with pytest.raises(EditHistoryError, match="^history_byte_limit$"):
+        history.record(0.0, -0.0)
+    assert history_preimage(history) == preimage
+    assert not history.has_current
+
+
+@pytest.mark.parametrize("max_edits,budget,expected", [
+    (2, 100, [(b'-0.0', b'0.0', "b"), (b'0.0', b'-0.0', "c")]),
+    (10, 16, [(b'-0.0', b'0.0', "b"), (b'0.0', b'-0.0', "c")]),
+    (10, 15, [(b'0.0', b'-0.0', "c")]),
+])
+def test_signed_zero_count_and_byte_eviction_retain_exact_entries_and_signs(max_edits, budget, expected):
+    history = EditHistory(0.0, max_edits=max_edits, max_history_bytes=budget)
+    for before, after, label in ((0.0, -0.0, "a"), (-0.0, 0.0, "b"), (0.0, -0.0, "c")):
+        assert history.record(before, after, label=label)
+    observed = [(json.dumps(edit.before).encode(), json.dumps(edit.after).encode(), edit.label)
+                for edit in history]
+    assert observed == expected
+    cost = len(expected) * (len(b'0.0') + len(b'-0.0') + 1)
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (len(expected), 0, cost)
+    assert_zero(history.current, -1.0)
+    for before_wire, _, _ in reversed(expected):
+        assert json.dumps(history.undo()).encode() == before_wire
+        assert history.retained_bytes == cost
+    assert history.undo() is None
+    assert json.dumps(history.current).encode() == expected[0][0]
+    for _, after_wire, _ in expected:
+        assert json.dumps(history.redo()).encode() == after_wire
+        assert history.retained_bytes == cost
+    assert history.redo() is None
+    assert_zero(history.current, -1.0)
+
+
+def test_detached_signed_zero_mutation_preserves_evicted_history_signs_labels_and_cost():
+    # Independent literal compact payloads: 11 and 12 bytes, plus one label byte.
+    positive_wire, negative_wire = b'{"v":[0.0]}', b'{"v":[-0.0]}'
+    cost = len(positive_wire) + len(negative_wire) + len(b's')
+    positive, negative = {"v": [0.0]}, {"v": [-0.0]}
+    history = EditHistory(positive, max_history_bytes=2 * cost)
+    for before, after in ((positive, negative), (negative, positive), (positive, negative)):
+        assert history.record(before, after, label="s")
+    expected = history_preimage(history)
+    assert (len(history), history.undo_count, history.retained_bytes) == (2, 2, 2 * cost)
+    positive["v"][0] = -0.0
+    negative["v"][0] = 0.0
+    history.current["v"][0] = 0.0
+    history.edits[0].before["v"][0] = 0.0
+    next(iter(history)).after["v"][0] = -0.0
+    assert history_preimage(history) == expected
+    entries = [(json.dumps(edit.before, separators=(",", ":")).encode(),
+                json.dumps(edit.after, separators=(",", ":")).encode(), edit.label) for edit in history]
+    assert entries == [(negative_wire, positive_wire, "s"), (positive_wire, negative_wire, "s")]
+    restored = history.undo()
+    assert_zero(restored["v"][0], 1.0)
+    restored["v"][0] = -0.0
+    assert_zero(history.current["v"][0], 1.0)
+    assert_zero(history.undo()["v"][0], -1.0)
+    assert history.undo() is None
+    restored = history.redo()
+    restored["v"][0] = -0.0
+    assert_zero(history.current["v"][0], 1.0)
+    assert_zero(history.redo()["v"][0], -1.0)
+    assert history_preimage(history) == expected
 
 
 @pytest.mark.parametrize("max_edits,budget,expected,cost", [
@@ -669,7 +960,7 @@ def test_documented_examples_work_in_an_isolated_installed_wheel(installed_packa
     python, scratch, _, _ = installed_package
     guide = Path(__file__).resolve().parents[1] / "docs/edit-history.md"
     examples = re.findall(r"```python\n(.*?)```", guide.read_text(encoding="utf-8"), re.DOTALL)
-    assert len(examples) == 4
+    assert len(examples) == 5
     output = run(str(python), "-I", "-c", "\n".join([
         "from pathlib import Path",
         "import importlib.util, json, sys",
