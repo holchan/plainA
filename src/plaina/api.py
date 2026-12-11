@@ -180,7 +180,8 @@ def check_schema(schema, root=None, depth=0):
             if type(value) is not int or value < 0:
                 raise ApiError("unsupported_schema", "Schema bound must be a nonnegative integer")
         elif key in ("minimum", "maximum"):
-            if type(value) not in (int, float) or not math.isfinite(value):
+            if (type(value) not in (int, float)
+                    or (type(value) is float and not math.isfinite(value))):
                 raise ApiError("unsupported_schema", "Schema bound must be finite")
         elif key == "pattern":
             try:
