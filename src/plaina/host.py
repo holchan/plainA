@@ -4,6 +4,7 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 import re
+import select
 import signal
 import socket
 import threading
@@ -22,6 +23,7 @@ for _name in ("components", "workbench", "canvas", "tabs", "inspector", "palette
     ASSETS[f"/{_name}.css"] = "text/css; charset=utf-8"
 
 REQUEST_TIMEOUT = 5
+BODY_TIMEOUT = 10
 ERROR_CLEANUP_TIMEOUT = 1
 MAX_CONNECTIONS = 16
 REJECTION_TIMEOUT = 1
@@ -237,18 +239,51 @@ class _Handler(BaseHTTPRequestHandler):
             raise _HTTPError(413, "size_limit", "Request body exceeds 1 MiB")
         if len(self.headers.get_all("Content-Type", [])) > 1:
             raise _HTTPError(400, "invalid_body", "Content-Type must not be repeated")
-        length = int(lengths[0])
-        data = self.rfile.read(length)
-        if len(data) != length:
-            raise _HTTPError(400, "invalid_body", "Request body ended before Content-Length")
         if (len(self.headers.get_all("Content-Type", [])) != 1
                 or self.headers.get_content_type() != "application/json"
                 or self.headers.get_content_charset("utf-8") != "utf-8"):
             raise _HTTPError(415, "invalid_content_type", "Use application/json with UTF-8")
+        data = self._read_body(int(lengths[0]))
         body = decode(data)
         if type(body) is not dict:
             raise _HTTPError(400, "invalid_command", "A JSON object is required")
         return body
+
+    def _read_body(self, length):
+        deadline = time.monotonic() + BODY_TIMEOUT
+        idle_deadline = time.monotonic() + REQUEST_TIMEOUT
+        data = bytearray()
+        timeout = self.connection.gettimeout()
+        self.connection.setblocking(False)
+        readable = False
+        try:
+            while len(data) < length:
+                now = time.monotonic()
+                budget = min(deadline, idle_deadline) - now
+                if self.server._closing.is_set() or budget <= 0:
+                    raise TimeoutError
+                # Consume header read-ahead too. read1 performs at most one raw
+                # read, so continuous progress cannot hide the total deadline.
+                # Nonblocking reads avoid poisoning rfile with a socket timeout.
+                chunk = self.rfile.read1(length - len(data))
+                if chunk:
+                    now = time.monotonic()
+                    if now >= deadline:
+                        raise TimeoutError
+                    data.extend(chunk)
+                    idle_deadline = now + REQUEST_TIMEOUT
+                    readable = False
+                elif readable:
+                    # With a single reader, empty input after socket readiness
+                    # is peer EOF, rather than a nonblocking would-wait result.
+                    raise _HTTPError(400, "invalid_body", "Request body ended before Content-Length")
+                else:
+                    readable = bool(select.select([self.connection], [], [], min(0.05, budget))[0])
+        finally:
+            # The acquisition budget ends here; execution and error cleanup
+            # retain their own existing lifecycles and socket timeout.
+            self.connection.settimeout(timeout)
+        return bytes(data)
 
     def _snapshot(self, query):
         try:

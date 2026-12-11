@@ -85,10 +85,11 @@ Successful operations return HTTP 200. Runtime errors retain their original
 error records, and rejected commands retain the full Receipt. Conflicts return
 409; missing references/captures return 404; size limits return 413; other Runtime
 refusals return 400. Transport failures return `{error: {code, message, refs,
-evidence}}`: invalid content type is 415, rejected Host/Origin is 403, idle body
-timeout is 408, and unexpected server failures are 500 `internal_error`. An
-unexpected failure or lost HTTP response can follow a committed command; inspect
-state and reconcile using the original command ID. HTTP success or a durable
+evidence}}`: invalid content type is 415, rejected Host/Origin is 403, body
+timeout is 408 `request_timeout`, and unexpected server failures are 500
+`internal_error`. An unexpected failure or lost HTTP response can follow a
+committed command; inspect state and reconcile using the original command ID.
+HTTP success or a durable
 acceptance receipt alone does not establish terminal execution or external success.
 
 ## Execution telemetry
@@ -159,20 +160,34 @@ Closing drains request handlers before releasing the workspace lock. Socket or
 workspace startup failure releases resources already acquired.
 
 At most 16 request handlers run at once; excess connections receive 503. Accepted
-sockets have a five-second inactivity timeout. This is not an absolute deadline
-for a client continuously transmitting bytes. After an admitted handler flushes
-an error response and publishes EOF on its write side, it drains unread socket
-input for at most one second and at most 1 MiB. This separate monotonic cleanup
-budget does not restart when bytes arrive; peer EOF, socket failure or host
+sockets retain their five-second inactivity timeout. After framing, content-type
+and length validation, acquiring a POST body also has one ten-second monotonic
+budget (`BODY_TIMEOUT`). Incremental reads observe both limits; arriving bytes
+restart only the inactivity interval. This tightens compatibility: even a client
+continuously sending data must finish the declared body within ten seconds.
+Header acquisition retains its existing inactivity contract.
+
+Expiry returns 408 `request_timeout` without parsing the partial body or calling
+Runtime. Closing the host interrupts an unfinished body wait, observed at most
+every 50 milliseconds, through the same timeout response and handler cleanup.
+A timed-out, never-dispatched command may be corrected and explicitly submitted
+in a fresh request; the host never automatically resends it.
+
+After an admitted handler flushes an error response and publishes EOF on its
+write side, it drains unread socket input for at most one second and at most
+1 MiB. This separate monotonic cleanup budget does not restart when bytes arrive;
+peer EOF, socket failure or host
 closing can end it sooner. The handler then releases its admission slot even if
 the peer keeps its write side open. Publishing the response before draining
 preserves readable errors on Windows, where closing unread input can reset them.
 
 Commands run synchronously in request threads, using Runtime's actual concurrency
-and SQLite rules. Error cleanup starts after response publication; it does not
-time out execution, retry a command or resolve a lost acknowledgement. A trusted
-Python leaf already running cannot be forcibly interrupted; graceful shutdown
-waits for it. Forced process termination relies on OS resource release and
+and SQLite rules. The body budget ends when the complete body is acquired; it
+adds no execution deadline. Error cleanup has its separate budget after response
+publication. Neither budget times out execution, retries a command or resolves a
+lost acknowledgement. A trusted Python leaf already running cannot be forcibly
+interrupted; graceful shutdown waits for it. Forced process termination relies
+on OS resource release and
 Runtime's recovery at the next open, without undoing possible effects.
 
 The host validates numeric loopback binding, Host, Origin and cross-site browser
@@ -205,6 +220,14 @@ after malformed framing and refused origins. The browser-shell resource test
 injects only a temporary package resource directory; it does not prove the full
 shell or its runtime adapter. Full browser interaction and the combined installed
 assets require the corresponding browser implementation and its tests.
+
+Body-acquisition tests independently check exact 408 JSON, handler exit, restored
+admission and shutdown/workspace reopen while a peer continues sending an
+incomplete body faster than the inactivity timeout. Complete canonical SQLite
+rows and effect bytes stay unchanged until an explicit fresh command. A Unicode
+body split within a codepoint completes near the total budget, dispatches once
+through Runtime and runs a real trusted leaf past that budget during graceful
+shutdown.
 
 Telemetry HTTP tests include persisted filtered pages across host close/reopen,
 an unchanged cursor boundary after a newer execution, a real process crash with
