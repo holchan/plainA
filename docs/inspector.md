@@ -6,6 +6,16 @@ strings and keys with double quotes. Use `{}` to clear all inputs. Invalid JSON,
 arrays or scalars at the top level, and numbers that overflow to infinity show
 an error beside the editor. Correct the JSON before applying.
 
+Labels, string values and object keys at every depth must be Unicode scalar text.
+Paired surrogate escapes such as `"\ud83d\ude80"` decode to the astral character
+`"🚀"`. Lone high or low surrogates, including escaped values and nested keys,
+are refused. A fixed error contains no draft payload, marks the affected editor
+invalid and is associated with both editors for accessibility. Apply focuses an
+invalid editor and sends no proposal; both exact drafts remain available. Correct
+the label, key or value and explicitly **Apply changes**, or **Reset draft** to
+restore the latest accepted values and clear errors without a callback. Text is
+not normalized, trimmed, replaced or silently repaired.
+
 Property names must be unique within each object, including objects nested in
 arrays. Names are compared after JSON escape decoding: `"x"` and `"\u0078"` name
 the same property. Repeating a name is refused even when both values are equal.
@@ -70,7 +80,10 @@ properties are retained in proposals. State and callback payloads are detached
 copies: neither editing nor callback-side mutation changes caller state. Invalid
 host state throws `TypeError` before changing the existing view. Supply valid,
 resolved JSON data; functions, undefined, cycles, class instances and non-finite
-numbers are unsupported.
+numbers are unsupported. Malformed Unicode strings or keys anywhere in host state
+(including IDs and extra metadata) also throw `TypeError`. A rejected mount leaves
+the container untouched; a rejected `setState` preserves accepted state, pending
+drafts, DOM and focus.
 
 The returned handle exposes only `setState(state)` and `destroy()`. Mounting
 appends one owned section and preserves existing container children. Destruction
@@ -81,9 +94,9 @@ updates inert. Separate mounts have independent DOM, drafts and callbacks.
 
 The caller owns accepted state and selection. For the same node ID, a field's
 unchanged accepted value leaves its draft, DOM element, focus and cursor intact,
-including incomplete JSON and duplicate names. JSON object key order alone is not
-a value change. When an accepted field changes externally, only that field's draft
-is replaced.
+including incomplete JSON, duplicate names and malformed Unicode. JSON object key
+order alone is not a value change. When an accepted field changes externally,
+only that field's draft is replaced.
 An echoed inputs proposal preserves matching JSON formatting and cursor. Textareas
 use the browser's native LF newline representation.
 
@@ -129,7 +142,7 @@ cache; the host must protect unsent drafts before switching selection or teardow
 if it needs recovery. `setState` never emits a change callback.
 
 All user strings are literal text or textarea values. Labels are associated with
-their controls; parse errors have an alert role, an editor description and
+their controls; validation errors have an alert role, an editor description and
 `aria-invalid`. Tab reaches Apply, then Reset draft; Enter activates either button.
 Reset uses `type="button"` and cannot submit the inspector or an enclosing form.
 It is disabled and hidden with the other controls when no node is selected. No run
@@ -153,8 +166,9 @@ there are no skipped acceptance cases. Windows scratch profiles live under
 Chrome/Edge locations. Set `PLAINA_INSPECTOR_ASSETS` to an explicit `plaina/web`
 directory to exercise installed assets; missing files fail without source fallback.
 
-Checks cover valid proposals, invalid JSON, duplicate decoded names and overflowing
-numbers, zero signs in rendered inputs and proposals with browser-side `Object.is`
+Checks cover valid proposals, invalid JSON, duplicate decoded names, lone surrogate
+values/keys/labels, valid astral escape pairs, atomic Unicode host-state refusal,
+overflowing numbers, zero signs in rendered inputs and proposals with browser-side `Object.is`
 and reciprocal-sign oracles, synchronous validation stalls on escape-heavy
 unfinished strings, caller immutability, unchanged and echoed update stability,
 changed selection and empty

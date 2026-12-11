@@ -1,6 +1,14 @@
 /** Selection-driven property editor. The caller owns selection and accepted state. */
+const unicodeError = 'Text must contain valid Unicode characters. Correct unpaired surrogates or use Reset draft.';
+
+function scalarText(value) {
+  if (!value.isWellFormed()) throw new TypeError(unicodeError);
+  return value;
+}
+
 function snapshot(value, ancestors = new Set()) {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'string') return scalarText(value);
+  if (value === null || typeof value === 'boolean') return value;
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value !== 'object' || ancestors.has(value)
       || (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype)) {
@@ -9,7 +17,7 @@ function snapshot(value, ancestors = new Set()) {
   ancestors.add(value);
   const copy = Array.isArray(value)
     ? Array.from(value, item => snapshot(item, ancestors))
-    : Object.fromEntries(Object.entries(value).map(([key, item]) => [key, snapshot(item, ancestors)]));
+    : Object.fromEntries(Object.entries(value).map(([key, item]) => [scalarText(key), snapshot(item, ancestors)]));
   ancestors.delete(value);
   return copy;
 }
@@ -141,6 +149,7 @@ export function mountInspector({ container, state, onChange }) {
   const errorId = document.defaultView.crypto.getRandomValues(new Uint32Array(4));
   error.id = `plaina-inspector-error-${Array.from(errorId, part => part.toString(16)).join('-')}`;
   error.setAttribute('role', 'alert');
+  label.setAttribute('aria-describedby', error.id);
   inputs.setAttribute('aria-describedby', error.id);
   const apply = element('button', 'Apply changes');
   apply.type = 'submit';
@@ -152,17 +161,19 @@ export function mountInspector({ container, state, onChange }) {
   root.append(element('h2', 'Node properties'), empty, form);
   const events = new document.defaultView.AbortController();
 
-  function validateInputs() {
+  function validateDraft() {
+    let parsed = null;
+    let inputError = '';
     try {
-      const value = parseInputs(inputs.value);
-      error.textContent = '';
-      inputs.setAttribute('aria-invalid', 'false');
-      return value;
+      parsed = parseInputs(inputs.value);
     } catch (cause) {
-      error.textContent = cause.message;
-      inputs.setAttribute('aria-invalid', 'true');
-      return null;
+      inputError = cause.message;
     }
+    const labelError = label.value.isWellFormed() ? '' : unicodeError;
+    error.textContent = inputError || labelError;
+    inputs.setAttribute('aria-invalid', String(!!inputError));
+    label.setAttribute('aria-invalid', String(!!labelError));
+    return inputError || labelError ? null : parsed;
   }
 
   function render(previous) {
@@ -174,6 +185,8 @@ export function mountInspector({ container, state, onChange }) {
       label.value = '';
       inputs.value = '';
       error.textContent = '';
+      inputs.setAttribute('aria-invalid', 'false');
+      label.setAttribute('aria-invalid', 'false');
       status.textContent = '';
       return;
     }
@@ -181,12 +194,13 @@ export function mountInspector({ container, state, onChange }) {
     if (changedSelection || previous.label !== node.label) {
       if (label.value !== node.label) label.value = node.label;
     }
-    if (changedSelection || !equalJSON(previous.inputs, node.inputs)) {
+    const changedInputs = changedSelection || !equalJSON(previous.inputs, node.inputs);
+    if (changedInputs) {
       let draftMatches = false;
       try { draftMatches = equalJSON(parseInputs(inputs.value), node.inputs); } catch { /* Replace superseded invalid draft. */ }
       if (changedSelection || !draftMatches) inputs.value = formatJSON(node.inputs);
-      validateInputs();
     }
+    if (changedInputs || previous.label !== node.label) validateDraft();
     if (changedSelection || !equalJSON(previous, node)) status.textContent = '';
   }
 
@@ -195,9 +209,9 @@ export function mountInspector({ container, state, onChange }) {
     event.preventDefault();
     if (destroyed || !current.node) return;
     const applyGeneration = stateGeneration;
-    const parsed = validateInputs();
+    const parsed = validateDraft();
     if (parsed === null) {
-      inputs.focus();
+      (inputs.getAttribute('aria-invalid') === 'true' ? inputs : label).focus();
       return;
     }
     const updated = snapshot({ ...current.node, label: label.value, inputs: parsed });
@@ -216,14 +230,17 @@ export function mountInspector({ container, state, onChange }) {
     if (destroyed || !current.node) return;
     label.value = current.node.label;
     inputs.value = formatJSON(current.node.inputs);
-    validateInputs();
+    validateDraft();
     status.textContent = '';
   }, { signal: events.signal });
   inputs.addEventListener('input', () => {
     status.textContent = '';
-    validateInputs();
+    validateDraft();
   }, { signal: events.signal });
-  label.addEventListener('input', () => { status.textContent = ''; }, { signal: events.signal });
+  label.addEventListener('input', () => {
+    status.textContent = '';
+    validateDraft();
+  }, { signal: events.signal });
   render(null);
   container.append(root);
 
