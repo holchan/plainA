@@ -27,8 +27,9 @@ def command(runtime, op, args, identity):
     return receipt
 
 
-def publish_code(runtime, root, module, name):
-    data = Path(module.__file__).read_bytes()
+def publish_code(runtime, root, module, name, *, data=None):
+    if data is None:
+        data = Path(module.__file__).read_bytes()
     file = command(runtime, "file.create", {
         "owner": root, "relative_path": name,
         "content": data.decode("utf-8"), "encoding": "utf-8", "immutable": True,
@@ -269,9 +270,35 @@ def test_editable_text_decode_zip_encode_retains_inputs_and_keeps_value_consumer
         **records["zip"], "entrypoint": "execute_zip"
     }
     source = runtime.read({"kind": "capture", "capture": records["zip"]["source"]})
-    assert source["value"]["value"] == Path(json_zip.__file__).read_text(encoding="utf-8")
+    assert source["value"]["value"].encode("utf-8") == Path(json_zip.__file__).read_bytes()
     assert hashlib.sha256(source["value"]["value"].encode("utf-8")).hexdigest() == records["zip"]["sha256"]
     assert execution_count(runtime) == before + 1
+
+
+def test_crlf_source_bytes_and_code_identity_survive_execution_and_reopen(tmp_path):
+    data = Path(json_zip.__file__).read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    path = tmp_path / "workspace"
+    with open_workspace(path) as runtime:
+        root = command(runtime, "composition.create", {"name": "CRLF zip"}, "composition")["refs"]["composition"]
+        record = publish_code(runtime, root, json_zip, "json_zip.py", data=data)
+        definition = put(runtime, json_zip.zip_definition(record), "definition-zip")
+        refs = edit(runtime, root, [add("zip", definition)])
+        receipt = submit(runtime, refs["zip"], "zip-crlf", {
+            "left": tagged(["a", "b"]), "right": tagged([1, 2]),
+        })
+        assert receipt["disposition"] == "accepted"
+        execution = runtime.inspect(receipt["refs"]["execution"])["body"]
+        assert execution["status"] == "succeeded"
+        assert execution["definition"] == definition
+        assert output(runtime, receipt)["value"] == tagged([["a", 1], ["b", 2]])
+        source = runtime.read({"kind": "capture", "capture": record["source"]})
+        assert source["value"]["value"].encode("utf-8") == data
+        assert hashlib.sha256(data).hexdigest() == record["sha256"]
+
+    with open_workspace(path) as reopened:
+        assert reopened.read({"kind": "capture", "capture": record["source"]}) == source
+        assert reopened.inspect(receipt["refs"]["execution"])["body"] == execution
+        assert output(reopened, receipt)["value"] == tagged([["a", 1], ["b", 2]])
 
 
 def test_revision_new_occurrence_close_reopen_and_replay_without_reexecution(workflow):

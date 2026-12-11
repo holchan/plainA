@@ -35,6 +35,9 @@ has generic tagged JSON `left` and `right` value inputs, a generic tagged JSON
 `value` output, and the standard null `run` action. Declaration construction
 does not publish, register, read or execute anything.
 
+The source capture and SHA256 preserve the exact UTF-8 bytes, including LF or
+CRLF line endings; code identity must not use newline-normalized text.
+
 An editable workflow can use two Text producers, one Decode JSON node per
 producer, this Zip node, and Encode JSON for the output. Connect each decoded
 value to `left` or `right`, and connect Zip's `value` to Encode JSON's input.
