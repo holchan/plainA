@@ -435,6 +435,49 @@ def test_real_digest_corruption_and_invalid_boundary_selection_fail_visibly(
     assert search.search_captures(runtime, refs, 'beta', context_chars=1) == expected
 
 
+@pytest.mark.parametrize('damage,code', [
+    ('wrong-value', 'invalid_selection'), ('missing-source', 'invalid_selection'),
+    ('wrong-ref', 'invalid_selection'), ('wrong-kind', 'invalid_selection'),
+    ('missing-digest', 'invalid_selection'), ('wrong-revision', 'invalid_selection'),
+    ('bad-selection', 'invalid_selection'), ('extra-field', 'integrity_error'),
+])
+def test_invalid_boundary_observations_fail_after_real_delegated_read(
+        workspace, tmp_path, monkeypatch, damage, code):
+    runtime, root = workspace
+    ref, _ = captured(runtime, root, tmp_path / 'boundary.txt', 'beta')
+    original = runtime.sources.read
+    def damaged(request):
+        observation = original(request)
+        if damage == 'wrong-value':
+            observation['value'] = json_value('beta')
+        elif damage == 'missing-source':
+            observation['sources'] = []
+        elif damage == 'extra-field':
+            observation['extra'] = True
+        else:
+            source = observation['sources'][0]
+            if damage == 'wrong-ref':
+                source['ref'] = {**ref, 'object': 'different'}
+            elif damage == 'wrong-kind':
+                source['kind'] = 'file'
+            elif damage == 'missing-digest':
+                del source['sha256']
+            elif damage == 'wrong-revision':
+                source['revision'] = '0' * 64
+            elif damage == 'bad-selection':
+                source['selection'] = {'start': 5, 'end': 8}
+        return observation
+    before = rows(runtime), files(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.sources, 'read', damaged)
+        with measured(runtime, monkeypatch) as counts, pytest.raises(ApiError) as failure:
+            search.search_captures(runtime, [ref], 'beta')
+        assert counts['retained'] == 1
+    assert failure.value.error['code'] == code
+    assert (rows(runtime), files(tmp_path)) == before
+    assert search.search_captures(runtime, [ref], 'beta')['value']['value']['matches'][0]['excerpt'] == 'beta'
+
+
 def make_graph(runtime, root, request, sink_path):
     captured_search = publish_module(runtime, root, search)
     captured_library = publish_module(runtime, root, library)
