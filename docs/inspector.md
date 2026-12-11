@@ -26,6 +26,17 @@ draft** to discard both editors' unsent changes and clear errors and proposal
 status. Reset restores the latest accepted label and inputs, even after invalid
 JSON or a failed Apply. It emits no callback and does not save or execute work.
 
+A host can consume Apply by calling `preventDefault()` on the submit event in an
+ancestor capture listener. An already-cancelled submit takes precedence over
+inspector validation and reporting: it emits no proposal and leaves the exact
+drafts, accepted state, validation errors, status and native activation focus
+alone, including a retained callback-failure message. This boundary applies to
+the submit event from pointer or Tab/Enter activation; it adds no key shortcut or
+IME behavior. The host owns recovery. Removing cancellation does not retry:
+deliberately **Apply changes** again to propose a valid draft. Correct invalid
+text or use **Reset draft** before a later Apply. An unconsumed Apply still
+prevents native form submission and publishes only valid inputs.
+
 ## Mounting
 
 Serve `inspector.js` and `inspector.css` from `plaina/web`, then load the stylesheet
@@ -149,6 +160,9 @@ unfinished strings, caller immutability, unchanged and echoed update stability,
 changed selection and empty
 selection, reset after invalid edits, reentrant accepted updates followed by
 callback failure, invalid reentrant state, literal malicious text, separate
-instances and mutation-free callback teardown with reattached controls. Host selection
+instances and mutation-free callback teardown with reattached controls. Host
+capture cancellation is observed independently of callbacks for pointer and Tab/Enter
+Apply, including retained status, invalid drafts, explicit recovery and synchronous
+echo/override/destroy callbacks on the next eligible activation. Host selection
 wiring, durable workspace writes, definition validation,
 assistive technology and IME interaction need application-level verification.
