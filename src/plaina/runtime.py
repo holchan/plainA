@@ -458,11 +458,8 @@ class Runtime:
                 target = row["body"]["children"][key]
                 current = self.workspace.get(connection, target, "instance")
                 if current["body"]["definition"] != child["definition"]:
-                    self._adopt(connection, target, child["definition"], command_id)
-                if key in settings_keys:
-                    # Adoption and settings use the final batch declaration. Reload
-                    # after adoption so its identity and descendants stay intact.
-                    current = self.workspace.get(connection, target, "instance")
+                    self._adopt(connection, target, child, command_id)
+                elif key in settings_keys:
                     defaults = self._definition(connection, child["definition"])["defaults"]
                     current["body"]["settings"] = {**defaults, **child["settings"]}
                     self.workspace.put(connection, target["object"], "instance", current["body"], command_id)
@@ -489,8 +486,9 @@ class Runtime:
         self.workspace.put(connection, owner["object"], "instance", parent["body"], command_id)
         self._propagate_definition(connection, owner, parent["body"]["definition"], command_id)
 
-    def _adopt(self, connection, ref, definition_ref, command_id):
+    def _adopt(self, connection, ref, child, command_id):
         row = self.workspace.get(connection, ref, "instance")
+        definition_ref = child["definition"]
         definition = self._definition(connection, definition_ref)
         _, state = self.workspace.cell(connection, ref, "state")
         validate_schema(definition["state"]["schema"], state)
@@ -498,13 +496,14 @@ class Runtime:
         new_keys = {child["key"] for child in children(definition)}
         if old_keys - new_keys:
             raise ApiError("unsupported_operation", "Adoption cannot remove owned descendants")
-        for child in children(definition):
-            key = child["key"]
+        for descendant in children(definition):
+            key = descendant["key"]
             if key in old_keys:
-                self._adopt(connection, row["body"]["children"][key], child["definition"], command_id)
+                self._adopt(connection, row["body"]["children"][key], descendant, command_id)
             else:
-                row["body"]["children"][key] = self._instantiate(connection, child, ref, command_id)
+                row["body"]["children"][key] = self._instantiate(connection, descendant, ref, command_id)
         row["body"].update(definition=definition_ref,
+                           settings={**definition["defaults"], **child["settings"]},
                            implementation_kind=definition["implementation"]["kind"])
         if definition["implementation"]["kind"] == "composition":
             self.workspace.put_cell(connection, ref, "graph", definition["implementation"], command_id)
