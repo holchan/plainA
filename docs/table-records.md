@@ -1,0 +1,173 @@
+# Named records from a supplied table
+
+`plaina.table_records.records_from_table(rows)` turns an already decoded string
+table into JSON objects. The first row supplies exact field names:
+
+```python
+from plaina.table_records import records_from_table
+
+assert records_from_table([
+    ["name", "note"], ["Ada", "line one\r\nline two"], ["Lin", ""]
+]) == [{"name": "Ada", "note": "line one\r\nline two"}, {"name": "Lin", "note": ""}]
+```
+
+No CSV parsing, type inference, trimming, name normalization, padding or dropping
+occurs here. Cells must be built-in strict Unicode strings. Exact empty, dotted,
+slashed, `__proto__` and Unicode names are ordinary keys; `é` and `e\u0301` remain
+different. Duplicate header names (including duplicate empty names) fail even
+without data rows. Duplicate records survive as independent objects. Every data
+row must have the header width. The entire table is validated and detached before
+conversion, including cells in malformed later rows; failure returns no partial
+record list.
+
+`[]` has no header and yields `[]`. A header-only table, including `[[]]`, also
+yields `[]`. `[[], []]` has a zero-width header and one zero-width data row, so
+yields `[{}]`. `[[""], [""]]` instead yields `[{"": ""}]`.
+
+## Ordinary ports and composition
+
+`records_definition(code)` returns a detached, pure Python declaration with empty
+defaults/state, `effects=[]` and retained entrypoint `execute_records`. Publishing
+the definition verifies the supplied Code source capture, digest and installed
+artifact identity. Construction performs no execution or registration.
+
+| Port | Direction | Mode/cardinality | Schema |
+| --- | --- | --- | --- |
+| `input` | in | value / one, required | generic tagged JSON |
+| `value` | out | value / one | generic tagged JSON |
+| `run` | in | action / one | null |
+
+Generic tagged JSON means `{"kind":"json","value":...}` with no additional
+properties and an unconstrained JSON payload, matching CSV Decode, Select and
+Encode JSON. The leaf ABI consumes an input Observation (`value` and ordered
+`sources`) and returns `{"value":{"kind":"json","value":[...]}}`.
+
+Wire **Text -> CSV Decode -> Records -> Select -> Encode JSON**. Give CSV Decode
+its comma or tab `delimiter` and Select `path={"kind":"json","value":[0,"note"]}`.
+For the example above, Select returns the actual string `line one\r\nline two`;
+Encode JSON returns text containing `"line one\\r\\nline two"`. A Decode JSON
+producer supplying the same row array works too; Records never reparses cells.
+
+## Capture, read, edit and reopen
+
+Run this example using an installed package. It captures actual module sources
+through FileStore/public commands and explicitly retains Records alone.
+
+```python
+import hashlib
+import importlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from plaina.csv_nodes import csv_definition
+from plaina.definitions import text_definition
+from plaina.node_library import node_definition
+from plaina.runtime import open_workspace
+from plaina.table_records import records_definition
+
+
+def accepted(runtime, operation, args):
+    receipt = runtime.invoke({"id": uuid4().hex, "op": operation, "args": args})
+    assert receipt["error"] is None, receipt
+    return receipt["refs"]
+
+
+def publish(runtime, root, module, builder):
+    source = Path(importlib.import_module(module).__file__).resolve()
+    artifact = runtime.describe()["artifact_sha256"]
+    assert artifact is not None, "Use an installed wheel"
+    file = accepted(runtime, "file.reference", {"owner": root, "path": str(source)})["file"]
+    capture = accepted(runtime, "source.capture", {"file": file})["capture"]
+    code = {"source": capture, "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "artifact_sha256": artifact, "entrypoint": "unused"}
+    ref = accepted(runtime, "definition.put", {"body": builder(code)})["definition"]
+    return {"ref": ref, "revision": runtime.inspect(ref)["revision"]}
+
+
+with TemporaryDirectory() as directory:
+    with open_workspace(directory) as runtime:
+        root = accepted(runtime, "composition.create", {"name": "Named records"})["composition"]
+        definitions = {
+            "text": publish(runtime, root, "plaina.text", text_definition),
+            "csv": publish(runtime, root, "plaina.csv_nodes", csv_definition),
+            "records": publish(runtime, root, "plaina.table_records", records_definition),
+            "select": publish(runtime, root, "plaina.node_library", lambda c: node_definition(c, "select")),
+            "encode": publish(runtime, root, "plaina.node_library", lambda c: node_definition(c, "encode_json")),
+        }
+        edits = [{"kind": "add", "child": {"key": "text", "definition": definitions["text"],
+                 "settings": {}, "initial_state": {"text": 'name,note\r\nAda,"line one\r\nline two"\r\n'}}}]
+        for key, settings in [("csv", {"delimiter": {"kind": "text", "value": ","}}), ("records", {}),
+                              ("select", {"path": {"kind": "json", "value": [0, "note"]}}), ("encode", {})]:
+            edits.append({"kind": "add", "child": {"key": key, "definition": definitions[key], "settings": settings}})
+        for source, target in [("text", "csv"), ("csv", "records"), ("records", "select"), ("select", "encode")]:
+            edits.append({"kind": "connect", "binding": {
+                "source": {"child": source, "port": "value"}, "target": {"child": target, "port": "input"},
+                "order": 0, "read": "current"}})
+        nodes = accepted(runtime, "graph.edit", {"composition": root,
+            "expected_revision": runtime.inspect(root)["body"]["graph_revision"], "edits": edits})
+        assert runtime.evaluate({"node": nodes["encode"], "port": "value"})["value"] == {
+            "kind": "text", "value": '"line one\\r\\nline two"'}
+        capture_command = {"id": uuid4().hex, "op": "execution.submit", "args": {
+            "target": {"node": nodes["records"], "port": "run"},
+            "expected_definition": definitions["records"]["revision"], "inputs": {}, "parent": None}}
+        receipt = runtime.invoke(capture_command)
+        assert receipt["error"] is None and receipt["disposition"] == "accepted"
+        execution = runtime.inspect(receipt["refs"]["execution"])["body"]
+        assert execution["status"] == "succeeded"
+        assert execution["inputs"]["input"]["value"] == {
+            "kind": "json", "value": [["name", "note"], ["Ada", "line one\r\nline two"]]}
+        read_request = {"kind": "execution_output", "execution": receipt["refs"]["execution"], "port": "value"}
+        saved = runtime.read(read_request)
+        assert saved["value"] == {"kind": "json", "value": [{"name": "Ada", "note": "line one\r\nline two"}]}
+        accepted(runtime, "state.compare_set", {"instance": nodes["text"],
+            "expected_revision": runtime.inspect(nodes["text"])["body"]["state_revision"],
+            "value": {"text": "name,note\r\nGrace,revised\r\n"}})
+        assert runtime.evaluate({"node": nodes["records"], "port": "value"})["value"] == {
+            "kind": "json", "value": [{"name": "Grace", "note": "revised"}]}
+    with open_workspace(directory) as runtime:
+        assert runtime.read(read_request) == saved
+        assert runtime.inspect(receipt["refs"]["execution"])["body"] == execution
+        assert runtime.invoke(capture_command) == receipt
+```
+
+Publication, placement, wiring, producer edits and preview create no occurrence.
+An explicit `run` captures only Records and its consumed Observations; connected
+Select, Encode JSON and sinks remain inactive. Saved reads and accepted-command
+replay perform no transformation. Original output, consumed source/state/definition
+revisions and retained code survive close/reopen; later producer edits affect
+fresh preview and fresh explicit commands. Retained code imports public installed
+plainA helpers; its artifact pin identifies the host, not an arbitrary recursively
+captured environment.
+
+## Bounds and correction
+
+Inclusive bounds: 1,024 built-in row lists, 16,384 total cells, and public
+`Limits(max_bytes=65536, max_depth=16, max_values=32768)` for both the entire
+input table and complete tagged output. Compact strict UTF-8 JSON punctuation,
+escapes, object wrappers and every repeated key count. Input or output expansion
+can bind before the cell count. Existing Runtime Observation, command and
+cumulative retention limits remain in force. No successful table is truncated.
+
+Nontext cells, subclasses and cycles use fixed payload-free `invalid_command`
+errors; invalid Unicode uses `invalid_utf8`; resource excess uses `size_limit`;
+duplicate headers and row-width mismatches use `invalid_selection`.
+
+Missing input is refused before admission (`missing_port`); wrong tagged settings
+use `invalid_result`, and wrong submitted tags use `invalid_command`. These create
+no occurrence. An admissible JSON table with duplicate headers, a ragged row,
+nontext later cell or excessive output instead reaches the leaf: explicit work
+is accepted and subsequently recorded **failed**, with null outputs. Inspect its
+sanitized error; an output read returns `execution_unsuccessful`.
+
+Correct the upstream Text with revision-checked `state.compare_set`, preview, and
+submit `run` with a **fresh command ID**. Earlier failed evidence survives. Reusing
+the exact accepted command returns its original receipt without evaluation;
+changed arguments under that ID return `command_conflict`. No automatic retry or
+consumer activation occurs. This transform supplies no file publication or
+spreadsheet formula policy.
+
+`tests/test_table_records.py` exercises the examples, literal outputs, limits and
+real installed FileStore/SQLite lifecycle. Run against an isolated installed wheel
+as described in [development](development.md), alongside `test_csv_nodes.py`,
+`test_node_library.py`, `test_serialization.py` and `test_definitions.py`.
