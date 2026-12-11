@@ -547,6 +547,153 @@ def execute_plan(context, inputs):
     return {"value": {"kind": "json", "value": result}}
 
 
+def trigger_claim_definition(code):
+    """Declare a pure, supplied-state checkpoint proposal, with no adoption."""
+    body = trigger_definition(code)
+    body["implementation"]["code"]["entrypoint"] = "execute_claim"
+    return body
+
+
+def _wire_occurrence(item):
+    scheduled = item.scheduled_at
+    return {
+        "id": item.id, "scope": item.scope, "trigger_id": item.trigger_id,
+        "kind": item.kind, "cause": item.cause,
+        "scheduled_at": None if scheduled is None else {
+            "numerator": scheduled.numerator, "denominator": scheduled.denominator},
+        "interval_slot": item.interval_slot, "event": item.event}
+
+
+def _wire_plan(value):
+    """Reconstruct only complete, canonical planner evidence, even if unselected."""
+    if type(value) is not dict or value.keys() != {"occurrences", "skipped_through"}:
+        raise ValueError("invalid plan fields")
+    rows, skips = value["occurrences"], value["skipped_through"]
+    if type(rows) is not list or len(rows) > MAX_CLAIMS:
+        raise ValueError("invalid occurrences")
+    if type(skips) is not list or len(skips) > MAX_TRIGGERS:
+        raise ValueError("invalid skips")
+    occurrences, identities, scopes, slots, cadences = [], set(), {}, {}, {}
+    for row in rows:
+        if type(row) is not dict or row.keys() != {
+                "id", "scope", "trigger_id", "kind", "cause",
+                "scheduled_at", "interval_slot", "event"}:
+            raise ValueError("invalid occurrence fields")
+        key = _scope_id(row["scope"], row["trigger_id"])
+        identity = _text(row["id"], "occurrence ID")
+        kind, cause = row["kind"], row["cause"]
+        if type(kind) is not str or kind not in {"manual", "interval", "event"}:
+            raise ValueError("invalid occurrence kind")
+        if key in scopes and scopes[key] != kind:
+            raise ValueError("inconsistent scoped kind")
+        scopes[key] = kind
+        scheduled, slot, event = row["scheduled_at"], row["interval_slot"], row["event"]
+        fields = {}
+        if kind == "interval":
+            if (type(scheduled) is not dict
+                    or scheduled.keys() != {"numerator", "denominator"}
+                    or type(slot) is not int or slot < 0 or event is not None):
+                raise ValueError("invalid interval evidence")
+            time = _request_time(scheduled, "scheduled_at")
+            if (scheduled != {"numerator": time.numerator, "denominator": time.denominator}
+                    or (slot > 0 and time == 0)
+                    or cause != f"slot:{slot}@{time.numerator}/{time.denominator}"):
+                raise ValueError("inconsistent interval evidence")
+            previous = slots.get(key)
+            if previous is not None and (slot <= previous[0] or time <= previous[1]):
+                raise ValueError("inconsistent interval order")
+            if previous is not None:
+                every = (time - previous[1]) / (slot - previous[0])
+                if time - every * slot < 0 or (key in cadences and cadences[key] != every):
+                    raise ValueError("inconsistent interval cadence")
+                cadences[key] = every
+            slots[key] = (slot, time)
+            fields = {"scheduled_at": time, "interval_slot": slot}
+        else:
+            if scheduled is not None or slot is not None:
+                raise ValueError("invalid noninterval evidence")
+            if kind == "manual":
+                _text(cause, "manual cause")
+                if event is not None:
+                    raise ValueError("invalid manual evidence")
+            else:
+                if cause != "selected event":
+                    raise ValueError("invalid event cause")
+                events.project(event, ["ref", "revision", "kind", "command_id"])
+                fields = {"event": event}
+        item = _occurrence(*key, kind, cause, **fields)
+        if identity != item.id or identity in identities:
+            raise ValueError("inconsistent occurrence identity")
+        identities.add(identity)
+        occurrences.append(item)
+    order = lambda item: (item.scope, item.trigger_id,
+                         item.interval_slot if item.interval_slot is not None else -1, item.id)
+    if occurrences != sorted(occurrences, key=order):
+        raise ValueError("invalid planner order")
+    skip_rows, skip_keys = [], set()
+    for row in skips:
+        if type(row) is not list or len(row) != 3:
+            raise ValueError("invalid skip fields")
+        key = _scope_id(row[0], row[1])
+        if type(row[2]) is not int or row[2] < 0 or key in skip_keys or key in scopes:
+            raise ValueError("inconsistent skip progress")
+        skip_keys.add(key)
+        skip_rows.append(tuple(row))
+    if len(scopes.keys() | skip_keys) > MAX_TRIGGERS or skip_rows != sorted(skip_rows):
+        raise ValueError("invalid scoped progress")
+    return Plan(tuple(occurrences), tuple(skip_rows))
+
+
+def execute_claim(context, inputs):
+    """Propose a checkpoint from supplied evidence; never adopt it or deliver."""
+    try:
+        if type(inputs) is not dict or inputs.keys() != {"request"}:
+            raise ValueError("invalid claim inputs")
+        # Strictly detach the complete observation before inspecting or hashing
+        # evidence. Runtime separately bounds observations and cumulative capture.
+        observation = decode_json(encode_json(inputs["request"]))
+        validate_record("Observation", observation, "invalid_selection")
+        envelope = observation["value"]
+        validate_schema(_CLAIM_REQUEST_SCHEMA, envelope, "invalid_selection")
+        request = envelope["value"]
+        if request.keys() != {"plan", "state", "occurrence_ids"}:
+            raise ValueError("invalid claim request fields")
+        plan = _wire_plan(request["plan"])
+        state = decode_state(encode_json(request["state"], limits=_STATE_LIMITS))
+        encode_state(state)
+        selected = request["occurrence_ids"]
+        if selected is not None:
+            if type(selected) is not list or len(selected) > MAX_CLAIMS:
+                raise ValueError("invalid selection")
+            for identity in selected:
+                _text(identity, "selected occurrence ID")
+            if len(selected) != len(set(selected)):
+                raise ValueError("duplicate selection")
+            if not set(selected) <= {item.id for item in plan.occurrences}:
+                raise ValueError("unknown selection")
+        chosen, proposed = claim(plan, state, occurrence_ids=selected)
+        checkpoint = encode_state(proposed)
+        proposed = decode_state(checkpoint)
+        result = {"occurrences": [_wire_occurrence(item) for item in chosen],
+                  "state": decode_json(encode_state(proposed), limits=_STATE_LIMITS)}
+        encode_json(result)
+    except SerializationError as error:
+        category = "size_limit" if error.code in {
+            "byte_limit", "depth_limit", "value_limit", "number_limit"} else "invalid_selection"
+        raise ApiError(category, "Trigger claim rejected: " + error.code) from None
+    except ApiError as error:
+        category = "size_limit" if error.error["code"] == "size_limit" else "invalid_selection"
+        raise ApiError(category, "Trigger claim request is invalid") from None
+    except ValueError:
+        raise ApiError("invalid_selection", "Trigger claim request is invalid") from None
+    return {"value": {"kind": "json", "value": result}}
+
+
+_CLAIM_REQUEST_SCHEMA = {
+    "type": "object", "required": ["kind", "value"], "additionalProperties": False,
+    "properties": {"kind": {"const": "json"}, "value": {"type": "object"}}}
+
+
 __all__ = ["Interval", "Manual", "Occurrence", "Plan", "SelectedEvent", "State",
            "claim", "decode_state", "due", "encode_state", "execute_plan", "interval", "manual",
-           "selected_event", "trigger_definition"]
+           "selected_event", "trigger_definition", "trigger_claim_definition", "execute_claim"]

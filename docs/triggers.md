@@ -163,6 +163,89 @@ evaluation, then submit a new explicit command if a saved result is wanted.
 Replaying a failed command preserves that failure; it does not rerun corrected
 inputs. None of these recovery steps delivers an occurrence automatically.
 
+## Compose a proposed checkpoint
+
+`trigger_claim_definition(code)` declares a separate ordinary pure leaf using
+retained `plaina.triggers` source. It selects `execute_claim`, with empty instance
+state, `effects=[]`, one null-schema `run` action, one required tagged JSON object
+`request` input and one generic tagged JSON `value` output. Publication, wiring,
+editing and current evaluation submit nothing. Explicitly running this leaf
+captures only its own proposal occurrence; value connections do not activate
+downstream delivery nodes.
+
+The request envelope has exactly three required fields:
+
+```json
+{"kind":"json","value":{
+  "plan":{"occurrences":[],"skipped_through":[["s","clock",2]]},
+  "state":{"version":1,"claimed":[],"cancelled":[],"interval_through":[]},
+  "occurrence_ids":[]
+}}
+```
+
+`plan` is the complete untagged `execute_plan` result described above. `state`
+is a caller-supplied version-1 checkpoint. `occurrence_ids` is either null,
+selecting all currently eligible proposals, or an array of unique IDs present
+in this plan (at most 1024). An empty array selects no occurrences. Skip progress
+still advances as `claim` specifies, except for currently cancelled scope/ID
+pairs. The example returns exactly:
+
+```json
+{"kind":"json","value":{
+  "occurrences":[],
+  "state":{"version":1,"claimed":[],"cancelled":[],"interval_through":[["s","clock",2]]}
+}}
+```
+
+Chosen occurrences retain their complete eight-field wire evidence in planner
+order, regardless of selection-array order. The resulting checkpoint sorts its
+set fields and progress as the existing `claim` and checkpoint codec specify.
+The complete request and observation are strictly validated and detached before
+one `claim` call. All occurrences, including unselected or cancelled ones, must
+have canonical identities, kind-specific evidence, reduced nonnegative rational
+times and canonical order. Intervals must have consistent cause/time/slot
+evidence and cadence; skips require unique ordered scope/ID keys without an
+overlapping occurrence scope/ID. Invalid fields, duplicate selections, unknown
+IDs and inconsistent evidence fail visibly; nothing is reordered, repaired,
+truncated or replaced with empty state.
+
+Compose planner `value` into an ordinary `object` node with text key `plan`.
+Merge that object with a tagged JSON object containing `state` and
+`occurrence_ids`, then connect the merge output to the claim leaf's `request`.
+The ordinary `merge` operation always produces an object; declare its output
+using the same tagged-object schema as `request` for Runtime's exact-schema
+wiring. Connect the claim `value` to ordinary `select` with path `["state"]`,
+then `encode_json` to inspect or explicitly capture the checkpoint text. Retain
+the library source and publish these leaves through the same public
+`definition.put`/`graph.edit` commands used in the planner example. A state-bearing
+request producer may read its own ordinary state and return that observation's
+sources; changing it with `state.compare_set` changes fresh observations while
+saved claim inputs/results remain original evidence.
+
+The supplied checkpoint governs eligibility now: previously claimed manual/event
+IDs, stale interval slots and current cancellations remain fenced even for a
+saved older plan. Selected eligible interval slots must form a prefix; stale
+slots do not block that prefix. This is a **proposal from supplied data**. The
+node does not read an authoritative checkpoint, use a clock, adopt Runtime
+state, perform compare-and-set, tick, call callbacks, claim a queue or deliver
+work. A host must separately read current authoritative state, arrange atomic
+adoption with its delivery/outbox record where needed, and reconcile unknown
+delivery outcomes. Merely encoding or saving the proposed checkpoint does not
+establish atomic delivery.
+
+Both input and complete output use the strict JSON codec limits above, plus
+Runtime observation/cumulative limits. The proposed `State` is encoded and
+decoded through the checkpoint codec before success. Invalid evidence/checkpoints
+report sanitized `invalid_selection`; codec budgets report `size_limit`.
+Wrong tagged or missing inputs can fail before admission. A well-typed invalid
+request can be accepted as explicit work and then retain status `failed` with
+null outputs and its original consumed inputs. Keep the authoritative checkpoint,
+correct the request through ordinary public edits, inspect its current error or
+value, and submit a fresh command ID to capture recovery. Reopen and accepted
+command replay preserve the old result or failure without reevaluation,
+new occurrences or effects. Host persistence/restoration is a separate explicit
+action; feed a validated adopted checkpoint to a later planner request for dedupe.
+
 ## Define and plan
 
 ```python
@@ -332,9 +415,13 @@ needed. Restoring a checkpoint submits nothing, and uncertain effects still
 require reconciliation before retrying. There is no automatic recovery policy.
 
 From the repository root, with the package and pytest available, run
-`python -B -m pytest tests/test_triggers.py tests/test_events.py tests/test_definitions.py tests/test_serialization.py -q -p no:cacheprovider`. The real
+`python -B -m pytest tests/test_trigger_claim_node.py tests/test_triggers.py tests/test_events.py tests/test_definitions.py tests/test_serialization.py -q -p no:cacheprovider`. The real
 runtime checks require an installed wheel; see [development](development.md)
-for isolated installation. The trigger tests cover forward/backward time jumps,
+for isolated installation. The claim composition scenarios share one retained
+graph and replace both complete producer states through public commands for
+each case; no proposed checkpoint is automatically adopted between cases.
+SQLite snapshot readers close their connections after each comparison.
+The trigger tests cover forward/backward time jumps,
 retired proposals, current prefix selection, independent scopes, cancellation,
 duplicate hints and requests, maximum-length Unicode identities and detached
 event evidence. The real runtime scenario observes no writes after editing,
