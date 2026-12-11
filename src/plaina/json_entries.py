@@ -1,10 +1,10 @@
-"""Bounded, detached object/entry-list conversions for ordinary pure nodes."""
+"""Bounded, detached object and array entry conversions for ordinary pure nodes."""
 
 from plaina.api import ApiError, detached
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
-__all__ = ["object_entries", "object_from_entries", "entries_definition",
-           "execute_entries", "execute_from_entries"]
+__all__ = ["object_entries", "object_from_entries", "array_entries", "entries_definition",
+           "execute_entries", "execute_from_entries", "execute_array_entries"]
 
 _LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 _JSON = {"type": "object", "required": ["kind", "value"],
@@ -60,9 +60,19 @@ def object_from_entries(entries):
     return _result(result)
 
 
+def array_entries(values):
+    """Return detached index/value records in original, zero-based array order."""
+    if type(values) is not list:
+        _refuse()
+    if len(values) > 1024:
+        _refuse("size_limit")
+    values = _copy(values)
+    return _result([{"index": index, "value": value} for index, value in enumerate(values)])
+
+
 def entries_definition(code, operation):
     """Declare an editable retained leaf without registering or evaluating it."""
-    if type(operation) is not str or operation not in ("entries", "from_entries"):
+    if type(operation) is not str or operation not in ("entries", "from_entries", "array_entries"):
         raise ApiError("invalid_declaration", "Unsupported JSON entry conversion")
     code = detached(code)
     code["entrypoint"] = "execute_" + operation
@@ -99,3 +109,8 @@ def execute_entries(context, inputs):
 def execute_from_entries(context, inputs):
     """Consume a supplied entry list without resolving any reference data."""
     return {"value": {"kind": "json", "value": object_from_entries(_input(inputs))}}
+
+
+def execute_array_entries(context, inputs):
+    """Retain original positions without resolving references or joining values."""
+    return {"value": {"kind": "json", "value": array_entries(_input(inputs))}}
