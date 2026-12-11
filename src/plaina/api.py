@@ -12,11 +12,12 @@ import re
 from typing import Any
 
 INTERFACE_ID = "plaina.local/1"
-INTERFACE_SHA256 = "7c1edc98da1fc136bb5cba3ecbe0ab5bdb90d8a375cd3cbafbd79aaf20408d51"
-# Additive graph edits preserve both prior contracts and persisted declarations.
+INTERFACE_SHA256 = "6bbbc95be96147468da69d84be0cb0e14d5e25c8fa0379177d1a1191753c8df2"
+# Additive graph edits and boolean gates preserve prior supported contracts.
 _COMPATIBLE_INTERFACE_SHA256 = {
     "e30c041e48703339a64c84fc817d5ed79d9ce14004eb0f98ff8e048f7c88dfa3",
     "932583682574417ee4ad977c5a9596461cb6e8ad76b08d612eb823ab8111edc2",
+    "7c1edc98da1fc136bb5cba3ecbe0ab5bdb90d8a375cd3cbafbd79aaf20408d51",
 }
 MAX_BYTES = 1048576
 MAX_DEPTH = 64
@@ -41,7 +42,7 @@ _DEFS = json.loads(r'''{
 "Receipt":{"type":"object","required":["command_id","disposition","refs","cursor","error"],"additionalProperties":false,"properties":{"command_id":{"type":"string","minLength":1},"disposition":{"enum":["accepted","rejected"]},"refs":{"type":"object","additionalProperties":{"$ref":"#/$defs/Ref"}},"cursor":{"type":"string"},"error":{"oneOf":[{"type":"null"},{"$ref":"#/$defs/Error"}]}},"allOf":[{"if":{"properties":{"disposition":{"const":"accepted"}}},"then":{"properties":{"error":{"type":"null"}}},"else":{"properties":{"error":{"$ref":"#/$defs/Error"},"refs":{"maxProperties":0}}}}]},
 "Endpoint":{"type":"object","required":["child","port"],"additionalProperties":false,"properties":{"child":{"type":"string","minLength":1},"port":{"type":"string","minLength":1}}},
 "Binding":{"type":"object","required":["source","target","order","read"],"additionalProperties":false,"properties":{"source":{"$ref":"#/$defs/Endpoint"},"target":{"$ref":"#/$defs/Endpoint"},"order":{"type":"integer","minimum":0},"read":{"enum":["current","result"]}}},
-"Gate":{"oneOf":[{"type":"null"},{"type":"object","required":["source","equals"],"additionalProperties":false,"properties":{"source":{"$ref":"#/$defs/Endpoint"},"equals":{"type":"string"}}}]},
+"Gate":{"oneOf":[{"type":"null"},{"type":"object","required":["source","equals"],"additionalProperties":false,"properties":{"source":{"$ref":"#/$defs/Endpoint"},"equals":{"type":["string","boolean"]}}}]},
 "Exposed":{"type":"object","required":["source","read","gate"],"additionalProperties":false,"properties":{"source":{"$ref":"#/$defs/Endpoint"},"read":{"enum":["current","result"]},"gate":{"$ref":"#/$defs/Gate"}}},
 "ActionRoute":{"type":"object","required":["edge","source","target","gate"],"additionalProperties":false,"properties":{"edge":{"type":"string","minLength":1},"source":{"$ref":"#/$defs/Endpoint"},"target":{"$ref":"#/$defs/Endpoint"},"gate":{"$ref":"#/$defs/Gate"}}},
 "Child":{"type":"object","required":["key","definition","settings"],"additionalProperties":false,"properties":{"key":{"type":"string","minLength":1},"definition":{"$ref":"#/$defs/DefinitionRef"},"settings":{"type":"object"},"initial_state":{"type":"object"}}},
