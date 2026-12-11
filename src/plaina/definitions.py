@@ -202,11 +202,22 @@ def load_leaf(code, source):
                 name = "_plaina_leaf_" + "_".join(key)
                 module = ModuleType(name)
                 module.__file__ = f"capture:{code['source']['object']}:{code['sha256']}"
-                exec(compile(text, module.__file__, "exec"), module.__dict__)
+                # Decorators and defining-module inspection need this identity
+                # during initialization, before the successful cache is published.
+                prior = sys.modules.get(name)
+                sys.modules[name] = module
+                try:
+                    exec(compile(text, module.__file__, "exec"), module.__dict__)
+                except BaseException:
+                    if sys.modules.get(name) is module:
+                        if prior is None:
+                            del sys.modules[name]
+                        else:
+                            sys.modules[name] = prior
+                    raise
             except (UnicodeError, SyntaxError):
                 raise ApiError("invalid_declaration", "Retained Python source cannot be loaded") from None
             _MODULES[key] = module
-            sys.modules[name] = module
         entrypoint = code["entrypoint"]
         if entrypoint in ("plaina.text:text", "plaina.text:join", "plaina.text:template"):
             installed = importlib.import_module("plaina.text")

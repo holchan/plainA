@@ -255,6 +255,59 @@ preview and explicit Play. A pure value read never implicitly plays an effectful
 upstream producer. A complete browser canvas and integrated autosave remain
 unimplemented; the [browser views](view-components.md) require host operations.
 
+### Retained Python module initialization
+
+Retained Python uses the same `execute(context, inputs)` interface as other
+leaves. Publication verifies the captured source and digest; publication and
+placement do not execute it. An explicit current evaluation or submitted run
+initializes the module on first use. Before executing source, the loader registers
+its module in `sys.modules` under a name derived from the source and artifact
+digests. This supports defining-module inspection and ordinary decorators,
+including dataclasses with postponed annotations:
+
+```python
+from __future__ import annotations
+from dataclasses import asdict, dataclass
+import sys
+from typing import ClassVar
+
+
+@dataclass
+class Parcel:
+    name: str
+    count: int
+    unit: ClassVar[str] = "pieces"
+
+
+def execute(context, inputs):
+    assert sys.modules[__name__].Parcel is Parcel
+    return {"value": {"kind": "json", "value": asdict(Parcel("bolts", 3))}}
+```
+
+Declare a JSON value output named `value`; this example returns
+`{"kind": "json", "value": {"name": "bolts", "count": 3}}`. The `ClassVar` is
+excluded from instance fields. Declare a `run` action input for direct submission.
+Only a fully initialized module enters the successful loader cache. Loader locking
+serializes concurrent first loads; later evaluations and placements using the same
+source/artifact digests share that module and its globals within the interpreter.
+Declared state cells remain independently owned by each placed instance.
+
+If initialization raises, the loader removes its attempted registration only if
+that entry still points to its module, restoring a prior entry when present.
+Unrelated modules and a registration replaced by authored code are left alone.
+The failed module never enters the successful cache. Ordinary initialization
+exceptions follow Runtime's existing sanitized error path without publishing
+successful output. That evaluation does not retry initialization;
+a later, separately requested evaluation may try again after the cause is fixed.
+
+Python leaves are trusted code, not a sandbox; they can also terminate the host.
+Imports, filesystem writes and other
+initialization effects are not rolled back on failure, and may recur on a later
+attempt. Keep consequential work in an explicitly activated leaf and reconcile
+unknown outcomes before repeating it. A fresh interpreter has a fresh module
+lifetime. Reopening a workspace or reading saved execution output does not import
+the leaf; explicitly evaluating it initializes it again in that interpreter.
+
 ## Compose and extend Text operations
 
 Call the functions from your own Python code to compose reusable behavior. For
