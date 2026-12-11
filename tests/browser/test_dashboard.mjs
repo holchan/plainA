@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 
 // No driver package or installed application state: each run owns a temporary profile,
 // loopback fixture server and headless browser. CDP drives real input and hit testing.
@@ -96,7 +97,7 @@ async function executable() {
   throw new Error('Headless browser prerequisite missing. Set PLAINA_BROWSER to a Chromium executable.');
 }
 
-before(async () => {
+before(async context => {
   const source = await readFile(join(assets, 'dashboard.js'));
   const css = await readFile(join(assets, 'dashboard.css'));
   server = createServer((request, response) => {
@@ -145,6 +146,11 @@ before(async () => {
   await cdp.call('Page.enable');
   await cdp.call('Runtime.enable');
   await cdp.call('Emulation.setDeviceMetricsOverride', { width: 1000, height: 1000, deviceScaleFactor: 1, mobile: false });
+  context.diagnostic(JSON.stringify({ node: process.version, browser: await cdp.call('Browser.getVersion'),
+    assets, moduleURL, styleURL, sha256: {
+      'dashboard.js': createHash('sha256').update(source).digest('hex'),
+      'dashboard.css': createHash('sha256').update(css).digest('hex'),
+    } }));
 });
 
 after(async () => {
@@ -193,6 +199,7 @@ beforeEach(async () => {
       container, state, now: () => { clockCalls++; return clock; },
       onChange: () => effects.push('change'), onRun: () => effects.push('run'),
       onSubmit: () => effects.push('submit'),
+      onSave: () => effects.push('save'),
     });
     window.dashboard = makeDashboard();
   })()`);
@@ -216,7 +223,10 @@ const click = selector => clickElement(`document.querySelector(${JSON.stringify(
 const clickControl = (name, scope) => clickElement(control(name, scope));
 
 async function key(key, code, modifiers = 0) {
-  await cdp.call('Input.dispatchKeyEvent', { type:'keyDown', key, windowsVirtualKeyCode:code, modifiers });
+  // Enter's character event is required for native summary activation in Chromium.
+  await cdp.call('Input.dispatchKeyEvent', { type:'keyDown', key, windowsVirtualKeyCode:code, modifiers,
+    ...(key === 'Enter' ? {text:'\r'} : {}),
+  });
   await cdp.call('Input.dispatchKeyEvent', { type:'keyUp', key, windowsVirtualKeyCode:code, modifiers });
 }
 
@@ -237,7 +247,250 @@ async function selectOption(name, text, scope) {
 }
 
 const visibleIds = (scope = 'document') => cdp.evaluate(`Array.from(${scope}.querySelectorAll('tbody tr:not([hidden])'), row => row.dataset.executionId)`);
-const cells = id => cdp.evaluate(`Array.from(document.querySelector('[data-execution-id="${id}"]').cells, cell => cell.textContent)`);
+// Keep asserting the original label and ID independently of the additive disclosure.
+const cellText = `cell => cell.tagName === 'TH'
+  ? cell.querySelector('span').textContent + cell.querySelector('small').textContent : cell.textContent`;
+const cells = id => cdp.evaluate(`Array.from(document.querySelector('[data-execution-id="${id}"]').cells, ${cellText})`);
+
+// These captured identities deliberately disagree with labels, status and receipt errors.
+const capturedSnapshot = { executions: [
+  {id:'root-run', label:'failed run Run', status:'succeeded', command_id:' command-root ',
+    target:{node:{workspace:' target-root ',object:'node-root'},port:'run'},
+    definition:{ref:{workspace:'definitions-root',object:'definition-root'},revision:' rev-root '},
+    parent:null, error_code:null, receipt:{disposition:'rejected',error_code:'receipt_root_error'},
+    dispatch:'unknown', startedAt:1000, finishedAt:3250, usage:{bytes:0}},
+  {id:'child-run', label:'failed run Run', status:'failed', command_id:'command-child',
+    target:{node:{workspace:'target-child',object:'<img src="/unexpected" onerror="window.injected=true">'},port:'Run'},
+    definition:{ref:{workspace:'definitions-child',object:'definition-child'},revision:'rev-child'},
+    parent:{execution:{workspace:'parent-workspace',object:'parent-execution'},edge:' body ',iteration:0},
+    error_code:'invalid_result', receipt:{disposition:'accepted',error_code:'receipt_child_error'},
+    dispatch:'observed', startedAt:2000, finishedAt:2000, usage:{outputTokens:4},
+    error:{code:'wrong_nested_error',message:'private-error-message',stack:'private-stack'},
+    inputs:{text:'private-input'}, outputs:{text:'private-output'}, closure:{text:'private-closure'}},
+] };
+
+const rootDetails = [
+  ['Command ID',' command-root '], ['Target workspace',' target-root '], ['Target node','node-root'],
+  ['Action port','run'], ['Definition workspace','definitions-root'], ['Definition ID','definition-root'],
+  ['Definition revision',' rev-root '], ['Parent workspace','Root execution'],
+  ['Parent execution','Root execution'], ['Parent edge','Root execution'], ['Parent iteration','Root execution'],
+  ['Execution error code','No error code recorded'],
+];
+const childDetails = [
+  ['Command ID','command-child'], ['Target workspace','target-child'],
+  ['Target node','<img src="/unexpected" onerror="window.injected=true">'], ['Action port','Run'],
+  ['Definition workspace','definitions-child'], ['Definition ID','definition-child'], ['Definition revision','rev-child'],
+  ['Parent workspace','parent-workspace'], ['Parent execution','parent-execution'], ['Parent edge',' body '],
+  ['Parent iteration','0'], ['Execution error code','invalid_result'],
+];
+const detailPairs = id => cdp.evaluate(`Array.from(document.querySelector('[data-execution-id="${id}"] details')
+  .querySelectorAll('li > strong'), label => [label.textContent, label.nextElementSibling.textContent])`);
+
+test('opens literal captured identity and execution errors with primary pointer and Tab/Enter', async () => {
+  await cdp.evaluate(`dashboard.setState(${JSON.stringify(capturedSnapshot)})`);
+  assert.deepEqual(await cells('root-run'), ['failed run Runroot-run','succeeded','rejected','unknown','2 s','bytes: 0']);
+  assert.deepEqual(await cells('child-run'), ['failed run Runchild-run','failed','accepted','observed','0 ms','outputTokens: 4']);
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('thead th'), cell => cell.textContent)`),
+    ['Execution','Status','Local receipt','Dispatch','Elapsed','Usage']);
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('details'), node => [node.open,node.firstChild.tagName,node.firstChild.textContent])`),
+    [[false,'SUMMARY','Execution details'],[false,'SUMMARY','Execution details']]);
+  await click('[data-execution-id="root-run"] summary');
+  assert.equal(await cdp.evaluate(`document.querySelector('[data-execution-id="root-run"] details').open`), true);
+  assert.deepEqual(await detailPairs('root-run'), rootDetails);
+  await key('Tab', 9);
+  assert.equal(await cdp.evaluate(`document.activeElement === document.querySelector('[data-execution-id="child-run"] summary')`), true);
+  await key('Enter', 13);
+  assert.equal(await cdp.evaluate(`document.querySelector('[data-execution-id="child-run"] details').open`), true);
+  assert.deepEqual(await detailPairs('child-run'), childDetails);
+  assert.equal(await cdp.evaluate(`Array.from(document.querySelectorAll('details li > strong, details li > span'), node =>
+    node.getBoundingClientRect().height > 0).every(Boolean)`), true, 'Every labeled value is rendered in the open disclosures.');
+  assert.deepEqual(await cdp.evaluate(`[
+    document.querySelectorAll('main img, main script').length, window.injected === undefined,
+    /private-|wrong_nested_error|receipt_child_error|receipt_root_error/.test(document.querySelector('main').textContent),
+    ...Array.from(document.querySelectorAll('dd'), node => node.textContent),
+  ]`), [0,true,false,'2','0','0','2','0']);
+  // Detail-only strings must never broaden the existing substring search.
+  for (const query of ['command-child','target-child','definition-child','parent-execution','invalid_result']) {
+    await search(query);
+    assert.deepEqual(await visibleIds(), [], query);
+  }
+  await click('button');
+  assert.deepEqual(await visibleIds(), ['root-run','child-run']);
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+});
+
+test('renders optional malformed captured evidence without inferring identities or errors', async () => {
+  await cdp.evaluate(`dashboard.setState({executions:[
+    {id:'missing'},
+    {id:'null',command_id:null,target:null,definition:null,parent:null,error_code:null},
+    {id:'arrays',command_id:[],target:[],definition:[],parent:[],error_code:[]},
+    {id:'scalars',command_id:9,target:'target',definition:true,parent:7,error_code:7},
+    {id:'empty',command_id:'',target:{node:{workspace:'',object:''},port:''},
+      definition:{ref:{workspace:'',object:''},revision:''},parent:{execution:{workspace:'',object:''},edge:'',iteration:''},error_code:''},
+    {id:'nested',command_id:{},target:{node:[],port:{}},definition:{ref:[],revision:1},
+      parent:{execution:[],edge:false,iteration:true},error_code:{code:'not-a-summary'}},
+    {id:'negative',parent:{iteration:-1}}, {id:'fraction',parent:{iteration:0.5}},
+    {id:'string-zero',parent:{iteration:'0'}}, {id:'zero',parent:{iteration:0}},
+    {id:'infinite',parent:{iteration:Infinity}},
+    {id:'whitespace',command_id:'  ',target:{node:{workspace:' WS ',object:' Node '},port:' Run '},
+      definition:{ref:{workspace:' DefWS ',object:' Def '},revision:' r0 '},
+      parent:{execution:{workspace:' ParentWS ',object:' Parent '},edge:' Edge ',iteration:2},error_code:'  '},
+  ]})`);
+  const unknownDetails = [
+    ['Command ID','Unknown'], ['Target workspace','Unknown'], ['Target node','Unknown'], ['Action port','Unknown'],
+    ['Definition workspace','Unknown'], ['Definition ID','Unknown'], ['Definition revision','Unknown'],
+    ['Parent workspace','Unknown'], ['Parent execution','Unknown'], ['Parent edge','Unknown'], ['Parent iteration','Unknown'],
+    ['Execution error code','No error code recorded'],
+  ];
+  for (const id of ['missing','arrays','scalars','empty','nested','negative','fraction','string-zero','infinite']) {
+    assert.deepEqual(await detailPairs(id), unknownDetails, id);
+  }
+  assert.deepEqual(await detailPairs('null'), [
+    ['Command ID','Unknown'], ['Target workspace','Unknown'], ['Target node','Unknown'], ['Action port','Unknown'],
+    ['Definition workspace','Unknown'], ['Definition ID','Unknown'], ['Definition revision','Unknown'],
+    ['Parent workspace','Root execution'], ['Parent execution','Root execution'], ['Parent edge','Root execution'],
+    ['Parent iteration','Root execution'], ['Execution error code','No error code recorded'],
+  ]);
+  assert.deepEqual((await detailPairs('zero')).slice(7), [
+    ['Parent workspace','Unknown'], ['Parent execution','Unknown'], ['Parent edge','Unknown'],
+    ['Parent iteration','0'], ['Execution error code','No error code recorded'],
+  ]);
+  assert.deepEqual(await detailPairs('whitespace'), [
+    ['Command ID','  '], ['Target workspace',' WS '], ['Target node',' Node '], ['Action port',' Run '],
+    ['Definition workspace',' DefWS '], ['Definition ID',' Def '], ['Definition revision',' r0 '],
+    ['Parent workspace',' ParentWS '], ['Parent execution',' Parent '], ['Parent edge',' Edge '],
+    ['Parent iteration','2'], ['Execution error code','  '],
+  ]);
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+});
+
+test('retains open disclosure DOM, focus and scroll across adopted evidence, reorder and filter recovery', async () => {
+  await cdp.evaluate(`window.captured = ${JSON.stringify(capturedSnapshot)};
+    captured.executions.push(...Array.from({length:36}, (_, index) => ({id:'extra-'+index,status:'queued'})));
+    dashboard.setState(captured);
+    window.savedRow = document.querySelector('[data-execution-id="child-run"]');
+    window.savedDetails = savedRow.querySelector('details'); window.savedSummary = savedDetails.querySelector('summary');`);
+  await click('[data-execution-id="child-run"] summary');
+  await cdp.evaluate(`window.scrollBox = document.querySelector('.plaina-dashboard-table');
+    scrollBox.querySelector('table').style.minWidth = '1400px';
+    scrollBox.scrollTop = 100; scrollBox.scrollLeft = 100;
+    window.savedTop = scrollBox.scrollTop; window.savedLeft = scrollBox.scrollLeft;
+    const child = captured.executions[1];
+    child.command_id = 'new-command'; child.target.node.workspace = 'new-target-workspace';
+    child.target.node.object = 'new-target'; child.target.port = 'new-action';
+    child.definition.ref.workspace = 'new-definition-workspace'; child.definition.ref.object = 'new-definition';
+    child.definition.revision = 'new-revision'; child.parent.execution.workspace = 'new-parent-workspace';
+    child.parent.execution.object = 'new-parent'; child.parent.edge = 'new-edge'; child.parent.iteration = 3;
+    child.error_code = 'new-error';
+    window.freezeDeep = value => { if (value && typeof value === 'object') {
+      Object.values(value).forEach(freezeDeep); Object.freeze(value); } return value; };
+    window.frozen = freezeDeep(structuredClone(captured)); window.frozenJSON = JSON.stringify(frozen);
+    dashboard.setState(frozen);`);
+  const newDetails = [
+    ['Command ID','new-command'], ['Target workspace','new-target-workspace'], ['Target node','new-target'], ['Action port','new-action'],
+    ['Definition workspace','new-definition-workspace'], ['Definition ID','new-definition'], ['Definition revision','new-revision'],
+    ['Parent workspace','new-parent-workspace'], ['Parent execution','new-parent'], ['Parent edge','new-edge'],
+    ['Parent iteration','3'], ['Execution error code','new-error'],
+  ];
+  assert.deepEqual(await detailPairs('child-run'), newDetails);
+  const retained = `[
+    savedRow === document.querySelector('[data-execution-id="child-run"]'), savedDetails === savedRow.querySelector('details'),
+    savedSummary === savedDetails.querySelector('summary'), savedDetails.open, document.activeElement === savedSummary,
+    scrollBox.scrollTop === savedTop, savedTop > 0, scrollBox.scrollLeft === savedLeft, savedLeft > 0,
+  ]`;
+  assert.deepEqual(await cdp.evaluate(retained), Array(9).fill(true));
+  await cdp.evaluate(`dashboard.setState({executions:[...frozen.executions].reverse()})`);
+  assert.deepEqual(await cdp.evaluate(retained), Array(9).fill(true), 'Reorder keeps the focused native summary and scroll.');
+  assert.equal(await cdp.evaluate(`document.querySelector('tbody').lastChild.dataset.executionId`), 'root-run');
+  assert.equal(await cdp.evaluate('JSON.stringify(frozen) === frozenJSON'), true);
+  // Adopt mutable nested objects, then alter every recognized nested branch without setState.
+  await cdp.evaluate(`{ dashboard.setState(captured);
+    const child = captured.executions[1]; child.target.node.workspace = 'unadopted'; child.target.node.object = 'unadopted';
+    child.target.port = 'unadopted'; child.definition.ref.workspace = 'unadopted'; child.definition.ref.object = 'unadopted';
+    child.definition.revision = 'unadopted'; child.parent.execution.workspace = 'unadopted'; child.parent.execution.object = 'unadopted';
+    child.parent.edge = 'unadopted'; child.parent.iteration = 99; child.command_id = 'unadopted'; child.error_code = 'unadopted'; }`);
+  await search('failed');
+  assert.deepEqual(await detailPairs('child-run'), newDetails);
+  for (const [name, away, back] of [
+    ['Execution status','Queued','Finished'], ['Exact execution status','succeeded','failed'],
+    ['Exact dispatch observation','Unknown','observed'],
+  ]) {
+    await click('button');
+    await selectOption(name, away);
+    assert.ok(!(await visibleIds()).includes('child-run'));
+    await selectOption(name, back);
+    assert.ok((await visibleIds()).includes('child-run'));
+    assert.equal(await cdp.evaluate('savedDetails.open'), true);
+  }
+  await click('button');
+  await search('no-match'); assert.deepEqual(await visibleIds(), []);
+  await search('child-run'); assert.deepEqual(await visibleIds(), ['child-run']);
+  assert.equal(await cdp.evaluate('savedDetails.open'), true);
+  await click('button');
+  // A duplicate replacement must not partially adopt evidence or rebuild controls.
+  await click('[data-execution-id="child-run"] summary'); // close, then reopen with keyboard
+  await key('Enter', 13);
+  assert.equal(await cdp.evaluate(`(() => {
+    try { dashboard.setState({executions:[{id:'child-run',command_id:'poison'},{id:'child-run'}]}); return false; }
+    catch (error) { return error instanceof TypeError; }
+  })()`), true);
+  assert.deepEqual(await detailPairs('child-run'), newDetails);
+  assert.deepEqual(await cdp.evaluate(`[savedDetails === savedRow.querySelector('details'),savedDetails.open,
+    document.activeElement === savedSummary]`), [true,true,true]);
+  await selectOption('Execution status','Finished');
+  await selectOption('Exact execution status','failed');
+  await selectOption('Exact dispatch observation','observed');
+  await search('child-run');
+  assert.deepEqual(await visibleIds(), ['child-run']);
+  assert.equal(await cdp.evaluate(`document.querySelector('[role=status]').textContent`), 'Showing 1 of 38 executions');
+  await cdp.evaluate('dashboard.setState(captured)');
+  assert.deepEqual((await detailPairs('child-run')).slice(7), [
+    ['Parent workspace','unadopted'], ['Parent execution','unadopted'], ['Parent edge','unadopted'],
+    ['Parent iteration','99'], ['Execution error code','unadopted'],
+  ]);
+  await cdp.evaluate('dashboard.setState({executions:[]})');
+  assert.equal(await cdp.evaluate('savedDetails.isConnected'), false);
+  await cdp.evaluate('dashboard.setState(frozen)');
+  assert.deepEqual(await visibleIds(), ['child-run']);
+  assert.deepEqual(await cdp.evaluate(`[
+    savedDetails === document.querySelector('[data-execution-id="child-run"] details'),
+    document.querySelector('[data-execution-id="child-run"] details').open,
+  ]`), [false,false], 'Removal discards disclosure state even when the ID later returns.');
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+});
+
+test('keeps disclosures mount-local and disposed retained DOM inert while native toggling still works', async () => {
+  await cdp.evaluate(`dashboard.setState(${JSON.stringify(capturedSnapshot)});
+    window.firstRoot = document.querySelector('.plaina-dashboard');
+    window.otherContainer = document.createElement('div'); document.querySelector('main').append(otherContainer);
+    window.other = makeDashboard(otherContainer, ${JSON.stringify(capturedSnapshot)});`);
+  await clickElement(`firstRoot.querySelector('[data-execution-id="root-run"] summary')`);
+  assert.deepEqual(await cdp.evaluate(`[firstRoot.querySelector('details').open,otherContainer.querySelector('details').open,timers.size]`), [true,false,2]);
+  await clickElement(`otherContainer.querySelector('[data-execution-id="child-run"] summary')`);
+  await cdp.evaluate(`window.oldDetails = firstRoot.querySelector('details');
+    window.oldText = firstRoot.textContent; dashboard.destroy();
+    oldDetails.querySelector('summary').click(); // Native default activation also works detached.
+    dashboard.setState({executions:[]});`);
+  assert.deepEqual(await cdp.evaluate('[oldDetails.open,firstRoot.isConnected,timers.size]'), [false,false,1]);
+  await cdp.evaluate(`document.querySelector('main').prepend(firstRoot);`);
+  await clickElement('oldDetails.querySelector("summary")');
+  assert.equal(await cdp.evaluate('oldDetails.open'), true);
+  assert.equal(await cdp.evaluate(`otherContainer.querySelector('[data-execution-id="child-run"] details').open`), true);
+  await cdp.evaluate('other.destroy(); window.callsAfterDestroy = clockCalls; clock = 999000;');
+  // Cross a real elapsed interval after both owners were destroyed.
+  await delay(1100);
+  await selectOption('Execution status','Finished','firstRoot');
+  await selectOption('Exact execution status','failed','firstRoot');
+  await selectOption('Exact dispatch observation','observed','firstRoot');
+  await search('retained input'); await click('button');
+  await clickElement('oldDetails.querySelector("summary")');
+  await key('Enter',13);
+  assert.deepEqual(await cdp.evaluate(`[
+    timers.size,clockCalls === callsAfterDestroy,firstRoot.textContent === oldText,
+    firstRoot.querySelector('input').value,oldDetails.open,
+  ]`), [0,true,true,'retained input',true]);
+  assert.deepEqual(await cdp.evaluate('effects'), []);
+});
 
 // Authored independently of the filter: execution outcome and receipt deliberately disagree
 // with dispatch, and searchable text contains observations belonging to other rows.
@@ -895,7 +1148,7 @@ test('renders hostile identity, status, receipt, dispatch and usage strings lite
     status:${JSON.stringify(hostile)},receipt:{disposition:${JSON.stringify(hostile)}},
     dispatch:${JSON.stringify(hostile)},usage:{[${JSON.stringify(hostile)}]:7}}]})`);
   assert.deepEqual(await cdp.evaluate(`[
-    ...Array.from(document.querySelector('tbody tr').cells, cell => cell.textContent),
+    ...Array.from(document.querySelector('tbody tr').cells, ${cellText}),
     document.querySelectorAll('main img, main script').length, window.injected === undefined,
   ]`), [hostile,hostile,hostile,hostile,'Unknown',`${hostile}: 7`,0,true]);
   await search('<img');

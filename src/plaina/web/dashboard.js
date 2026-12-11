@@ -22,6 +22,38 @@ function normalizeDispatch(value) {
   return typeof value === 'string' && value.trim() ? value.trim().toLowerCase() : 'unknown';
 }
 
+function record(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
+
+function capturedDetails(execution) {
+  const target = record(execution.target);
+  const node = record(target.node);
+  const definition = record(execution.definition);
+  const ref = record(definition.ref);
+  const parent = record(execution.parent);
+  const parentExecution = record(parent.execution);
+  const root = execution.parent === null;
+  const parentValue = value => root ? 'Root execution' : observation(value);
+  // Adopt only recognized scalar evidence, never references to caller-owned data.
+  return [
+    ['Command ID', observation(execution.command_id)],
+    ['Target workspace', observation(node.workspace)],
+    ['Target node', observation(node.object)],
+    ['Action port', observation(target.port)],
+    ['Definition workspace', observation(ref.workspace)],
+    ['Definition ID', observation(ref.object)],
+    ['Definition revision', observation(definition.revision)],
+    ['Parent workspace', parentValue(parentExecution.workspace)],
+    ['Parent execution', parentValue(parentExecution.object)],
+    ['Parent edge', parentValue(parent.edge)],
+    ['Parent iteration', root ? 'Root execution'
+      : Number.isInteger(parent.iteration) && parent.iteration >= 0 ? String(parent.iteration) : 'Unknown'],
+    ['Execution error code', typeof execution.error_code === 'string' && execution.error_code.length > 0
+      ? execution.error_code : 'No error code recorded'],
+  ];
+}
+
 function snapshot(state) {
   if (!state || !Array.isArray(state.executions)) {
     throw new TypeError('Dashboard state must contain an executions array.');
@@ -39,6 +71,7 @@ function snapshot(state) {
       ? receipt.disposition : undefined;
     return {
       id: execution.id,
+      details: capturedDetails(execution),
       label: typeof execution.label === 'string' ? execution.label : execution.id,
       status, exactStatus: normalizeStatus(status), group: group(status),
       localReceipt: receipt === null ? 'No receipt recorded' : observation(disposition),
@@ -184,6 +217,7 @@ export function mountDashboard({ container, state, now = Date.now }) {
     const retained = new Set();
     const top = scroll.scrollTop;
     const left = scroll.scrollLeft;
+    const focused = document.activeElement;
     let shown = 0;
     let cursor = body.firstChild;
     for (const execution of executions) {
@@ -197,18 +231,29 @@ export function mountDashboard({ container, state, now = Date.now }) {
         const id = element('small');
         const identity = element('th');
         identity.scope = 'row';
-        identity.append(label, id);
+        const details = element('details');
+        const fields = element('ul');
+        const values = execution.details.map(([title]) => {
+          const field = element('li');
+          const value = element('span');
+          field.append(element('strong', title), document.createTextNode(': '), value);
+          fields.append(field);
+          return value;
+        });
+        details.append(element('summary', 'Execution details'), fields);
+        identity.append(label, id, details);
         const status = element('td');
         const localReceipt = element('td');
         const dispatch = element('td');
         const elapsed = element('td');
         const usage = element('td');
         node.append(identity, status, localReceipt, dispatch, elapsed, usage);
-        row = { node, label, id, status, localReceipt, dispatch, elapsed, usage };
+        row = { node, label, id, values, status, localReceipt, dispatch, elapsed, usage };
         rows.set(execution.id, row);
       }
       row.label.textContent = execution.label;
       row.id.textContent = execution.label === execution.id ? '' : execution.id;
+      execution.details.forEach(([, value], index) => { row.values[index].textContent = value; });
       row.status.textContent = execution.status;
       row.localReceipt.textContent = execution.localReceipt;
       row.dispatch.textContent = execution.dispatch;
@@ -236,6 +281,10 @@ export function mountDashboard({ container, state, now = Date.now }) {
     if (result.textContent !== message) result.textContent = message;
     empty.hidden = shown > 0;
     empty.textContent = executions.length ? 'No executions match the filters.' : 'No executions yet.';
+    // Moving a retained row can blur its summary in browsers using insertBefore.
+    if (body.contains(focused) && !focused.closest('[hidden]') && document.activeElement !== focused) {
+      focused.focus({ preventScroll: true });
+    }
     scroll.scrollTop = top;
     scroll.scrollLeft = left;
   }

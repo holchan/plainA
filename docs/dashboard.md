@@ -34,8 +34,8 @@ stylesheet from the packaged `plaina/web` assets using your own static host:
 `mountDashboard({container, state, now?})` returns `{setState(state), destroy()}`.
 `container` is a DOM element. `state.executions` is an array of JSON objects with
 unique, nonempty string `id` values. `label` is optional and defaults to `id`.
-Missing/blank `status` is displayed as `Unknown`. Additional execution fields are
-ignored. There are no callbacks or submission controls for this read-only view.
+Missing/blank `status` is displayed as `Unknown`. Only the fields documented below
+are recognized. There are no callbacks or submission controls for this read-only view.
 
 The component copies displayed fields without modifying or freezing caller data.
 Mutations to a supplied object become visible only after `setState`. Invalid
@@ -43,6 +43,57 @@ arrays or IDs raise `TypeError`; a rejected refresh leaves the prior snapshot
 visible. Each mount appends and owns its section, listeners and elapsed-time
 interval. Existing container children are preserved. `destroy()` removes those
 resources; repeated destruction and later `setState` calls do nothing.
+
+## Captured execution details
+
+Open **Execution details** in a row's Execution cell with a pointer, or focus its
+native summary with Tab and press Enter. The six table columns remain unchanged.
+Each captured field appears as a labeled list item inside the disclosure,
+separate from the dashboard's summary counts:
+
+| Label | Supplied field |
+| --- | --- |
+| Command ID | `command_id` |
+| Target workspace | `target.node.workspace` |
+| Target node | `target.node.object` |
+| Action port | `target.port` |
+| Definition workspace | `definition.ref.workspace` |
+| Definition ID | `definition.ref.object` |
+| Definition revision | `definition.revision` |
+| Parent workspace | `parent.execution.workspace` |
+| Parent execution | `parent.execution.object` |
+| Parent edge | `parent.edge` |
+| Parent iteration | `parent.iteration` |
+| Execution error code | top-level `error_code` |
+
+Nonempty strings display literally, including whitespace, case and HTML-looking
+text. Empty, missing or malformed string fields display **Unknown**. Nested
+containers must be objects, not arrays or scalars; unavailable members remain
+**Unknown** independently. Parent iteration accepts a built-in nonnegative integer
+number, including zero; strings, booleans, negative and noninteger numbers display
+**Unknown**. An explicitly supplied `parent: null` displays **Root execution**
+for all four parent fields. A missing or malformed parent displays **Unknown**;
+the view never infers a root from absent evidence.
+
+An absent, null, empty or malformed top-level `error_code` displays
+**No error code recorded**, which makes no success claim. `receipt.error_code`,
+arbitrary error objects/messages/stacks, inputs, outputs and closures do not supply
+these details. Labels, status, local receipts and dispatch remain independent
+observations. References are displayed without following them or looking up
+current names, topology or definition contents.
+
+All recognized nested evidence is detached when the snapshot is adopted, even
+while details are closed. Later caller mutation is invisible until a successful
+`setState`. Disclosures start collapsed and retain their native open state locally
+to each mount by execution ID across refresh, reorder and filtering away and back.
+Refresh updates evidence in place, retaining the details/summary DOM and focus.
+Removing an ID discards its open state; reintroducing it starts collapsed.
+Rejected replacements leave the accepted disclosures and controls usable.
+
+Opening details is read-only presentation. It does not fetch, save, submit, run,
+retry or reconcile anything. Native toggling of retained DOM after `destroy()`
+cannot reactivate the disposed mount. Captured summaries do not establish provider
+completion, canonical readback or current runtime state.
 
 ## Telemetry semantics
 
@@ -115,6 +166,7 @@ four predicates.
 For example, exact `failed` excludes succeeded and interrupted executions even
 when their labels or IDs contain `failed`. Receipts and dispatch observations do
 not participate in either status predicate or search.
+Captured detail fields also do not participate in substring search.
 
 Exact execution status defaults to **All execution statuses**, which adds no
 restriction. Its options are the distinct observed execution statuses, trimmed
@@ -173,7 +225,9 @@ without falling back to checkout files. The suite creates an ephemeral loopback
 static host and an isolated headless browser profile (under `C:/tmp` on Windows),
 uses real mouse/keyboard events and checks rendering, filtering, missing metrics,
 receipt/dispatch distinctions, clock updates, refresh stability, state ownership,
-hostile strings and cleanup.
+captured identities/errors, native disclosure input, hostile strings and cleanup.
+Test diagnostics identify Node/Chromium versions, asset paths and served JS/CSS
+SHA-256 hashes.
 Missing prerequisites fail visibly; no browser scenarios are silently skipped.
 The standalone browser suite supplies synthetic snapshots. The
 [telemetry checks](telemetry.md#verification) also deliver canonical snapshots
