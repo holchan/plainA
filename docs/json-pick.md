@@ -1,0 +1,152 @@
+# Select an exact object field set
+
+`plaina.json_pick` builds a bounded request or report object from supplied literal
+field names. It preserves the selected values, including nested contents, without
+changing the original object.
+
+```python
+from plaina.json_pick import pick_fields
+
+value = {"prompt": "Review notes", "private": "omit",
+         "options": {"temperature": -0.0}, "ready": False}
+assert pick_fields(value, ["options", "prompt"]) == {
+    "options": {"temperature": -0.0}, "prompt": "Review notes"}
+assert pick_fields(value, []) == {}
+```
+
+## Literal names and bounds
+
+`pick_fields(value, keys)` requires a built-in object (`dict`) and a built-in
+list of at most 1024 unique built-in strict-Unicode strings. Each name selects
+one existing top-level field. Empty names, dots, slashes, `__proto__` and numeric
+strings are ordinary literal names. `"a.b"` selects that exact key;
+it does not traverse `{"a":{"b":...}}`. Names are not normalized or renamed.
+Present null is selectable; missing fields never become null. A missing or
+duplicate name, including one after otherwise valid names, fails the whole
+selection with `invalid_selection`. No partial object is returned.
+
+The direct helper preserves supplied key order. Runtime may canonicalize object
+order; callers must not rely on Runtime object ordering. Scalar types and values
+survive, including false, integer zero, floating `1.0` and negative floating zero.
+Nested values are detached from the original and from each other when aliased.
+Reference-shaped JSON remains opaque data; nothing is dereferenced or published.
+
+Before selection, the complete combined `{"input": value, "keys": keys}` is
+validated and detached using public `Limits(max_bytes=65536, max_depth=16,
+max_values=16384)`. Every unselected field must be valid, even for `keys=[]`.
+The complete result envelope `{"kind":"json","value": selected_object}` is
+validated under the same limits. UTF-8 bytes, wrapper fields, container levels
+and value occurrences (including object keys) count. Bounds are inclusive; one
+over fails. Runtime's existing observation/execution budgets also apply unchanged.
+
+Failures are fixed payload-free `ApiError` records with message
+`Literal JSON field selection rejected the request` and empty `refs`/`evidence`:
+
+| Code | Meaning |
+| --- | --- |
+| `invalid_command` | Wrong operand shapes/types, subclasses, unsupported JSON, cycles or nonfinite numbers |
+| `invalid_utf8` | Invalid Unicode, including any unselected field or key |
+| `size_limit` | Key count, combined bytes/depth/value occurrences, integer conversion or tagged result excess |
+| `invalid_selection` | Duplicate or missing requested field |
+
+An empty selection yields `{}` only after complete request validation. There
+are no defaults, implicit enumeration, nested traversal or original-field removal.
+
+## Capture and compose an ordinary node
+
+Retain the actual installed module source through `file.create` (UTF-8) and
+`source.capture`. Construct the ordinary Code record from the capture reference,
+the source's SHA256 and the installed host's non-null
+`describe()['artifact_sha256']`. `pick_definition(code)` detaches Code and selects
+`execute_pick`; constructing it performs no Runtime work. Publish the definition
+using `definition.put`, then place and wire it through `graph.edit`.
+See [Runtime](runtime.md), [files](files.md) and [node library](node-library.md).
+
+Pick declares these ports:
+
+| Port | Direction/mode | Value |
+| --- | --- | --- |
+| `input` | Required one value input | `{"kind":"json","value": object}` |
+| `keys` | Required one value input | `{"kind":"json","value": ["options","prompt"]}` |
+| `value` | One value output | `{"kind":"json","value": selected_object}` |
+| `run` | One action input | Null schema |
+
+All three value ports use the existing generic tagged-JSON schema with unrestricted
+payload schema; object/list shapes are checked when consumed. Existing Decode
+JSON and Select connect under unchanged schema equality. The retained leaf
+`execute_pick(context, inputs)` receives ordinary Observations
+`{"value": envelope, "sources": [...]}` and returns `{"value": result_envelope}`.
+The definition is pure with `effects=[]`, empty defaults and empty state.
+
+Compose editable Text containing this exact document into Decode JSON, then Pick:
+
+```json
+{"prompt":"Review notes","private":"omit","options":{"temperature":-0.0},"ready":false}
+```
+
+Supply Pick's `keys` from an ordinary state-bearing generic JSON producer with
+state `{"keys":["options","prompt"]}` and tagged JSON output. Connect Pick's
+`value` to Select with path `["prompt"]` and, independently, to Encode JSON.
+Select yields tagged JSON `"Review notes"`. Encode JSON yields text:
+
+```json
+{"options":{"temperature":-0.0},"prompt":"Review notes"}
+```
+
+This creates an explicit request shape: only the supplied fields enter the
+request object, and selected nested options remain complete. The supplied list
+can change at runtime; an authored Object/Merge arrangement is not required.
+
+Construction, publication, placement, wiring, state edits and repeated `evaluate`
+previews create no occurrences and activate no connected consumers. A value wire
+to a sink makes its value available; only an explicit sink action sends it.
+
+## Retain, read, reopen and correct
+
+Submit `execution.submit` to Pick's `run` with a fresh command ID, its current
+`expected_definition` revision, `inputs: {}` and `parent: null`. Inspect the
+receipt's execution reference: successful work records `status: "succeeded"`,
+the exact output and consumed `input`/`keys` Observations with ordered state and
+definition provenance. Definitions retain their actual code-source captures.
+Only the deliberately submitted occurrence runs; attached consumers remain idle.
+Read the saved output with:
+
+```python
+{"kind": "execution_output", "execution": execution_ref, "port": "value"}
+```
+
+Edit the Text or key producer using public `state.compare_set` with the instance,
+its current `expected_revision`, and the complete replacement state. For example,
+`{"keys":["ready","prompt"]}` selects a different field set. A fresh preview
+and a fresh explicit command consume the new state. Original outputs and consumed
+evidence remain unchanged through actual workspace close/reopen. Saved reads and
+replay of the original accepted command do no transformation evaluation and
+produce no new occurrence or sink effect. Reusing its command ID with different
+arguments fails `command_conflict`.
+
+Missing inputs and wrong tags are rejected before admission. Admissible tagged
+payloads with wrong object/list shapes, duplicate/missing keys or transformation
+budget excess are accepted as work, then recorded `failed` with null outputs and
+their consumed evidence. Runtime's stricter admission limits can reject earlier.
+Correct the producer state or submitted values and use a **fresh command ID**;
+the failed evidence survives correction and reopen. Source-digest and installed
+artifact mismatches remain Runtime refusals.
+
+## Verification
+
+`tests/test_json_pick.py` uses literal independent expected objects, scalar type
+and sign oracles, real FileStore captures, independently read complete SQLite
+preimages, retained code/state revisions, close/reopen and a connected filesystem
+sink. Its session fixture builds a wheel in a task-owned temporary copy, installs
+only into an isolated target, probes through `PYTHONPATH`, requires artifact
+identity and compares installed module bytes to checkout candidate bytes.
+
+Build/install the candidate into a dedicated temporary target as described in
+[development](development.md); set `PYTHONPATH` to that installed target. The
+suite refuses source-tree imports. Run from the checkout:
+
+```powershell
+python -B -m pytest tests/test_json_pick.py tests/test_node_library.py tests/test_serialization.py tests/test_definitions.py -q -p no:cacheprovider
+```
+
+Existing consumers and shared Python dependencies need no changes.
