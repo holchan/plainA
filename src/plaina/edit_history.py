@@ -175,6 +175,20 @@ class EditHistory:
         if self._group_start is not _UNSET:
             raise EditHistoryError("group_active")
 
+    def reset(self, snapshot: object) -> JSONValue:
+        """Replace the current presentation and discard all undo/redo entries.
+
+        Hosts call this only after separately accepting or loading a document.
+        It changes local edit history only; it does not save or execute anything.
+        """
+        self._require_not_grouped()
+        accepted = _detach(snapshot)
+        result = _detach(accepted)
+        self._current = accepted
+        self._edits = []
+        self._cursor = 0
+        return result
+
     def _establish_before(self, before: JSONValue) -> None:
         if self._current is _UNSET:
             self._current = before
