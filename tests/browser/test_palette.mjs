@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { after, before, beforeEach, test } from 'node:test';
+import { after, afterEach, before, beforeEach, test } from 'node:test';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { access, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -99,7 +99,7 @@ async function executable() {
   throw new Error('Headless browser prerequisite missing. Set PLAINA_BROWSER to a Chromium executable.');
 }
 
-before(async () => {
+before(async t => {
   const source = await readFile(join(assets, 'palette.js'));
   const css = await readFile(join(assets, 'palette.css'));
   await mkdir(scratchRoot, { recursive: true });
@@ -147,6 +147,8 @@ before(async () => {
   cdp = new CDP(socket);
   await cdp.call('Page.enable');
   await cdp.call('Runtime.enable');
+  const version = await cdp.call('Browser.getVersion');
+  t.diagnostic(`Node ${process.version}; ${version.product}; actual assets: ${assets}`);
   await cdp.call('Emulation.setDeviceMetricsOverride', {
     width: 1000, height: 1000, deviceScaleFactor: 1, mobile: false,
   });
@@ -218,7 +220,9 @@ beforeEach(async () => {
     'Palette fixture failed to load.');
   await cdp.evaluate(`(async () => {
     const { mountPalette } = await import('/palette.js');
-    window.host = { calls: [], otherCalls: [] };
+    window.host = { calls: [], otherCalls: [], fetches: [] };
+    const fetch = window.fetch;
+    window.fetch = (...args) => { host.fetches.push(String(args[0])); return fetch(...args); };
     window.definitions = [
       {id:'compose', title:'Compose message', ports:[
         {id:'subject', label:'Subject', direction:'in'},
@@ -256,6 +260,10 @@ beforeEach(async () => {
       onSelect: definition => host.otherCalls.push(definition),
     });
   })()`);
+});
+
+afterEach(async () => {
+  assert.deepEqual(await cdp.evaluate('host.fetches'), [], 'Palette interactions never fetch catalogue or workspace data');
 });
 
 async function position(selector) {
@@ -813,6 +821,367 @@ test('setState adopts a new catalogue and query atomically without selecting sta
   ]`), ['true',true,1]);
 });
 
+test('same-query refresh retains a nonfirst ID through insertion, reordering and replacement with current object identity', async () => {
+  await type('#one input', ' tExT ');
+  await key('ArrowDown');
+  await key('ArrowDown');
+  assert.equal(await activeTitle(), 'Transform text');
+  await cdp.evaluate(`window.savedInput=document.querySelector('#one input'); savedInput.setSelectionRange(3,3)`);
+  await key('Home', 8);
+  await cdp.evaluate(`window.replacement=deepFreeze({id:'transform',title:'Reformat document',ports:[
+      {id:'payload',label:'Text payload',direction:'in'},
+      {id:'report',label:'Report',direction:'out'},
+    ],implementation:{revision:2}});
+    window.refresh=deepFreeze({definitions:[
+      ...Array.from({length:24},(_,i)=>({id:'prefix-'+i,title:'Text prefix '+i,ports:[]})),
+      definitions[3],definitions[1],replacement,
+      ...Array.from({length:20},(_,i)=>({id:'suffix-'+i,title:'Text suffix '+i,ports:[]})),
+    ],query:' tExT '});
+    window.refreshBytes=JSON.stringify(refresh);
+    window.refreshOptions=Object.freeze({preserveNavigation:true});
+    view.setState(refresh,refreshOptions)`);
+  assert.equal(await activeTitle(), 'Reformat document', 'Refresh must retain the chosen ID with its latest title');
+  assert.deepEqual(await cdp.evaluate(`(() => {
+    const input=document.querySelector('#one input'),list=document.querySelector('#one [role="listbox"]');
+    const active=document.getElementById(input.getAttribute('aria-activedescendant'));
+    const bounds=active.getBoundingClientRect(),viewport=list.getBoundingClientRect();
+    return {sameInput:input===savedInput,focused:document.activeElement===input,
+      query:input.value,selection:[input.selectionStart,input.selectionEnd,input.selectionDirection],
+      activeId:active.id===list.id+'-option-26',title:active.querySelector('span').textContent,
+      ports:active.querySelector('.plaina-palette-ports').textContent,
+      selected:[...list.querySelectorAll('[aria-selected="true"]')].map(x=>x.dataset.paletteIndex),
+      scrolled:list.scrollTop>0,
+      visible:bounds.top>=viewport.top&&bounds.bottom<=viewport.bottom,calls:host.calls.length};
+  })()`), {
+    sameInput:true,focused:true,query:' tExT ',selection:[0,3,'backward'],
+    activeId:true,title:'Reformat document',ports:'Input: Text payloadOutput: Report',
+    selected:['26'],scrolled:true,visible:true,calls:0,
+  });
+  const scrollTop = await cdp.evaluate(`document.querySelector('#one [role="listbox"]').scrollTop`);
+  await cdp.evaluate('view.setState(refresh,refreshOptions)');
+  assert.equal(await cdp.evaluate(`document.querySelector('#one [role="listbox"]').scrollTop`), scrollTop,
+    'An already visible retained option must not move the list');
+  await cdp.evaluate(`view.setState({definitions:[{id:'ahead',title:'Text ahead',ports:[]},replacement,
+    ...refresh.definitions.filter(x=>x.id!=='transform')],query:' tExT '},{preserveNavigation:true})`);
+  assert.deepEqual(await cdp.evaluate(`(() => {
+    const list=document.querySelector('#one [role="listbox"]');
+    const active=document.getElementById(savedInput.getAttribute('aria-activedescendant'));
+    const bounds=active.getBoundingClientRect(),viewport=list.getBoundingClientRect();
+    return {index:active.dataset.paletteIndex,title:active.querySelector('span').textContent,
+      visible:bounds.top>=viewport.top&&bounds.bottom<=viewport.bottom,
+      scrollDecreased:list.scrollTop<${scrollTop},pageScroll:window.scrollY};
+  })()`), {index:'1',title:'Reformat document',visible:true,scrollDecreased:true,pageScroll:0});
+  await key('Enter');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(x=>x.id),original:host.calls[0]===replacement,
+    frozen:JSON.stringify(refresh)===refreshBytes&&JSON.stringify(definitions)===definitionBytes,
+    options:refreshOptions.preserveNavigation})`), {ids:['transform'],original:true,frozen:true,options:true});
+});
+
+test('repeated preserving refreshes keep the viewport stable inside an oversized active option', async t => {
+  await cdp.evaluate(`window.oversized=deepFreeze({id:'text-channels',title:'Text channels',ports:
+    Array.from({length:60},(_,i)=>({id:'channel-'+i,
+      label:'Text channel '+i+' with a detailed description of the accepted content',direction:'in'}))});
+    window.tallState=deepFreeze({definitions:[
+      ...Array.from({length:5},(_,i)=>({id:'before-'+i,title:'Text before '+i,ports:[]})),
+      oversized,
+      ...Array.from({length:6},(_,i)=>({id:'after-'+i,title:'Text after '+i,ports:[]})),
+    ],query:'text'});
+    view.setState(tallState)`);
+  await type('#one input', 'text');
+  for (let i=0;i<6;i++) await key('ArrowDown');
+  assert.equal(await activeTitle(), 'Text channels');
+  const geometry = () => cdp.evaluate(`(() => {
+    const input=document.querySelector('#one input'),list=document.querySelector('#one [role="listbox"]');
+    const active=document.getElementById(input.getAttribute('aria-activedescendant'));
+    const bounds=active.getBoundingClientRect(),top=list.getBoundingClientRect().top+list.clientTop;
+    return {scroll:list.scrollTop,optionHeight:bounds.height,listHeight:list.clientHeight,
+      top:bounds.top-top,bottom:bounds.bottom-top-list.clientHeight,
+      index:active.dataset.paletteIndex,title:active.querySelector('span').textContent,
+      selected:active.getAttribute('aria-selected'),focused:document.activeElement===input,
+      pageScroll:window.scrollY,calls:host.calls.length};
+  })()`);
+  const navigated = await geometry();
+  assert.ok(navigated.optionHeight>navigated.listHeight+100, 'The actual option must exceed the scrollport');
+  const point = await position('#one [role="listbox"]');
+  await cdp.call('Input.dispatchMouseEvent', {type:'mouseMoved',...point});
+  await cdp.call('Input.dispatchMouseEvent', {type:'mouseWheel',...point,deltaX:0,deltaY:100});
+  await until(async () => (await geometry()).scroll>=navigated.scroll+100,
+    'Pointer wheel did not scroll inside the oversized option');
+  const before = await geometry();
+  assert.ok(before.top<0&&before.bottom>0, 'The viewport must start strictly inside the active option');
+  assert.equal(before.index, '5');
+  assert.equal(before.title, 'Text channels');
+  assert.equal(before.selected, 'true');
+  assert.equal(before.focused, true);
+  assert.equal(before.calls, 0);
+  t.diagnostic(`Oversized option/list heights: ${before.optionHeight}/${before.listHeight}; scrollTop: ${before.scroll}`);
+  for (let i=0;i<4;i++) {
+    await cdp.evaluate('view.setState(tallState,{preserveNavigation:true})');
+    assert.deepEqual(await geometry(), before, 'Identical refresh must preserve the intra-option viewport');
+  }
+  await key('Enter');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(x=>x.id),original:host.calls[0]===oversized})`),
+    {ids:['text-channels'],original:true});
+});
+
+test('pointer selection after preserving refresh returns the refreshed original object', async () => {
+  await type('#one input', 'text');
+  await key('ArrowDown');
+  await key('ArrowDown');
+  await cdp.evaluate(`window.current=deepFreeze({id:'transform',title:'Current text conversion',ports:[]});
+    view.setState({definitions:[definitions[3],definitions[1],current],query:'text'},{preserveNavigation:true})`);
+  assert.equal(await activeTitle(), 'Current text conversion');
+  assert.equal(await cdp.evaluate('host.calls.length'), 0);
+  await click('#one [aria-selected="true"] > span');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(x=>x.id),original:host.calls[0]===current,
+    focused:document.activeElement===document.querySelector('#one input')})`),
+    {ids:['transform'],original:true,focused:true});
+});
+
+test('preserving refresh clears vanished or filtered choices and never resurrects them', async () => {
+  for (const [definitionsExpression, message] of [
+    ['[definitions[1],definitions[3]]', ''],
+    [`[definitions[1],{id:'transform',title:'Numeric operation',ports:[{id:'n',label:'Number',direction:'in'}]}]`, ''],
+    ['[]', 'No node definitions are available.'],
+    [`[{id:'transform',title:'Numeric operation',ports:[]}]`, 'No nodes match your search.'],
+  ]) {
+    await cdp.evaluate(`view.setState({definitions,query:'text'})`);
+    await click('#one input');
+    await key('ArrowDown');
+    await key('ArrowDown');
+    assert.equal(await activeTitle(), 'Transform text');
+    await cdp.evaluate(`view.setState({definitions:${definitionsExpression},query:'text'},{preserveNavigation:true})`);
+    assert.deepEqual(await cdp.evaluate(`({
+      active:document.querySelector('#one input').getAttribute('aria-activedescendant'),
+      selected:document.querySelectorAll('#one [aria-selected="true"]').length,
+      status:document.querySelector('#one [role="status"]').textContent,calls:host.calls.length,
+    })`), {active:null,selected:0,status:message,calls:0});
+    await cdp.evaluate(`view.setState({definitions,query:'text'},{preserveNavigation:true})`);
+    assert.equal(await activeTitle(), undefined, 'Reappearance must not restore a lost choice');
+    await key('ArrowDown');
+    assert.equal(await activeTitle(), 'Read content', 'Ordinary navigation starts fresh after a lost choice');
+  }
+});
+
+test('changed query and default or false replacement reset navigation and dismissal', async () => {
+  for (const [query, options] of [
+    ['text', ''], ['text', ',{}'], ['text', ',{preserveNavigation:false}'],
+    [' text ', ',{preserveNavigation:true}'], ['TEXT', ',{preserveNavigation:true}'],
+  ]) {
+    for (const dismissed of [false, true]) {
+      await type('#one input', 'text');
+      await key('ArrowDown');
+      await key('ArrowDown');
+      assert.equal(await activeTitle(), 'Transform text');
+      if (dismissed) await key('Escape');
+      await cdp.evaluate(`view.setState({definitions,query:${JSON.stringify(query)}}${options})`);
+      assert.deepEqual(await cdp.evaluate(`({
+        query:document.querySelector('#one input').value,
+        active:document.querySelector('#one input').getAttribute('aria-activedescendant'),
+        expanded:document.querySelector('#one input').getAttribute('aria-expanded'),
+        hidden:document.querySelector('#one [role="listbox"]').hidden,calls:host.calls.length,
+      })`), {query,active:null,expanded:'true',hidden:false,calls:0});
+    }
+  }
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate('host.calls.map(x=>x.id)'), ['source'], 'Reset retains the existing first-match Enter behavior');
+});
+
+test('same-query refresh preserves dismissal, external focus and mount isolation until explicit typing or navigation', async () => {
+  await type('#one input', 'text');
+  await key('End');
+  await key('Escape');
+  await cdp.evaluate(`window.savedInput=document.querySelector('#one input'); savedInput.setSelectionRange(1,3,'backward')`);
+  await type('#two input', 'asset');
+  await key('ArrowDown');
+  const otherBefore = await cdp.evaluate(`document.querySelector('#two').innerHTML`);
+  await cdp.evaluate(`view.setState({definitions:[definitions[3],definitions[2]],query:'text'},{preserveNavigation:true})`);
+  assert.deepEqual(await cdp.evaluate(`({
+    sameInput:document.querySelector('#one input')===savedInput,
+    focused:document.activeElement===document.querySelector('#two input'),
+    selection:[savedInput.selectionStart,savedInput.selectionEnd,savedInput.selectionDirection],
+    active:savedInput.getAttribute('aria-activedescendant'),expanded:savedInput.getAttribute('aria-expanded'),
+    hidden:document.querySelector('#one [role="listbox"]').hidden,calls:host.calls.length,
+  })`), {sameInput:true,focused:true,selection:[1,3,'backward'],active:null,expanded:'false',hidden:true,calls:0});
+  assert.equal(await cdp.evaluate(`document.querySelector('#two').innerHTML`), otherBefore);
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate('host.otherCalls.map(x=>x.id)'), ['asset-store']);
+  await click('#one input');
+  await key('Enter');
+  assert.equal(await cdp.evaluate('host.calls.length'), 0);
+  await key('ArrowDown');
+  assert.equal(await activeTitle(), 'Write result');
+  await key('Escape');
+  await cdp.evaluate(`view.setState({definitions,query:'text'},{preserveNavigation:true})`);
+  await type('#one input', 'subject');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate('host.calls.map(x=>x.id)'), ['compose']);
+});
+
+test('open preserving refresh never steals external focus or scrolls an already visible list', async () => {
+  await type('#one input', 'text');
+  await key('End');
+  await click('#two input');
+  await cdp.evaluate(`view.setState({definitions:[definitions[2],definitions[3],definitions[1]],query:'text'},
+    {preserveNavigation:true})`);
+  assert.equal(await activeTitle(), 'Write result');
+  assert.equal(await cdp.evaluate(`document.activeElement===document.querySelector('#two input')`), true);
+  assert.equal(await cdp.evaluate('host.calls.length'), 0);
+});
+
+test('preserving refresh keeps composition guard across open and dismissed views before real unflagged keys', async t => {
+  t.diagnostic('Composition lifecycle is injected; navigation and Enter after refresh are real unflagged CDP keys, not native OS IME evidence.');
+  for (const dismissed of [false, true]) {
+    await type('#one input', 'text');
+    await key('ArrowDown');
+    await key('ArrowDown');
+    if (dismissed) await key('Escape');
+    await composition('compositionstart');
+    await cdp.evaluate(`window.current=deepFreeze({id:'transform',title:'Updated text operation',ports:[]});
+      view.setState({definitions:[definitions[3],definitions[1],current],query:'text'},{preserveNavigation:true})`);
+    assert.equal(await activeTitle(), dismissed ? undefined : 'Updated text operation');
+    await assertCompositionKeys();
+    await composition('compositionend');
+    if (dismissed) await key('End');
+    await key('Enter');
+    await key('Enter');
+    assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(x=>x.id),latest:host.calls.at(-1)===current})`),
+      {ids:dismissed ? ['transform','transform'] : ['transform'],latest:true});
+  }
+});
+
+test('preserving refresh respects host cancellation, modifiers, held Enter, forms and destroyed listeners', async () => {
+  await encloseInForm();
+  await type('#one input', 'text');
+  await key('ArrowDown');
+  await key('ArrowDown');
+  await cdp.evaluate(`view.setState({definitions:[definitions[3],definitions[2],definitions[1]],query:'text'},
+    {preserveNavigation:true});
+    host.cancelKey=event=>event.preventDefault(); form.addEventListener('keydown',host.cancelKey,true)`);
+  const before = await paletteState();
+  for (const value of ['Home','End','ArrowDown','Escape','Enter']) {
+    await key(value);
+    assert.deepEqual(await paletteState(), before);
+  }
+  await cdp.evaluate(`form.removeEventListener('keydown',host.cancelKey,true)`);
+  for (const modifier of [1,2,4,8,15]) {
+    for (const value of ['Home','End','ArrowDown','Enter']) {
+      await key(value,modifier);
+      assert.deepEqual(await paletteState(), before);
+    }
+  }
+  await cdp.call('Input.dispatchKeyEvent', {type:'keyDown',key:'Enter',code:'Enter',
+    windowsVirtualKeyCode:13,text:'\r',autoRepeat:true});
+  await cdp.call('Input.dispatchKeyEvent', {type:'keyUp',key:'Enter'});
+  assert.deepEqual(await paletteState(), before);
+  assert.equal(await cdp.evaluate('host.submits'), 0);
+  await key('Enter');
+  await cdp.evaluate(`view.setState({definitions,query:'text'},{preserveNavigation:true})`);
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate('[host.calls.map(x=>x.id),host.submits]'), [['transform'],0]);
+  await key('ArrowDown');
+  await cdp.evaluate(`window.retainedInput=document.querySelector('#one input');
+    window.retainedOption=document.querySelector('#one [role="option"]');
+    view.destroy(); document.querySelector('#one').append(retainedInput); retainedInput.focus()`);
+  await observePaletteKeys();
+  await key('ArrowDown');
+  await key('Enter');
+  await cdp.evaluate('retainedOption.click()');
+  assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(x=>x.id),keys:host.keys.map(x=>({key:x.key,prevented:x.prevented}))})`),
+    {ids:['transform'],keys:[{key:'ArrowDown',prevented:false},{key:'Enter',prevented:false}]});
+});
+
+test('invalid refresh options or state preserve exact usable navigation and allow a corrected frozen refresh', async () => {
+  await type('#one input', 'text');
+  await key('ArrowDown');
+  await key('ArrowDown');
+  await cdp.evaluate(`window.savedInput=document.querySelector('#one input');
+    window.savedOption=document.querySelector('#one [aria-selected="true"]'); savedInput.setSelectionRange(1,3,'backward');
+    window.corrected=deepFreeze({definitions:[definitions[3],definitions[2],definitions[1]],query:'text'});
+    window.correctedBytes=JSON.stringify(corrected)`);
+  const readView = () => cdp.evaluate(`({html:document.querySelector('#one').innerHTML,query:savedInput.value,
+    selection:[savedInput.selectionStart,savedInput.selectionEnd,savedInput.selectionDirection],
+    scroll:document.querySelector('#one [role="listbox"]').scrollTop,focused:document.activeElement===savedInput,
+    input:savedInput===document.querySelector('#one input'),option:savedOption===document.querySelector('#one [aria-selected="true"]'),
+    calls:host.calls.length})`);
+  const before = await readView();
+  for (const options of ['null','true','[]',"'true'",'new Date()',
+    '{preserveNavigation:1}','{preserveNavigation:undefined}','{preserveNavigation:null}',
+    '{preserveNavigation:true,unknown:false}',"{[Symbol('unknown')]:true}",
+    'Object.create({preserveNavigation:true})']) {
+    assert.equal(await cdp.evaluate(`(() => {try {view.setState(corrected,${options});}
+      catch(error){return error instanceof TypeError;} return false;})()`), true, options);
+    assert.deepEqual(await readView(), before, options);
+  }
+  for (const state of ['null',"{definitions,query:12}",
+    "{definitions:[definitions[3],definitions[3]],query:'changed'}",
+    "{definitions:[definitions[3],{id:'bad',title:'Bad',ports:[{id:'x',label:'X',direction:'sideways'}]}],query:'changed'}"]) {
+    assert.equal(await cdp.evaluate(`(() => {try {view.setState(${state},{preserveNavigation:true});}
+      catch(error){return error instanceof TypeError;} return false;})()`), true);
+    assert.deepEqual(await readView(), before);
+  }
+  await cdp.evaluate('view.setState(corrected,Object.freeze({preserveNavigation:true}))');
+  assert.equal(await activeTitle(), 'Transform text');
+  await key('Enter');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(x=>x.id),original:host.calls[0]===definitions[2],
+    unchanged:JSON.stringify(corrected)===correctedBytes&&JSON.stringify(definitions)===definitionBytes})`),
+    {ids:['transform'],original:true,unchanged:true});
+});
+
+for (const field of ['definitions', 'ports']) {
+  test(`sparse ${field} slots are refused atomically and leave accepted selection usable`, async () => {
+    const sparseArrays = field === 'definitions'
+      ? ['Array(1)', '[definitions[1],,]']
+      : ['Array(1)', "[{id:'source',label:'Text source',direction:'in'},,]"];
+    for (const sparse of sparseArrays) {
+      for (const options of ['', ',{preserveNavigation:true}', ',{preserveNavigation:false}']) {
+        await cdp.evaluate(`host.calls=[]; view.setState({definitions,query:''})`);
+        await type('#one input', 'text');
+        await key('ArrowDown');
+        await key('ArrowDown');
+        assert.equal(await activeTitle(), 'Transform text');
+        await cdp.evaluate(`window.savedInput=document.querySelector('#one input');
+          window.savedOption=document.querySelector('#one [aria-selected="true"]');
+          savedInput.setSelectionRange(1,3,'backward');
+          window.rejected=deepFreeze({definitions:${field === 'definitions' ? sparse :
+            `[{id:'broken',title:'Text from rejected refresh',ports:${sparse}}]`},query:'text'});
+          window.rejectedBytes=JSON.stringify(rejected)`);
+        const readView = () => cdp.evaluate(`({html:document.querySelector('#one').innerHTML,
+          query:savedInput.value,selection:[savedInput.selectionStart,savedInput.selectionEnd,savedInput.selectionDirection],
+          focused:document.activeElement===savedInput,input:savedInput===document.querySelector('#one input'),
+          option:savedOption===document.querySelector('#one [aria-selected="true"]'),
+          scroll:document.querySelector('#one [role="listbox"]').scrollTop,calls:host.calls.length})`);
+        const before = await readView();
+        assert.equal(await cdp.evaluate(`(() => {
+          try {view.setState(rejected${options});} catch(error) {return error instanceof TypeError;}
+          return false;
+        })()`), true, `Reject ${field}: ${sparse}, options: ${options || 'omitted'}`);
+        assert.deepEqual(await readView(), before, 'Refusal must retain the exact option, view, focus and selection');
+        await key('Enter');
+        await key('Enter');
+        assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(x=>x.id),original:host.calls[0]===definitions[2],
+          unchanged:JSON.stringify(rejected)===rejectedBytes&&JSON.stringify(definitions)===definitionBytes})`),
+          {ids:['transform'],original:true,unchanged:true}, 'A refused definition must never become selectable');
+
+        await key('ArrowDown');
+        await key('ArrowDown');
+        await cdp.evaluate(`window.correctedDefinition=deepFreeze({id:'transform',title:'Revised text operation',ports:[]});
+          view.setState(deepFreeze({definitions:[definitions[1],correctedDefinition],query:'text'}),
+            Object.freeze({preserveNavigation:true}))`);
+        assert.equal(await activeTitle(), 'Revised text operation');
+        await key('Enter');
+        await key('Enter');
+        assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(x=>x.id),latest:host.calls[1]===correctedDefinition})`),
+          {ids:['transform','transform'],latest:true}, 'A corrected refresh must remain usable after refusal');
+      }
+    }
+  });
+}
+
 test('Enter inside a host form never submits while searching, empty, dismissed or selecting', async () => {
   await encloseInForm();
   await type('#one input', 'no matching node');
@@ -860,7 +1229,9 @@ test('invalid mounts and malformed updates fail without disturbing the caller or
       {container,state:originalState,onSelect:null},
       {container,state:{definitions,query:12},onSelect:()=>{}},
       {container,state:{definitions:[definitions[0],definitions[0]],query:''},onSelect:()=>{}},
+      {container,state:{definitions:Array(1),query:''},onSelect:()=>{}},
+      {container,state:{definitions:[{id:'bad',title:'Bad',ports:Array(1)}],query:''},onSelect:()=>{}},
     ].map(options=>{try{mountPalette(options);return false;}catch(error){return error instanceof TypeError;}});
     return {errors,unchanged:before===container.innerHTML,calls:host.calls.length};
-  })()`), { errors:[true,true,true,true], unchanged:true, calls:0 });
+  })()`), { errors:[true,true,true,true,true,true], unchanged:true, calls:0 });
 });

@@ -61,17 +61,56 @@ selection use the latest accepted state. Other mounts and explicit pointer
 selection remain independent of the keyboard composition guard.
 
 Pass a new `{ definitions, query }` state object to `setState(state)` to replace
-the displayed definitions and reset navigation. Search edits belong to the
-mounted view; they do not mutate the supplied state or emit a host callback.
+the displayed definitions, clear the active choice and reopen matching results.
+`setState(state, { preserveNavigation: false })` has the same reset behavior.
+Search edits belong to the mounted view; they do not mutate the supplied state
+or emit a host callback.
+
+For a catalogue refresh, opt in with:
+
+```js
+palette.setState({ definitions: refreshedDefinitions, query: currentQuery }, {
+  preserveNavigation: true,
+});
+```
+
+Preservation applies only when the supplied query exactly equals the view's
+current query, including case and whitespace. Search matching still ignores
+outer whitespace; the input retains it verbatim. Hosts must supply that current
+query explicitly; the palette does not maintain a separate query registry.
+An unchanged query preserves open/dismissed state and retains the active matching
+definition by its accepted `id`, even when definitions are inserted, reordered,
+renamed or replaced with new objects. Titles and ports are rendered from the
+newly accepted state. If that ID disappears or no longer matches the query, the
+active choice is cleared, with no replacement automatically highlighted. A later
+reappearance does not restore it. Ordinary navigation can choose again; explicit
+Enter with no active choice keeps the existing first-match behavior. A changed
+query uses the default navigation reset even with preservation enabled.
+
+A preserving refresh never selects or focuses a control. It keeps the search
+input, caret/selection and list scroll position, revealing a retained active
+option within the list only if its current geometry requires it. Dismissed
+results stay dismissed until ordinary explicit typing or navigation. If an
+active option is taller than the list and already spans its viewport, refresh
+keeps the visible portion rather than moving between the option's edges. The
+composition lifecycle guard survives either kind of update. After refresh,
+explicit selection returns the **latest accepted original definition object**
+for that result, rather than the earlier object with the same ID.
+
 `destroy()` removes this view and its listeners without clearing other content in
 the container or affecting another palette. Both lifecycle operations belong to
 the returned `{ setState, destroy }` handle. A destroyed palette rejects later
 `setState` calls.
 
-Mounting or updating with malformed state throws a `TypeError` before changing
-the DOM. Invalid updates preserve the last valid view. Selection callback errors
-are not converted into successful results or retried; host error handling and
-any subsequent view updates belong in the callback.
+The optional second argument must be a plain object containing only the optional
+boolean `preserveNavigation`; other fields, arrays, null and nonboolean values
+are rejected. Mounting with malformed state or updating with malformed state or
+options throws a `TypeError` before adopting any changes. Definitions and ports
+must be dense arrays: missing slots are invalid, even after valid entries.
+Invalid updates preserve the exact last valid view, navigation, focus and input
+selection so a corrected update can be accepted. Selection callback errors are not converted into
+successful results or retried; host error handling and any subsequent view
+updates belong in the callback.
 
 The component makes no network requests, model calls or execution requests. The
 host owns node instances, placement, persistence and any execution after a
@@ -86,7 +125,17 @@ The suite starts an ephemeral loopback asset server and a headless Chromium
 profile, drives search and keyboard input through CDP, checks independent
 instances, literal hostile labels, native modified text selection, host-cancelled
 keys and enclosing-form submission counts, and removes its profile under `C:/tmp`
-on Windows. Set `PLAINA_BROWSER` to choose a Chromium executable or
+on Windows. Refresh checks cover replacement-object identity, literal refreshed
+titles/ports, active-option geometry, selection/caret retention, dismissal,
+invalid-update refusal (including sparse definitions and ports) and isolation.
+Refusal checks retain the exact accepted option and verify that later Enter returns
+only its original definition before a corrected refresh is accepted. An oversized
+option check uses real keyboard navigation and pointer-wheel scrolling, then
+verifies repeated unchanged refreshes
+keep the same visible portion. Every scenario checks for zero page fetch
+calls; the fixture also rejects unexpected asset-server requests. The host callback
+records selection only and exposes no save/run operations. Set `PLAINA_BROWSER`
+to choose a Chromium executable or
 `PLAINA_TEST_TMPDIR` to choose a scratch directory. Missing browser prerequisites
 fail the run.
 
