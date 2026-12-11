@@ -466,9 +466,14 @@ replacing real reads or validation. Event synchronization forces a writer commit
 between revision and item reads in WAL mode. Native read denial and lock contention,
 complete row/sentinel comparisons and detached-result edits check visible errors,
 no effects and explicit read recovery.
-State-query tests create interleaved states through public mutations and compare
-literal page membership and complete committed SQL records, including exact
-rationals and retry evidence. They observe delegated real SQL/decoding over
+State-query tests create a closed interleaved seed through public mutations, then
+use SQLite backup to give each case its own temporary queue. Complete meta/item
+comparisons check each backup before use; mutations never target the shared seed.
+This avoids repeating durable setup for every selector while retaining real
+transactions, validation and per-test isolation. Tests compare literal page
+membership and complete committed SQL records, including exact rationals and
+retry evidence. Read-only selector matrices reuse a handle and check the complete
+store/effect preimage after every selection. They observe delegated real SQL/decoding over
 substantial unrelated bodies, synchronize a writer commit after the revision
 read, and verify detached pages, unchanged meta/items/effect preimages, native
 read failures, reopen discovery and a separate host-evidenced reconciliation.

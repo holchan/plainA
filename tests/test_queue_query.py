@@ -55,10 +55,10 @@ def reject(code, operation):
     return caught.value
 
 
-@pytest.fixture
-def interleaved(tmp_path):
-    path = tmp_path / "queue.sqlite3"
-    path.with_suffix(".effect").write_bytes(b"independent external effect sentinel")
+@pytest.fixture(scope="module")
+def interleaved_seed(tmp_path_factory):
+    """Commit the public state transitions once; tests receive private backups."""
+    path = tmp_path_factory.mktemp("interleaved-seed") / "queue.sqlite3"
     with DurableQueue(path) as queue:
         queue.enqueue([
             Record(identity, {"parts": [index, {"text": "caf\u00e9"}]},
@@ -83,7 +83,21 @@ def interleaved(tmp_path):
     return path
 
 
-@pytest.mark.parametrize("selection,identities,total", [
+@pytest.fixture
+def interleaved(tmp_path, interleaved_seed):
+    # Preserve real persistence and per-test isolation without repeating eight
+    # durable mutations for every read-only selector case. The seed is closed
+    # before backup, and no test receives its path as the queue under test.
+    path = tmp_path / "queue.sqlite3"
+    with closing(sqlite3.connect(interleaved_seed)) as source:
+        with closing(sqlite3.connect(path)) as target:
+            source.backup(target)
+    assert stored_rows(path) == stored_rows(interleaved_seed)
+    path.with_suffix(".effect").write_bytes(b"independent external effect sentinel")
+    return path
+
+
+PAGE_CASES = [
     ({}, ["a", "b", "c", "d", "e", "f", "g", "h"], 8),
     ({"limit": 8}, ["a", "b", "c", "d", "e", "f", "g", "h"], 8),
     ({"state": None, "limit": 100}, ["a", "b", "c", "d", "e", "f", "g", "h"], 8),
@@ -104,43 +118,47 @@ def interleaved(tmp_path):
     ({"state": "completed"}, ["e"], 1),
     ({"state": "leased"}, ["f"], 1),
     ({"state": "cancelled"}, ["g"], 1),
-])
-def test_pages_match_literal_membership_and_complete_committed_records(
-        interleaved, selection, identities, total):
+]
+
+
+def test_pages_match_literal_membership_and_complete_committed_records(interleaved):
     path = interleaved
     before = preimage(path)
-    expected = tuple(sql_item(path, identity) for identity in identities)
     assert before[0][0][0][1] == 8  # Independently committed revision.
     with DurableQueue(path) as queue:
-        page = queue.query(**selection)
-        assert page == QueuePage(8, expected, total, selection.get("offset", 0),
-                                 selection.get("limit", 50))
-        assert type(page.items) is tuple
-        assert [item["id"] for item in page.items] == identities
-        # Snapshot is a compatibility check only; membership and contents above
-        # come from literal IDs and the independent SQL oracle.
-        snapshot = queue.snapshot()
-        for item in page.items:
-            assert item == snapshot.items[item["sequence"]]
+        for selection, identities, total in PAGE_CASES:
+            expected = tuple(sql_item(path, identity) for identity in identities)
+            page = queue.query(**selection)
+            assert page == QueuePage(8, expected, total, selection.get("offset", 0),
+                                     selection.get("limit", 50)), selection
+            assert type(page.items) is tuple
+            assert [item["id"] for item in page.items] == identities, selection
+            # Snapshot checks compatibility only; the oracle uses literal IDs
+            # and independently decoded committed SQL records.
+            snapshot = queue.snapshot()
+            for item in page.items:
+                assert item == snapshot.items[item["sequence"]], selection
+            assert preimage(path) == before, selection
     assert preimage(path) == before
 
 
-@pytest.mark.parametrize("state", [None, "queued", "leased", "completed", "failed",
-                                   "unknown", "cancelled"])
-def test_empty_store_or_absent_state_is_a_real_empty_page(tmp_path, state):
+def test_empty_store_or_absent_state_is_a_real_empty_page(tmp_path):
     path = tmp_path / "empty.sqlite3"
     path.with_suffix(".effect").write_bytes(b"unchanged")
+    states = [None, "queued", "leased", "completed", "failed", "unknown", "cancelled"]
     with DurableQueue(path) as queue:
         before = preimage(path)
-        assert queue.query(state=state) == QueuePage(0, (), 0, 0, 50)
-        assert queue.query(state=state, offset=10**200, limit=100) == QueuePage(
-            0, (), 0, 10**200, 100)
-        assert preimage(path) == before
+        for state in states:
+            assert queue.query(state=state) == QueuePage(0, (), 0, 0, 50), state
+            assert queue.query(state=state, offset=10**200, limit=100) == QueuePage(
+                0, (), 0, 10**200, 100), state
+            assert preimage(path) == before, state
         queue.enqueue([Record("only-queued", {})], expected_revision=0)
         before = preimage(path)
-        if state not in (None, "queued"):
-            assert queue.query(state=state) == QueuePage(1, (), 0, 0, 50)
-        assert preimage(path) == before
+        for state in states:
+            expected = (sql_item(path, "only-queued"),) if state in (None, "queued") else ()
+            assert queue.query(state=state) == QueuePage(1, expected, len(expected), 0, 50), state
+            assert preimage(path) == before, state
 
 
 def test_page_is_frozen_but_nested_payload_attempts_and_reconciliation_are_detached(interleaved):
@@ -180,7 +198,7 @@ class IntegerSubclass(int):
     pass
 
 
-@pytest.mark.parametrize("selection", [
+INVALID_SELECTIONS = [
     {"state": value} for value in [False, True, 0, 1, "", "pending", "Queued",
         "queued,failed", "queued' OR 1=1 --", ["queued"], {"queued"}, {"state": "queued"},
         StringSubclass("queued"), b"queued", object()]
@@ -190,19 +208,22 @@ class IntegerSubclass(int):
 ] + [
     {"limit": value} for value in [0, -1, 101, True, False, 1.0, Fraction(1), None, "1", [],
                                     IntegerSubclass(1), 10**200]
-])
-def test_invalid_selection_is_payload_free_and_precedes_transaction(
-        interleaved, monkeypatch, selection):
+]
+
+
+def test_invalid_selection_is_payload_free_and_precedes_transaction(interleaved, monkeypatch):
     path = interleaved
     before = preimage(path)
     with DurableQueue(path) as queue:
-        with monkeypatch.context() as patch:
-            def forbidden_transaction(*args, **kwargs):
-                pytest.fail("invalid selection touched transaction access")
-            patch.setattr(queue, "_transaction", forbidden_transaction)
-            reject("invalid_selection", lambda: queue.query(**selection))
-        assert preimage(path) == before
-        assert queue.query(state="unknown").items == (sql_item(path, "c"),)
+        for selection in INVALID_SELECTIONS:
+            with monkeypatch.context() as patch:
+                def forbidden_transaction(*args, **kwargs):
+                    pytest.fail("invalid selection touched transaction access")
+                patch.setattr(queue, "_transaction", forbidden_transaction)
+                reject("invalid_selection", lambda: queue.query(**selection))
+            assert preimage(path) == before, selection
+            assert queue.query(state="unknown").items == (sql_item(path, "c"),), selection
+            assert preimage(path) == before, selection
     assert preimage(path) == before
 
 
