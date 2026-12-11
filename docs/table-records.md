@@ -1,4 +1,4 @@
-# Named records from a supplied table
+# Named records and ordered string tables
 
 `plaina.table_records.records_from_table(rows)` turns an already decoded string
 table into JSON objects. The first row supplies exact field names:
@@ -171,3 +171,93 @@ spreadsheet formula policy.
 real installed FileStore/SQLite lifecycle. Run against an isolated installed wheel
 as described in [development](development.md), alongside `test_csv_nodes.py`,
 `test_node_library.py`, `test_serialization.py` and `test_definitions.py`.
+
+## Export selected record fields
+
+`table_from_records(records, columns)` supplies the reverse direction with an
+explicit selection. For records `[{"name":"Ada","note":"x,y","extra":false},
+{"name":"Lin","note":"say \"hi\"","extra":null}]` and columns `["note","name"]`,
+the exact result is `[["note","name"],["x,y","Ada"],["say \"hi\"","Lin"]]`.
+The header equals the supplied columns; data rows retain source record order and
+that exact column order. Column names are literal, including empty names, dots,
+slashes, `__proto__`, and distinct Unicode spellings. Columns are never inferred.
+Every selected field must exist and contain a built-in string. No stringification,
+padding, CSV parsing or mutation occurs. Omitted fields may contain any valid
+built-in JSON value, but their entire contents and all later records are validated
+before success. There is no partial table on failure.
+
+Empty records still yield the supplied header: `([], ["name"])` yields
+`[["name"]]`, and `([], [])` yields `[[]]`. Two records with no selected columns
+yield `[[],[],[]]`. Column syntax, strict Unicode and uniqueness are checked even
+without records. Duplicate column names, missing selected fields and selected
+nontext values use payload-free `invalid_selection` errors. Malformed built-in
+types/subclasses, cycles and nonfinite JSON use `invalid_command`; invalid Unicode
+uses `invalid_utf8`; resource and decimal number conversion excess use `size_limit`.
+The existing forward Records contract and declaration are unchanged.
+
+`table_definition(code)` declares the ordinary pure `execute_table` leaf with
+empty object state, no defaults, `effects=[]`, and a one/null-schema `run` action.
+Required single-value inputs `input` (records) and `columns` (selection), and output
+`value` all use the generic tagged JSON schema above, matching Decode JSON and
+CSV Encode. The retained ABI receives two Observations, each containing a tagged
+Value and ordered `sources`, and returns `{"value":{"kind":"json","value":rows}}`.
+The Code and declaration are detached; publication verifies their real capture,
+digest and installed artifact. Constructing a declaration sends no work.
+
+Inclusive bounds are 1,023 records, 1,024 unique columns and 16,384 output cells
+**including the header**. The complete combined request
+`{"records":records,"columns":columns}` and complete tagged JSON output each pass
+public `Limits(max_bytes=65536,max_depth=16,max_values=32768)`. Omitted fields,
+keys, wrappers, compact JSON punctuation, escaping and UTF-8 bytes all count.
+These budgets apply together: bytes may bind before row, column, cell or value
+counts. Runtime command, Observation and cumulative retention budgets also apply
+unchanged; an admissible local helper value need not fit every Runtime command.
+
+### Retain an export without publishing it
+
+Use the capture/publish helpers in the installed example above to publish
+`plaina.table_records.table_definition`, `plaina.csv_encode.csv_encode_definition`,
+Text, Decode JSON and Encode Text (`node_definition(code, "encode_text")`). Capture
+the actual installed modules with FileStore, using the non-null Runtime artifact
+identity and each source digest. Publish with `definition.put`, then place/wire
+ordinary instances with revision-checked `graph.edit`:
+
+```text
+Text (record JSON) -> Decode JSON -> Table.input
+Text (column JSON) -> Decode JSON -> Table.columns
+Table.value -> CSV Encode.input -> Encode Text.input
+```
+
+Give CSV Encode `delimiter={"kind":"text","value":","}` for CSV or `"\t"` for
+TSV. In the literal example, CSV preview is the actual text
+`note,name<CRLF>"x,y",Ada<CRLF>"say ""hi""",Lin<CRLF>`; Encode Text produces its
+literal UTF-8 byte array as tagged JSON. Embedded CRLF, NUL and astral characters
+remain actual cell contents. Previewing Table, CSV or UTF-8, editing producers,
+publishing, placing and wiring create zero execution occurrences or sink effects.
+
+Submit a separate `execution.submit` targeting **Table.run** with its expected
+definition revision, a fresh ID and no explicit inputs when both ports are wired.
+Inspect `status="succeeded"`; an accepted receipt alone does not establish a
+transformation result. Read `execution_output` for `value` to retain the exact
+header/data table and ordered consumed Observations with their actual producer
+state, definition and source revisions. CSV/UTF-8 consumers and source/value-wired
+sinks remain inactive. File publication is a separately requested effect.
+
+Change either Text producer with revision-checked `state.compare_set`. Fresh
+previews and a fresh explicit command use the changed record/column order. Close
+and reopen the real workspace: original output and consumed evidence remain
+exact, and saved reads or original accepted-command replay evaluate neither the
+transform nor upstream nodes and add no occurrences or sink writes. Reusing an
+ID with changed arguments is `command_conflict`.
+
+Missing or wrongly tagged inputs are refused before admission as described above.
+Admissible JSON with missing/duplicate selected names, selected nontext fields,
+wrong record shape or excessive leaf output is instead accepted then recorded
+failed with null outputs and a sanitized error. Correct the producer, preview,
+and deliberately submit with a fresh ID; retain the old failure evidence.
+
+`tests/test_table_output.py` covers this installed record -> table -> CSV/TSV ->
+UTF-8 workflow with literal rows/bytes, real captures, complete SQLite readback,
+revision edits, reopen/replay and correction. Run it with `test_table_records.py`,
+`test_csv_encode.py`, `test_serialization.py` and `test_definitions.py` against an
+isolated installed candidate as described in [development](development.md).
