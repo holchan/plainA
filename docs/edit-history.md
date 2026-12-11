@@ -43,6 +43,31 @@ history, since `current` returns `None` in both cases. A successful undo or redo
 can also return JSON null: check `can_undo` or `can_redo` before navigating when
 null snapshots are possible.
 
+## Resetting after a separately accepted load
+
+When a host has separately loaded or accepted another presentation, it can
+reuse this history object by explicitly calling `history.reset(snapshot)`. The
+required snapshot must be a complete strict-JSON value. Reset validates and
+detaches it under the same per-snapshot byte, depth and value limits before
+changing history. On success it clears every undo and redo entry, installs the
+accepted snapshot as current, and returns another detached copy. It preserves
+`max_edits` and `max_history_bytes`. Resetting to the current value is still an
+explicit baseline change and clears both branches.
+
+`history.reset(None)` establishes JSON null as the current snapshot, so
+`has_current` is true even though `current` and the returned copy are both
+`None`. Mutating the caller's input, the returned value, a later `current`
+result, or an older detached `Edit` result cannot change the stored baseline.
+Invalid Unicode, cycles, unsupported values, non-finite numbers and snapshots
+over the existing limits raise `EditHistoryError` without changing the current
+snapshot, entries, counts, byte total or redo branch.
+
+Reset is rejected with `group_active` while a gesture is open. The host must
+explicitly end or cancel that group before resetting; a refusal leaves its
+preview and group intact. Reset and navigation only change local presentation
+history. They do not save, execute, invoke a callback, or reconcile external
+effects, and they do not roll back execution.
+
 Snapshots may be any strict JSON value. This module does not enforce a graph
 schema, calculate node deletions or repair connections. The caller supplies
 complete before/after snapshots, including removed nodes and their incident
@@ -176,7 +201,7 @@ no snapshot contents in its message:
 | `history_byte_limit` | Reduce the proposed transition/label, or create a new history with a larger budget. A refused group is cleared; restore the displayed preview from `current` before starting another. |
 | `invalid_label` | Supply null or a valid Unicode string within 256 UTF-8 bytes. |
 | `missing_initial` | Supply an initial snapshot before starting a group. |
-| `group_active` | Finish or cancel the active group before navigating or starting another. |
+| `group_active` | Finish or cancel the active group before navigating, starting another, or resetting. |
 | `no_group` | Begin a group before updating, ending or cancelling it. |
 | `unsupported_type`, `unsupported_key`, `non_finite_number`, `invalid_unicode`, `cyclic_value` | Supply plain JSON values with valid strings and string keys. |
 | `byte_limit`, `depth_limit`, `value_limit`, `number_limit` | Reduce the snapshot or integer size. |
@@ -188,14 +213,15 @@ start and clears the group, while retaining committed entries and the redo branc
 ## Ownership and limits
 
 The history is in memory and has no persistence, thread safety or multi-writer
-coordination. One editor owns it and serializes calls. Construct a new history
-when replacing its document or accepting an unrelated external graph revision.
-The host owns saving the graph, applying returned snapshots, and reporting any
-failure to apply one. Changing the history cursor and applying a snapshot to an
-external store are separate operations. There is no automatic browser wiring,
-autosave, runtime command dispatch or transactional workspace rollback here.
-The host must not map undo/redo to execution rollback or imply that an external
-side effect was undone.
+coordination. One editor owns it and serializes calls. The host chooses when a
+separately accepted load or unrelated external graph revision establishes a new
+baseline, then explicitly calls `reset`; loading alone does not reset this
+object. The host owns saving the graph, applying returned snapshots, and
+reporting any failure to apply one. Changing the history cursor or baseline and
+applying a snapshot to an external store are separate operations. There is no
+automatic browser wiring, autosave, runtime command dispatch or transactional
+workspace rollback here. The host must not map undo/redo to execution rollback
+or imply that an external side effect was undone.
 
 From the checkout, with the project importable in the active Python environment,
 run `python -m pytest tests/test_edit_history.py tests/test_serialization.py -q`.

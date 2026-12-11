@@ -170,6 +170,95 @@ def test_json_null_is_a_valid_snapshot_distinct_from_empty_history():
     assert null_state.current is None
 
 
+def test_reset_replaces_document_and_detaches_old_and_new_results():
+    document_a = {"document": "A", "nodes": [{"id": "a", "x": 0}], "edges": []}
+    first_edit = {"document": "A", "nodes": [{"id": "a", "x": 1}], "edges": []}
+    second_edit = {"document": "A", "nodes": [{"id": "a", "x": 2}], "edges": []}
+    document_b = {"document": "B", "nodes": [{"id": "b", "x": 4}], "edges": []}
+    history = EditHistory(document_a, max_edits=7, max_history_bytes=4096)
+    assert history.record(document_a, first_edit, label="first A edit")
+    assert history.record(first_edit, second_edit, label="second A edit")
+    assert history.undo() == first_edit
+    old_current = history.current
+    old_edits = history.edits
+    assert (history.undo_count, history.redo_count) == (1, 1)
+
+    accepted = history.reset(document_b)
+    assert accepted == document_b
+    assert history.current == document_b
+    assert history.max_edits == 7 and history.max_history_bytes == 4096
+    assert history.has_current is True
+    assert history.edits == () and len(history) == 0
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (0, 0, 0)
+    assert history.can_undo is False and history.can_redo is False
+    assert history.undo() is None and history.redo() is None
+    assert old_current == first_edit
+    assert old_edits == (Edit(document_a, first_edit, "first A edit"),
+                         Edit(first_edit, second_edit, "second A edit"))
+
+    document_b["nodes"][0]["x"] = 40
+    accepted["nodes"].clear()
+    old_current["nodes"].clear()
+    old_edits[0].after["nodes"].clear()
+    assert history.current == {"document": "B", "nodes": [{"id": "b", "x": 4}], "edges": []}
+    assert history.edits == ()  # No edit from A is reachable after the reset.
+
+    changed_b = {"document": "B", "nodes": [{"id": "b", "x": 5}], "edges": []}
+    baseline_b = history.current
+    assert history.record(baseline_b, changed_b, label="edit B")
+    assert history.undo() == {"document": "B", "nodes": [{"id": "b", "x": 4}], "edges": []}
+    assert history.redo() == changed_b
+    assert [entry.label for entry in history.edits] == ["edit B"]
+
+
+def test_same_current_reset_clears_undo_and_redo_and_preserves_json_types():
+    current = {"name": "B", "nested": {"integer": 1, "float": 1.0, "boolean": True,
+                                         "zero": -0.0}}
+    history = EditHistory(current, max_edits=5, max_history_bytes=4096)
+    first_edit = {"name": "B", "nested": {"integer": 2, "float": 1.0, "boolean": True,
+                                             "zero": -0.0}}
+    second_edit = {"name": "B", "nested": {"integer": 3, "float": 1.0, "boolean": True,
+                                              "zero": -0.0}}
+    assert history.record(current, first_edit)
+    assert history.record(first_edit, second_edit)
+    assert history.undo() == first_edit
+    assert (history.undo_count, history.redo_count) == (1, 1)
+    # The accepted value has the same object contents with a different key order.
+    reordered_same = {"nested": {"zero": -0.0, "boolean": True, "float": 1.0, "integer": 2},
+                      "name": "B"}
+    returned = history.reset(reordered_same)
+    stored = history.current
+    assert list(stored) == ["nested", "name"]
+    assert list(stored["nested"]) == ["zero", "boolean", "float", "integer"]
+    assert type(stored["nested"]["integer"]) is int
+    assert type(stored["nested"]["float"]) is float
+    assert type(stored["nested"]["boolean"]) is bool
+    assert_zero(stored["nested"]["zero"], -1.0)
+    assert type(returned["nested"]["integer"]) is int
+    assert type(returned["nested"]["float"]) is float
+    assert returned["nested"]["boolean"] is True
+    assert_zero(returned["nested"]["zero"], -1.0)
+    assert history.has_current and history.edits == ()
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (0, 0, 0)
+    assert history.can_undo is False and history.can_redo is False
+    assert history.max_edits == 5 and history.max_history_bytes == 4096
+
+
+def test_reset_establishes_empty_history_and_json_null_as_current():
+    history = EditHistory()
+    reset_value = {"accepted": ["document"]}
+    assert history.reset(reset_value) == reset_value
+    assert history.has_current and history.current == reset_value
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (0, 0, 0)
+
+    null_result = history.reset(None)
+    assert null_result is None and history.current is None
+    assert history.has_current is True
+    assert history.edits == () and len(history) == 0
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (0, 0, 0)
+    assert history.can_undo is False and history.can_redo is False
+
+
 def test_json_boolean_and_number_are_distinct_snapshots():
     history = EditHistory({"value": True})
     assert history.record({"value": True}, {"value": 1}) is True
@@ -464,6 +553,69 @@ def test_active_group_rejects_navigation_and_nesting_without_losing_preview(oper
     assert history.current == {"x": 2}
     assert history.cancel_group() == {"x": 1}
     assert history.undo() == {"x": 0}
+
+
+def test_reset_requires_explicit_group_recovery_and_preserves_both_history_branches():
+    start = {"document": "A", "revision": 1}
+    preview = {"document": "A", "revision": 9}
+    accepted = {"document": "B", "revision": 0}
+    history = EditHistory({"document": "A", "revision": 0})
+    assert history.record({"document": "A", "revision": 0}, start, label="first")
+    assert history.record(start, {"document": "A", "revision": 2}, label="redo branch")
+    assert history.undo() == start
+    retained = history_preimage(history)
+
+    history.begin_group(label="active drag")
+    assert history.update_group(preview)
+    active_preview = history_preimage(history)
+    with pytest.raises(EditHistoryError, match="^group_active$") as rejected:
+        history.reset(accepted)
+    assert rejected.value.code == "group_active"
+    assert history_preimage(history) == active_preview
+    assert history.cancel_group() == start
+    assert history_preimage(history) == retained
+    assert history.redo() == {"document": "A", "revision": 2}
+    assert history.undo() == start
+
+    history.begin_group(label="preserved label")
+    assert history.update_group(preview)
+    with pytest.raises(EditHistoryError, match="^group_active$"):
+        history.reset(accepted)
+    assert history.end_group()
+    assert history.edits[-1] == Edit(start, preview, "preserved label")
+    assert history.undo() == start
+
+    assert history.reset(accepted) == accepted
+    assert history.current == accepted and history.edits == ()
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (0, 0, 0)
+
+
+def test_stale_edit_after_authoritative_change_requires_reset_before_new_record():
+    document_a = {"document": "A", "revision": 0}
+    local_a1 = {"document": "A", "revision": 1}
+    local_a2 = {"document": "A", "revision": 2}
+    authoritative_b = {"document": "B", "revision": 7}
+    history = EditHistory(document_a)
+    assert history.record(document_a, local_a1, label="A edit 1")
+    assert history.record(local_a1, local_a2, label="A edit 2")
+    assert history.undo() == local_a1
+    before_stale = history_preimage(history)
+
+    # The host has accepted B elsewhere, while this history still represents A.
+    with pytest.raises(EditHistoryError, match="^stale_before$") as rejected:
+        history.record(document_a, {"document": "A", "revision": 3}, label="stale A edit")
+    assert rejected.value.code == "stale_before"
+    assert history_preimage(history) == before_stale
+
+    assert history.reset(authoritative_b) == authoritative_b
+    assert history.current == authoritative_b
+    assert history.edits == ()
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (0, 0, 0)
+    next_b = {"document": "B", "revision": 8}
+    assert history.record(authoritative_b, next_b, label="B edit")
+    assert history.undo() == authoritative_b
+    assert history.redo() == next_b
+    assert history.edits == (Edit(authoritative_b, next_b, "B edit"),)
 
 
 @pytest.mark.parametrize("operation", ["update_group", "end_group", "cancel_group"])
@@ -854,6 +1006,72 @@ def test_invalid_snapshot_rejection_is_atomic_including_redo(value, code):
     assert history.redo() == {"x": 1}
 
 
+def test_invalid_resets_preserve_complete_history_and_accept_a_corrected_snapshot():
+    cyclic = []
+    cyclic.append(cyclic)
+    too_deep = None
+    for _ in range(65):
+        too_deep = [too_deep]
+
+    class CustomList(list):
+        pass
+
+    invalid = [
+        ({"bad": "\ud800"}, "invalid_unicode"),
+        (cyclic, "cyclic_value"),
+        ((1, 2), "unsupported_type"),
+        (CustomList([1]), "unsupported_type"),
+        ({1: "bad key"}, "unsupported_key"),
+        (float("inf"), "non_finite_number"),
+        ("x" * 1_048_575, "byte_limit"),
+        (too_deep, "depth_limit"),
+        ([None] * 100_000, "value_limit"),
+        (10 ** 5000, "number_limit"),
+    ]
+    history = EditHistory({"document": "A", "revision": 0})
+    assert history.record({"document": "A", "revision": 0}, {"document": "A", "revision": 1})
+    assert history.record({"document": "A", "revision": 1}, {"document": "A", "revision": 2})
+    assert history.undo() == {"document": "A", "revision": 1}
+    original = history_preimage(history)
+    for snapshot, code in invalid:
+        with pytest.raises(EditHistoryError, match=f"^{code}$") as rejected:
+            history.reset(snapshot)
+        assert rejected.value.code == code
+        assert history_preimage(history) == original
+
+    corrected = {"document": "B", "revision": 0}
+    assert history.reset(corrected) == corrected
+    assert history.current == corrected and history.edits == ()
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (0, 0, 0)
+
+
+def test_reset_snapshot_limits_are_inclusive_and_one_over_is_atomic():
+    history = EditHistory({"accepted": "previous"})
+
+    exact_bytes = "x" * 1_048_574  # The two JSON quotes bring the wire to 1 MiB.
+    assert history.reset(exact_bytes) == exact_bytes
+    preimage = history_preimage(history)
+    with pytest.raises(EditHistoryError, match="^byte_limit$"):
+        history.reset("x" * 1_048_575)
+    assert history_preimage(history) == preimage
+
+    exact_depth = None
+    for _ in range(64):
+        exact_depth = [exact_depth]
+    assert history.reset(exact_depth) == exact_depth
+    preimage = history_preimage(history)
+    with pytest.raises(EditHistoryError, match="^depth_limit$"):
+        history.reset([exact_depth])
+    assert history_preimage(history) == preimage
+
+    exact_values = [None] * 99_999  # Root plus children is 100,000 occurrences.
+    assert history.reset(exact_values) == exact_values
+    preimage = history_preimage(history)
+    with pytest.raises(EditHistoryError, match="^value_limit$"):
+        history.reset([None] * 100_000)
+    assert history_preimage(history) == preimage
+
+
 @pytest.mark.parametrize("label", [1, True, "x" * 257, "\N{GREEK CAPITAL LETTER OMEGA}" * 129, "\ud800"])
 def test_invalid_labels_do_not_mutate_history_and_abort_group_completion(label):
     history = EditHistory({"x": 0})
@@ -955,6 +1173,33 @@ def test_undo_and_redo_neither_repeat_a_process_nor_reverse_its_real_file_effect
     assert history.retained_bytes == payload_cost
     assert effect.read_text(encoding="utf-8") == "published\n"
 
+    effect_bytes = effect.read_bytes()
+    accepted = {"document": "separately loaded", "nodes": [], "edges": []}
+    returned = history.reset(accepted)
+    assert returned == accepted and history.current == accepted
+    assert history.edits == () and history.retained_bytes == 0
+    assert (history.undo_count, history.redo_count) == (0, 0)
+    assert effect.read_bytes() == effect_bytes
+
+    reset_preimage = history_preimage(history)
+    with pytest.raises(EditHistoryError, match="^invalid_unicode$"):
+        history.reset("\ud800")
+    assert history_preimage(history) == reset_preimage
+    assert effect.read_bytes() == effect_bytes
+
+    preview = {"document": "local preview"}
+    history.begin_group(label="local gesture")
+    assert history.update_group(preview)
+    preview_preimage = history_preimage(history)
+    with pytest.raises(EditHistoryError, match="^group_active$"):
+        history.reset({"document": "replacement"})
+    assert history_preimage(history) == preview_preimage
+    assert effect.read_bytes() == effect_bytes
+    assert history.cancel_group() == accepted
+    assert history.current == accepted and history.edits == ()
+    assert (history.undo_count, history.redo_count, history.retained_bytes) == (0, 0, 0)
+    assert effect.read_bytes() == effect_bytes
+
 
 def test_documented_examples_work_in_an_isolated_installed_wheel(installed_package):
     python, scratch, _, _ = installed_package
@@ -973,4 +1218,40 @@ def test_documented_examples_work_in_an_isolated_installed_wheel(installed_packa
     assert json.loads(output) == {
         "current": {"nodes": [{"id": "n1", "x": 240}], "edges": []},
         "undo": 3, "redo": 0,
+    }
+
+
+def test_reset_public_api_works_in_an_isolated_installed_wheel(installed_package):
+    python, scratch, _, _ = installed_package
+    output = run(str(python), "-I", "-c", """
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import plaina.edit_history as module
+from plaina.edit_history import EditHistory
+
+assert Path(module.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+assert importlib.util.find_spec('pytest') is None
+a = {"document": "A", "revision": 0}
+a1 = {"document": "A", "revision": 1}
+a2 = {"document": "A", "revision": 2}
+history = EditHistory(a, max_edits=4, max_history_bytes=2048)
+assert history.record(a, a1) and history.record(a1, a2)
+assert history.undo() == a1
+b = {"document": "B", "revision": 7}
+returned = history.reset(b)
+returned["revision"] = 99
+assert history.current == b
+assert (history.undo_count, history.redo_count, history.retained_bytes) == (0, 0, 0)
+b1 = {"document": "B", "revision": 8}
+assert history.record(history.current, b1)
+assert history.undo() == b
+assert history.redo() == b1
+print(json.dumps({"current": history.current, "undo": history.undo_count,
+                  "redo": history.redo_count, "entries": len(history.edits)}))
+""", cwd=scratch)
+    assert json.loads(output) == {
+        "current": {"document": "B", "revision": 8},
+        "undo": 1, "redo": 0, "entries": 1,
     }
