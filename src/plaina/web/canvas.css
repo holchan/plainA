@@ -16,7 +16,8 @@
 .plaina-canvas-toolbar button:disabled { opacity: .5; cursor: default; }
 .plaina-canvas-status { min-height: 18px; padding: 3px 10px; font-size: 12px; background: #fff; }
 .plaina-canvas-node { position: absolute; width: 180px; min-height: 82px; box-sizing: border-box; border: 1px solid #b8c1cf; border-radius: 7px; background: #fff; box-shadow: 0 2px 7px #1720331f; cursor: grab; user-select: none; }
-.plaina-canvas-node:focus-visible, .plaina-canvas-node.is-selected { border-color: #2563eb; box-shadow: 0 0 0 2px #2563eb55, 0 2px 7px #1720331f; }
+.plaina-canvas-node.is-selected { border-color: #2563eb; box-shadow: 0 0 0 2px #2563eb55, 0 2px 7px #1720331f; }
+.plaina-canvas-node:focus-visible { outline: 2px dashed #2563eb; outline-offset: 4px; }
 .plaina-canvas-node:active { cursor: grabbing; }
 .plaina-canvas-node-title { margin: 0; padding: 9px 12px 7px; border-bottom: 1px solid #e7eaf0; font-size: 14px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .plaina-canvas-ports { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; }

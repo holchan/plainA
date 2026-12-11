@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, afterEach, before, test } from 'node:test';
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { access, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -30,6 +31,7 @@ async function executable() {
 
 before(async () => {
   const source = await readFile(join(assets, 'canvas.js')); const css = await readFile(join(assets, 'canvas.css'));
+  console.log(`Canvas assets: ${resolve(assets)}; canvas.js sha256=${createHash('sha256').update(source).digest('hex')}; canvas.css sha256=${createHash('sha256').update(css).digest('hex')}`);
   server = createServer((request, response) => {
     const files = {'/canvas.js': [source, 'text/javascript'], '/canvas.css': [css, 'text/css']};
     if (files[request.url]) { response.writeHead(200, {'Content-Type': files[request.url][1]}); response.end(files[request.url][0]); }
@@ -41,9 +43,12 @@ before(async () => {
   server.listen(0, '127.0.0.1'); await once(server, 'listening'); origin = `http://127.0.0.1:${server.address().port}`;
   await mkdir(scratch, {recursive: true});
   profile = await mkdtemp(join(scratch, 'plaina-canvas-browser-'));
-  browser = spawn(await executable(), ['--headless=new', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { windowsHide: true, stdio: 'ignore' });
+  const browserPath = await executable();
+  console.log(`Browser: ${browserPath}; Node: ${process.version}`);
+  browser = spawn(browserPath, ['--headless=new', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { windowsHide: true, stdio: 'ignore' });
   browserExited = once(browser, 'exit');
   await waitFor(async () => { try { const port = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]; if (!/^\d+$/.test(port)) return false; const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json(); const socket = new WebSocket(pages.find(page => page.type === 'page').webSocketDebuggerUrl); await once(socket, 'open'); cdp = new CDP(socket); await cdp.call('Runtime.enable'); await cdp.call('Emulation.setDeviceMetricsOverride', {width: 1000, height: 800, deviceScaleFactor: 1, mobile: false}); return true; } catch { return false; } });
+  console.log(`Chromium: ${JSON.stringify(await cdp.call('Browser.getVersion'))}`);
 });
 
 afterEach(() => { assert.deepEqual(browserErrors.splice(0), [], 'No uncaught browser errors'); assert.deepEqual(unexpectedRequests.splice(0), [], 'No implicit requests'); });
@@ -206,6 +211,7 @@ test('injected composing, legacy 229 and AltGraph signals and real modifiers ref
     for (const command of ['Delete','Backspace','Escape','Enter',' ']) {
       // Shift, Control, Meta and Alt use real Chromium keyboard input.
       for (const modifiers of [8,2,4,1]) {
+        if (command === ' ' && selector.startsWith('article') && [2,4].includes(modifiers)) continue; // Command-Space now toggles cards.
         await key(command,command === ' ' ? 'Space' : command,{modifiers});
         await assertNoKeyEdit(before);
       }
@@ -215,7 +221,7 @@ test('injected composing, legacy 229 and AltGraph signals and real modifiers ref
         await assertNoKeyEdit(before);
       }
     }
-    assert.equal(await cdp.evaluate('keyEvents.length'), 35, 'Every refused key continues bubbling');
+    assert.equal(await cdp.evaluate('keyEvents.length'), selector.startsWith('article') ? 33 : 35, 'Every refused key continues bubbling');
     assert.equal(await cdp.evaluate('keyEvents.every(e=>!e.prevented)'), true);
   }
   await assertRetainedGraph();
@@ -1130,7 +1136,7 @@ for (const unfinished of ['node drag','pointer wire','keyboard wire']) {
     assert.deepEqual(await cdp.evaluate('changes'), [reportMoved,reportMoved]);
     await assertVisibleGraph(reportMoved); await assertReporting(true);
     assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-preview').style.display`), 'none');
-    assert.equal(await cdp.evaluate(`document.querySelector('[aria-pressed="true"]')`), null);
+    assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-port[aria-pressed="true"]')`), null);
     if (p) {
       assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').hasPointerCapture(capturedId)`), false);
       // Drop on a valid target: a stale wire would otherwise publish a connection.
@@ -1471,7 +1477,7 @@ for(const unfinished of ['node drag','pointer wire','keyboard wire','pan']) {
     let p;
     if(unfinished==='keyboard wire') {
       await cdp.evaluate(`document.querySelector('[data-node="source"] .out').focus()`); await key('Enter');
-      assert.equal(await cdp.evaluate(`document.querySelector('[aria-pressed="true"]')!==null`),true);
+      assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-port[aria-pressed="true"]')!==null`),true);
     } else {
       p=unfinished==='pan' ? {x:800,y:550} : await point(unfinished==='node drag' ? '[data-node="source"] h3' : '[data-node="source"] .out');
       await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').addEventListener('pointerdown',e=>window.capturedId=e.pointerId,{once:true})`);
@@ -1481,7 +1487,7 @@ for(const unfinished of ['node drag','pointer wire','keyboard wire','pan']) {
     await tabToFit(); await key('Enter');
     await assertFitted(); await assertVisibleGraph(guardedGraph); await assertWireEndpoints();
     assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-preview').style.display`),'none');
-    assert.equal(await cdp.evaluate(`document.querySelector('[aria-pressed="true"]')`),null);
+    assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-port[aria-pressed="true"]')`),null);
     if(p) {
       assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').hasPointerCapture(capturedId)`),false);
       const end=await point('[data-node="sink"] .in');
@@ -1613,4 +1619,335 @@ test('two Fit controls keep cameras and focus independent and retained controls 
   await cdp.evaluate('destroyObserver.disconnect();secondView.destroy()');
   assert.deepEqual(await cdp.evaluate('[changes,secondChanges,secondRuns]'),[[],[],[]]);
   await assertPresentationOnly(savedGraph);
+});
+
+// Literal independent group oracles: order, metadata and crossing topology are
+// part of the assertion, not reconstructed from component-owned coordinates.
+const groupGraph = {
+  nodes: [
+    {id:'a',label:'A',x:20,y:30,ports:[{id:'out',label:'Out',direction:'out',data:null}],data:{value:false,amount:7}},
+    {id:'b',label:'B',x:120,y:80,ports:[{id:'in',label:'In',direction:'in'},{id:'out',label:'Out',direction:'out'}],data:null},
+    {id:'c',label:'C',x:300,y:90,ports:[{id:'in',label:'In',direction:'in'}],data:false},
+  ],
+  edges:[
+    {id:'internal',source:{node:'a',port:'out'},target:{node:'b',port:'in'},data:0},
+    {id:'crossing',source:{node:'b',port:'out'},target:{node:'c',port:'in'},data:{keep:null}},
+    {id:'untouched',source:{node:'a',port:'out'},target:{node:'c',port:'in'},data:false},
+  ],
+};
+const groupMoved = {
+  nodes: [
+    {id:'a',label:'A',x:45,y:20,ports:[{id:'out',label:'Out',direction:'out',data:null}],data:{value:false,amount:7}},
+    {id:'b',label:'B',x:145,y:70,ports:[{id:'in',label:'In',direction:'in'},{id:'out',label:'Out',direction:'out'}],data:null},
+    {id:'c',label:'C',x:300,y:90,ports:[{id:'in',label:'In',direction:'in'}],data:false},
+  ],
+  edges:[
+    {id:'internal',source:{node:'a',port:'out'},target:{node:'b',port:'in'},data:0},
+    {id:'crossing',source:{node:'b',port:'out'},target:{node:'c',port:'in'},data:{keep:null}},
+    {id:'untouched',source:{node:'a',port:'out'},target:{node:'c',port:'in'},data:false},
+  ],
+};
+async function shiftClickCard(id, scope = '#one') {
+  const p=await point(`${scope} article[data-node="${id}"] h3`);
+  await pointer('mousePressed',p.x,p.y,{modifiers:8});
+  await pointer('mouseReleased',p.x,p.y,{modifiers:8});
+}
+async function selectGroup() {
+  await shiftClickCard('b'); await shiftClickCard('a');
+  await assertGroup(['a','b'],'a');
+}
+async function assertGroup(ids, focused, scope = '#one') {
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('${scope} article.is-selected')).map(n=>n.dataset.node)`),ids);
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('${scope} article[aria-pressed="true"]')).map(n=>n.dataset.node)`),ids);
+  if(focused) assert.equal(await cdp.evaluate('document.activeElement.dataset.node'),focused);
+}
+async function groupPositions(scope = '#one') {
+  return cdp.evaluate(`Array.from(document.querySelectorAll('${scope} article')).map(n=>[n.dataset.node,n.style.left,n.style.top])`);
+}
+async function assertGroupWires() {
+  const wires=await cdp.evaluate(`Array.from(document.querySelectorAll('#one .plaina-canvas-edge')).map(path=>{
+    const ends={internal:['a','out','b','in'],crossing:['b','out','c','in'],untouched:['a','out','c','in']}[path.dataset.edge];
+    const source=document.querySelector('article[data-node="'+ends[0]+'"] [data-port="'+ends[1]+'"]').getBoundingClientRect();
+    const target=document.querySelector('article[data-node="'+ends[2]+'"] [data-port="'+ends[3]+'"]').getBoundingClientRect();
+    const matrix=path.getScreenCTM();const start=path.getPointAtLength(0).matrixTransform(matrix),end=path.getPointAtLength(path.getTotalLength()).matrixTransform(matrix);
+    return [start.x-source.right,start.y-source.top-source.height/2,end.x-target.left,end.y-target.top-target.height/2];
+  })`);
+  assert.equal(wires.length,3);
+  for(const differences of wires) for(const difference of differences) assert.ok(Math.abs(difference)<0.15,JSON.stringify(wires));
+}
+
+test('real Shift primary toggles drag a frozen connected group once and Run uses graph order', async () => {
+  await load({state:groupGraph,setup:`(function freeze(v){if(v && typeof v==='object'){Object.values(v).forEach(freeze);Object.freeze(v)}})(input)`});
+  await selectGroup();
+  assert.deepEqual(await cdp.evaluate('[changes,runs]'),[[],[]]);
+  await drag('article[data-node="a"] h3',25,-10);
+  assert.deepEqual(await cdp.evaluate('changes'),[groupMoved]);
+  assert.deepEqual(await groupPositions(),[['a','45px','20px'],['b','145px','70px'],['c','300px','90px']]);
+  await assertGroup(['a','b'],'a'); // Includes the drag's trailing physical click.
+  await assertGroupWires();
+  assert.deepEqual(await cdp.evaluate('[input,runs]'),[groupGraph,[]]);
+  await click('.plaina-canvas-run');
+  assert.deepEqual(await cdp.evaluate('runs'),[['a','b']]);
+  assert.deepEqual(await cdp.evaluate('changes'),[groupMoved]);
+  await cdp.evaluate(`changes[0].nodes[0].data.amount=999;changes[0].edges.length=0`);
+  await drag('article[data-node="a"] h3',-25,10);
+  assert.deepEqual(await cdp.evaluate('changes.at(-1)'),groupGraph,'Reports detach all records');
+});
+
+test('real Tab and both command-Space modifiers preserve group focus, membership removal and empty Run', async () => {
+  await load({state:groupGraph});
+  // Real Tab walks connections before cards. Focus initially selects a singleton.
+  await tabToCard('a',4);
+  await key(' ','Space',{modifiers:2}); // Remove A, leaving an explicit empty set.
+  await key('Tab'); await key('Tab');
+  assert.equal(await cdp.evaluate('document.activeElement.dataset.node'),'b');
+  await assertGroup([],'b');
+  await key(' ','Space',{modifiers:2});
+  await key('Tab','Tab',{modifiers:8}); await key('Tab','Tab',{modifiers:8});
+  assert.equal(await cdp.evaluate('document.activeElement.dataset.node'),'a');
+  await assertGroup(['b'],'a');
+  await key(' ','Space',{modifiers:4});
+  await assertGroup(['a','b'],'a');
+  // Tab across ports, cards and a connection must not change group membership.
+  for(let i=0;i<5;i++) await key('Tab');
+  await assertGroup(['a','b']);
+  await shiftClickCard('b'); await assertGroup(['a'],'b');
+  await shiftClickCard('a'); await assertGroup([],'a');
+  assert.deepEqual(await cdp.evaluate('[changes,runs,input]'),[[],[],groupGraph]);
+  await click('.plaina-canvas-run');
+  assert.deepEqual(await cdp.evaluate('runs'),[['a','b','c']]);
+  await click('article[data-node="b"] h3'); await assertGroup(['b'],'b');
+  await click('.plaina-canvas-run');
+  assert.deepEqual(await cdp.evaluate('runs'),[['a','b','c'],['b']]);
+});
+
+test('group arrows retain complete topology and focus while an unselected focused card positions alone', async () => {
+  await load({state:groupGraph}); await selectGroup();
+  await key('ArrowRight'); await key('ArrowUp','ArrowUp',{modifiers:8});
+  const expected={nodes:[
+    {id:'a',label:'A',x:21,y:20,ports:[{id:'out',label:'Out',direction:'out',data:null}],data:{value:false,amount:7}},
+    {id:'b',label:'B',x:121,y:70,ports:[{id:'in',label:'In',direction:'in'},{id:'out',label:'Out',direction:'out'}],data:null},
+    {id:'c',label:'C',x:300,y:90,ports:[{id:'in',label:'In',direction:'in'}],data:false},
+  ],edges:groupGraph.edges};
+  assert.equal(await cdp.evaluate('changes.length'),2);
+  assert.deepEqual(await cdp.evaluate('changes.at(-1)'),expected);
+  await assertGroup(['a','b'],'a'); await assertGroupWires();
+  await cdp.evaluate(`document.querySelector('article[data-node="c"]').focus()`);
+  await assertGroup(['a','b'],'c'); await key('ArrowLeft');
+  assert.deepEqual(await cdp.evaluate('changes.at(-1)'),{nodes:[expected.nodes[0],expected.nodes[1],{id:'c',label:'C',x:299,y:90,ports:[{id:'in',label:'In',direction:'in'}],data:false}],edges:groupGraph.edges});
+  await assertGroup(['c'],'c');
+  assert.deepEqual(await cdp.evaluate('[runs,input]'),[[],groupGraph]);
+});
+
+for(const action of ['Delete','Backspace','button']) {
+  test(`group ${action} removes internal and crossing edges once in one detached edit`, async () => {
+    await load({state:groupGraph}); await selectGroup();
+    if(action==='button') await click('.plaina-canvas-delete'); else await key(action);
+    assert.deepEqual(await cdp.evaluate('changes'),[{nodes:[{id:'c',label:'C',x:300,y:90,ports:[{id:'in',label:'In',direction:'in'}],data:false}],edges:[]}]);
+    assert.deepEqual(await cdp.evaluate('[runs,input]'),[[],groupGraph]);
+    await assertGroup([]);
+  });
+}
+
+for(const cancellation of ['Escape','injected pointercancel','injected lostpointercapture','Fit','setState','destroy']) {
+  test(`group ${cancellation} rolls back all provisional members with no stale release`, async () => {
+    await load({state:groupGraph}); await selectGroup();
+    await cdp.evaluate(`window.oldRoot=document.querySelector('.plaina-canvas');window.oldRun=oldRoot.querySelector('.plaina-canvas-run');oldRoot.addEventListener('pointerdown',e=>window.capturedId=e.pointerId,{once:true})`);
+    const p=await point('article[data-node="a"] h3');
+    await pointer('mousePressed',p.x,p.y); await pointer('mouseMoved',p.x+25,p.y-10);
+    assert.deepEqual(await groupPositions(),[['a','45px','20px'],['b','145px','70px'],['c','300px','90px']]);
+    if(cancellation==='Escape') await key('Escape');
+    else if(cancellation.startsWith('injected')) {
+      // Inject lifecycle evidence only: initial hit testing and movement are CDP mouse input.
+      await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').dispatchEvent(new PointerEvent('${cancellation.split(' ')[1]}',{pointerId:capturedId,bubbles:true}))`);
+    } else if(cancellation==='Fit') await cdp.evaluate(`document.querySelector('.plaina-canvas-fit').click()`);
+    else if(cancellation==='setState') await cdp.evaluate('view.setState(input)');
+    else await cdp.evaluate(`window.oldCards=[...oldRoot.querySelectorAll('article')];view.destroy();document.querySelector('#one').append(oldRoot);oldRun.click();oldRoot.querySelector('.plaina-canvas-fit').click();oldCards[0].focus();oldCards[0].dispatchEvent(new KeyboardEvent('keydown',{key:' ',ctrlKey:true,bubbles:true}));view.setState(input)`);
+    assert.equal(await cdp.evaluate(`oldRoot.querySelector('.plaina-canvas-viewport').hasPointerCapture(capturedId)`),false);
+    await pointer('mouseReleased',p.x+25,p.y-10);
+    assert.deepEqual(await groupPositions(),[['a','20px','30px'],['b','120px','80px'],['c','300px','90px']]);
+    if(cancellation==='setState') await assertGroup(['a'],'a');
+    else if(cancellation!=='destroy') await assertGroup(['a','b']);
+    assert.deepEqual(await cdp.evaluate('[changes,runs,input]'),[[],[],groupGraph]);
+    if(cancellation!=='destroy') {
+      await click('article[data-node="a"] h3'); await key('ArrowRight');
+      assert.equal(await cdp.evaluate('changes.length'),1,'A corrected gesture remains available');
+    }
+  });
+}
+
+test('group toggle guards refuse consumed, composing and held keys without touching a provisional gesture', async () => {
+  await load({state:groupGraph}); await selectGroup();
+  await cdp.evaluate(`window.selectedElement=document.activeElement`);
+  const before=await canvasAppearance();
+  for(const modifiers of [6,10,12,3,5]) { await key(' ','Space',{modifiers}); assert.deepEqual(await canvasAppearance(),before); }
+  await cdp.evaluate(`selectedElement.addEventListener('keydown',e=>e.preventDefault(),{once:true})`);
+  await key(' ','Space',{modifiers:2}); assert.deepEqual(await canvasAppearance(),before);
+  // Explicitly injected IME/AltGraph per-event and lifecycle signals, real intervening keys.
+  for(const flags of ['isComposing:true','keyCode:229','modifierAltGraph:true']) {
+    await cdp.evaluate(`selectedElement.dispatchEvent(new KeyboardEvent('keydown',{key:' ',ctrlKey:true,bubbles:true,cancelable:true,${flags}}))`);
+    assert.deepEqual(await canvasAppearance(),before);
+  }
+  await cdp.evaluate(`selectedElement.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}))`);
+  await key(' ','Space',{modifiers:2}); assert.deepEqual(await canvasAppearance(),before);
+  await cdp.evaluate(`selectedElement.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}))`);
+  for(const autoRepeat of [false,true,false]) await cdp.call('Input.dispatchKeyEvent',{type:'keyDown',key:' ',code:'Space',windowsVirtualKeyCode:32,modifiers:2,autoRepeat});
+  await assertGroup(['b'],'a');
+  await cdp.call('Input.dispatchKeyEvent',{type:'keyUp',key:' ',code:'Space',windowsVirtualKeyCode:32,modifiers:2});
+  await key(' ','Space',{modifiers:2}); await assertGroup(['a','b'],'a');
+  const p=await point('article[data-node="a"] h3');
+  await pointer('mousePressed',p.x,p.y);await pointer('mouseMoved',p.x+25,p.y-10);
+  const provisional=await canvasAppearance();
+  await key(' ','Space',{modifiers:2});assert.deepEqual(await canvasAppearance(),provisional);
+  await cdp.evaluate(`selectedElement.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}))`);
+  await key('Escape');await key('Delete');await key('ArrowRight');await key(' ','Space',{modifiers:4});
+  assert.deepEqual(await canvasAppearance(),provisional);
+  await cdp.evaluate(`selectedElement.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}));window.consumeGroup=e=>e.preventDefault();document.addEventListener('keydown',consumeGroup,true)`);
+  await key('Escape');await key('Delete');await key('ArrowRight');
+  assert.deepEqual(await canvasAppearance(),provisional);
+  await cdp.evaluate(`document.removeEventListener('keydown',consumeGroup,true)`);
+  await key('Escape'); await pointer('mouseReleased',p.x+25,p.y-10);
+  assert.deepEqual(await groupPositions(),[['a','20px','30px'],['b','120px','80px'],['c','300px','90px']]);
+  assert.deepEqual(await cdp.evaluate('[changes,runs,input]'),[[],[],groupGraph]);
+});
+
+for(const edit of ['drag','delete']) {
+  test(`failed group ${edit} retries one complete proposal and cancels a later provisional drag in a form`, async () => {
+    await loadReporting({state:groupGraph,form:true});await selectGroup();
+    const proposal=edit==='drag' ? groupMoved : {nodes:[groupGraph.nodes[2]],edges:[]};
+    if(edit==='drag') await drag('article[data-node="a"] h3',25,-10);else await key('Delete');
+    assert.deepEqual(await cdp.evaluate('changes'),[proposal]);
+    const selector=edit==='drag' ? 'article[data-node="a"] h3' : 'article[data-node="c"] h3';
+    const p=await point(selector);
+    await pointer('mousePressed',p.x,p.y);await pointer('mouseMoved',p.x+40,p.y+10);
+    await cdp.evaluate(`document.querySelector('.plaina-canvas-retry').click()`);
+    await pointer('mouseReleased',p.x+40,p.y+10);
+    assert.deepEqual(await cdp.evaluate('changes'),[proposal,proposal]);
+    await cdp.evaluate('failReport=false');await click('.plaina-canvas-retry');
+    assert.deepEqual(await cdp.evaluate('changes'),[proposal,proposal,proposal]);
+    assert.deepEqual(await cdp.evaluate('[effects,submissions,runs,input]'),[[],0,[],groupGraph]);
+    assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-retry').hidden`),true);
+    if(edit==='drag') {await assertGroup(['a','b']);await assertGroupWires();}
+  });
+}
+
+test('invalid group setState retains gesture and retry while valid replacement keeps only surviving focused singleton', async () => {
+  await loadReporting({state:groupGraph});await selectGroup();
+  await drag('article[data-node="a"] h3',25,-10);
+  const p=await point('article[data-node="a"] h3');await pointer('mousePressed',p.x,p.y);await pointer('mouseMoved',p.x+10,p.y+10);
+  assert.equal(await cdp.evaluate(`(()=>{try{view.setState({nodes:[],edges:[{id:'bad'}]});return false}catch(e){return e instanceof TypeError}})()`),true);
+  await assertGroup(['a','b'],'a');
+  await pointer('mouseMoved',p.x+20,p.y+20);await pointer('mouseReleased',p.x+20,p.y+20);
+  const expected={nodes:[{...groupMoved.nodes[0],x:65,y:40},{...groupMoved.nodes[1],x:165,y:90},groupGraph.nodes[2]],edges:groupGraph.edges};
+  assert.deepEqual(await cdp.evaluate('changes'),[groupMoved,expected]);
+  await cdp.evaluate('view.setState(input)');await assertGroup(['a'],'a');
+  assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-retry').hidden`),true);
+  await click('.plaina-canvas-run');assert.deepEqual(await cdp.evaluate('runs'),[['a']]);
+});
+
+for(const action of ['replace','destroy']) {
+  test(`synchronous host ${action} followed by throw wins over the complete group proposal`, async () => {
+    await loadReporting({state:groupGraph,action:action==='replace' ? 'view.setState(input)' : `window.oldRoot=document.querySelector('.plaina-canvas');view.destroy();document.querySelector('#one').append(oldRoot)`});
+    await selectGroup();await drag('article[data-node="a"] h3',25,-10);
+    assert.deepEqual(await cdp.evaluate('changes'),[groupMoved]);
+    assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-retry').hidden`),true);
+    if(action==='replace') {await assertGroup(['a'],'a');assert.deepEqual(await groupPositions(),[['a','20px','30px'],['b','120px','80px'],['c','300px','90px']]);}
+    else await click('.plaina-canvas-run');
+    assert.deepEqual(await cdp.evaluate('[runs,input]'),[[],groupGraph]);
+  });
+}
+
+test('two mounts retain independent node sets and group edits', async () => {
+  await load({state:groupGraph});await selectGroup();
+  await cdp.evaluate(`const second=document.createElement('div');second.id='two';second.style.cssText='position:absolute;left:40px;top:400px;width:900px;height:350px';document.body.append(second);window.secondChanges=[];window.secondRuns=[];window.secondView=mountCanvas({container:second,state:input,onChange:s=>secondChanges.push(s),onRun:ids=>secondRuns.push(ids)})`);
+  await shiftClickCard('c','#two');await shiftClickCard('b','#two');
+  await assertGroup(['a','b'],null);await assertGroup(['b','c'],'b','#two');
+  await cdp.evaluate(`document.querySelector('#one article[data-node="a"]').focus()`);await key('ArrowRight');
+  assert.deepEqual(await cdp.evaluate('changes'),[{nodes:[{...groupGraph.nodes[0],x:21},{...groupGraph.nodes[1],x:121},groupGraph.nodes[2]],edges:groupGraph.edges}]);
+  assert.deepEqual(await cdp.evaluate('secondChanges'),[]);
+  await click('#two .plaina-canvas-run');assert.deepEqual(await cdp.evaluate('[runs,secondRuns]'),[[],[['b','c']]]);
+});
+
+for(const zoomed of [false,true]) {
+  test(`group dragging respects pan and actual native scroll${zoomed ? ' at 110% zoom' : ''}`, async () => {
+    await load({state:groupGraph});
+    if(zoomed) await click('.plaina-canvas-zoom-in');
+    const background={x:820,y:520};
+    await pointer('mousePressed',background.x,background.y);await pointer('mouseMoved',background.x+50,background.y+20);await pointer('mouseReleased',background.x+50,background.y+20);
+    await selectGroup();
+    await cdp.evaluate(`const spacer=document.createElement('div');spacer.style.cssText='position:absolute;left:2000px;top:2000px;width:20px;height:20px';document.querySelector('.plaina-canvas-viewport').append(spacer);document.querySelector('.plaina-canvas-viewport').scrollTo(30,15)`);
+    assert.deepEqual(await cdp.evaluate(`(()=>{const v=document.querySelector('.plaina-canvas-viewport');return [v.scrollLeft,v.scrollTop]})()`),[30,15]);
+    const a=await point('article[data-node="a"] h3'),b=await point('article[data-node="b"] h3'),c=await point('article[data-node="c"] h3');
+    const zoom=zoomed ? 1.1 : 1;
+    await drag('article[data-node="a"] h3',25*zoom,-10*zoom);
+    const afterA=await point('article[data-node="a"] h3'),afterB=await point('article[data-node="b"] h3'),afterC=await point('article[data-node="c"] h3');
+    for(const [before,after] of [[a,afterA],[b,afterB]]) {assert.ok(Math.abs(after.x-before.x-25*zoom)<0.05);assert.ok(Math.abs(after.y-before.y+10*zoom)<0.05);}
+    assert.ok(Math.abs(afterC.x-c.x)<0.05 && Math.abs(afterC.y-c.y)<0.05);
+    const observed=await cdp.evaluate('changes');assert.equal(observed.length,1);
+    // Allow transform inversion roundoff, then compare every complete record.
+    for(const [i,x,y] of [[0,45,20],[1,145,70]]) {assert.ok(Math.abs(observed[0].nodes[i].x-x)<1e-10);assert.ok(Math.abs(observed[0].nodes[i].y-y)<1e-10);observed[0].nodes[i].x=x;observed[0].nodes[i].y=y;}
+    assert.deepEqual(observed,[groupMoved]);await assertGroup(['a','b'],'a');await assertGroupWires();
+    assert.deepEqual(await cdp.evaluate('[runs,input]'),[[],groupGraph]);
+  });
+}
+
+test('injected overflow movement preserves every group preimage and a corrected pointer gesture succeeds', async () => {
+  const huge={nodes:[groupGraph.nodes[0],{...groupGraph.nodes[1],x:1e308},groupGraph.nodes[2]],edges:groupGraph.edges};
+  await load({state:huge});
+  await shiftClickCard('a'); // Explicit set prevents focus navigation from changing membership.
+  await cdp.evaluate(`document.querySelector('article[data-node="b"]').focus({preventScroll:true})`);await key(' ','Space',{modifiers:2});
+  await cdp.evaluate(`document.querySelector('article[data-node="a"]').focus({preventScroll:true});document.querySelector('.plaina-canvas-viewport').addEventListener('pointerdown',e=>window.capturedId=e.pointerId,{once:true})`);
+  await assertGroup(['a','b'],'a');
+  const preimage=await groupPositions(); // Chromium clamps huge CSS values, independently of the JSON graph.
+  const p=await point('article[data-node="a"] h3');await pointer('mousePressed',p.x,p.y);await pointer('mouseMoved',p.x+25,p.y-10);
+  // Extreme numeric coordinates cannot be produced by a physical screen. Only
+  // this pointermove is injected; capture and corrected input use real CDP mouse.
+  await cdp.evaluate(`document.querySelector('.plaina-canvas-viewport').dispatchEvent(new PointerEvent('pointermove',{pointerId:capturedId,clientX:1e308,clientY:100,bubbles:true}))`);
+  assert.deepEqual(await groupPositions(),preimage);
+  await pointer('mouseMoved',p.x+25,p.y-10);await pointer('mouseReleased',p.x+25,p.y-10);
+  assert.deepEqual(await cdp.evaluate('changes'),[{nodes:[groupMoved.nodes[0],{...groupMoved.nodes[1],x:1e308},groupGraph.nodes[2]],edges:groupGraph.edges}]);
+  assert.deepEqual(await cdp.evaluate('[runs,input]'),[[],huge]);
+});
+
+test('group deletion preserves untouched node and edge records in source order', async () => {
+  const state={nodes:[...groupGraph.nodes.slice(0,2),{id:'c',label:'C',x:300,y:90,ports:[{id:'in',label:'In',direction:'in'},{id:'out',label:'Out',direction:'out'}],data:false}],edges:[
+    groupGraph.edges[0],
+    {id:'survivor',source:{node:'c',port:'out'},target:{node:'c',port:'in'},data:{falseValue:false,nullValue:null,number:42}},
+    groupGraph.edges[1],groupGraph.edges[2],
+  ]};
+  await load({state});await selectGroup();await key('Delete');
+  assert.deepEqual(await cdp.evaluate('changes'),[{
+    nodes:[{id:'c',label:'C',x:300,y:90,ports:[{id:'in',label:'In',direction:'in'},{id:'out',label:'Out',direction:'out'}],data:false}],
+    edges:[{id:'survivor',source:{node:'c',port:'out'},target:{node:'c',port:'in'},data:{falseValue:false,nullValue:null,number:42}}],
+  }]);
+  assert.deepEqual(await cdp.evaluate('[input,runs]'),[state,[]]);
+});
+
+test('group arrow repeats report once per eligible keydown without collapsing membership', async () => {
+  await load({state:groupGraph});await selectGroup();
+  for(const autoRepeat of [false,true,true]) await cdp.call('Input.dispatchKeyEvent',{type:'keyDown',key:'ArrowRight',code:'ArrowRight',windowsVirtualKeyCode:39,autoRepeat});
+  await cdp.call('Input.dispatchKeyEvent',{type:'keyUp',key:'ArrowRight',code:'ArrowRight',windowsVirtualKeyCode:39});
+  assert.deepEqual(await cdp.evaluate('changes'),[
+    {nodes:[{...groupGraph.nodes[0],x:21},{...groupGraph.nodes[1],x:121},groupGraph.nodes[2]],edges:groupGraph.edges},
+    {nodes:[{...groupGraph.nodes[0],x:22},{...groupGraph.nodes[1],x:122},groupGraph.nodes[2]],edges:groupGraph.edges},
+    {nodes:[{...groupGraph.nodes[0],x:23},{...groupGraph.nodes[1],x:123},groupGraph.nodes[2]],edges:groupGraph.edges},
+  ]);
+  await assertGroup(['a','b'],'a');assert.deepEqual(await cdp.evaluate('[input,runs]'),[groupGraph,[]]);
+});
+
+test('explicit edge activation and background clearing remain exclusive with a selected group', async () => {
+  await load({state:groupGraph});await selectGroup();
+  await cdp.evaluate(`document.querySelector('[data-edge="internal"]').focus()`);
+  await assertGroup(['a','b']);
+  await key('Enter');await assertGroup([]);
+  assert.equal(await cdp.evaluate(`document.querySelector('[data-edge="internal"]').classList.contains('is-selected')`),true);
+  await key('Delete');
+  assert.deepEqual(await cdp.evaluate('changes'),[{nodes:groupGraph.nodes,edges:[groupGraph.edges[1],groupGraph.edges[2]]}]);
+  assert.deepEqual(await cdp.evaluate('runs'),[]);
+  await click('.plaina-canvas-run');assert.deepEqual(await cdp.evaluate('runs'),[['a','b','c']]);
+  await selectGroup();
+  await pointer('mousePressed',820,520);await pointer('mouseReleased',820,520);
+  await assertGroup([]);
+  assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-delete').disabled`),true);
+  assert.equal(await cdp.evaluate('changes.length'),1);
 });
