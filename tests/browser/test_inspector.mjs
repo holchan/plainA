@@ -323,6 +323,225 @@ async function assertNoZeroEffects() {
   assert.deepEqual(await cdp.evaluate('effects'), {timers: 0, fetches: 0, saves: 0, runs: 0});
 }
 
+// Literal drafts and expected values are independent of the inspector formatter.
+const consumedLabel = 'Unsent café 雪\n<nested> & literal';
+const consumedInputs = '{ "message" : "Olá 雪 <tag>", "nested" : [{"n":-0.0},0,null,false], "literal":"-0" }\n';
+const consumedProposal = {
+  id: 'zero-1', label: consumedLabel,
+  inputs: {message: 'Olá 雪 <tag>', nested: [{n: negativeZero}, positiveZero, null, false], literal: '-0'},
+  x: 91, ports: [{id: 'latest', direction: 'out', offset: negativeZero}], revision: 19,
+  custom: {note: 'latest metadata', enabled: true, optional: null},
+};
+
+async function consumeInspectorSubmits() {
+  await cdp.evaluate(`window.inspectorRoot = document.querySelector('main .plaina-inspector');
+    window.inspectorForm = inspectorRoot.querySelector('form');
+    window.capturedSubmits = []; window.observedSubmits = [];
+    window.consumeSubmit = event => {
+      if (event.target !== inspectorForm) return;
+      const before = event.defaultPrevented;
+      event.preventDefault();
+      capturedSubmits.push({before, after: event.defaultPrevented});
+    };
+    document.querySelector('main').addEventListener('submit', consumeSubmit, true);
+    document.querySelector('main').addEventListener('submit', event => {
+      if (event.target === inspectorForm) observedSubmits.push({trusted: event.isTrusted,
+        cancelable: event.cancelable, cancelled: event.defaultPrevented,
+        apply: event.submitter === inspectorForm.querySelector('button[type="submit"]')});
+    });
+    window.submitMutations = [];
+    window.submitMutationObserver = new MutationObserver(records => submitMutations.push(...records));
+    submitMutationObserver.observe(inspectorRoot,
+      {subtree: true, childList: true, characterData: true, attributes: true});`);
+}
+
+async function activateApply(activation) {
+  if (activation === 'pointer') {
+    await click('main button[type="submit"]');
+  } else {
+    await key('Tab');
+    assert.equal(await cdp.evaluate('document.activeElement === inspectorForm.querySelector("button[type=submit]")'), true);
+    await key('Enter');
+  }
+}
+
+async function assertConsumedApply(before, count = 1) {
+  assert.deepEqual(await draftState(), before, 'Consumed Apply preserves both exact drafts and all reporting state.');
+  assert.deepEqual(await cdp.evaluate(`({mutations: submitMutations.length,
+    sameEditors: label === inspectorRoot.querySelector('[name="label"]')
+      && inputs === inspectorRoot.querySelector('[name="inputs"]'),
+    focus: document.activeElement === inspectorForm.querySelector('button[type="submit"]'),
+    captured: capturedSubmits, observed: observedSubmits})`), {
+    mutations: 0, sameEditors: true, focus: true,
+    captured: Array.from({length: count}, () => ({before: false, after: true})),
+    observed: Array.from({length: count}, () => ({trusted: true, cancelable: true, cancelled: true, apply: true})),
+  }, 'One native cancelled submit is observed per activation, independently of callbacks.');
+}
+
+for (const [activation, outcome] of [
+  ['pointer', 'echo'], ['keyboard', 'override'], ['pointer', 'destroy'], ['keyboard', 'destroy'],
+]) {
+  test(`host-consumed ${activation} Apply stays inert before an eligible ${outcome} callback`, async () => {
+    const requests = [...networkRequests];
+    await mountZeroInspector(`changes.push(structuredClone(node));
+      window.proposalDetached = node !== latest.node && node.inputs !== latest.node.inputs
+        && node.ports !== latest.node.ports && node.ports[0] !== latest.node.ports[0]
+        && node.custom !== latest.node.custom;
+      if (${JSON.stringify(outcome)} === 'echo') view.setState({node});
+      if (${JSON.stringify(outcome)} === 'override') {
+        view.setState({node: {...latest.node, label: 'Host override', inputs: {accepted: [-0, true]}}});
+        throw Error('private failure after authoritative override');
+      }
+      node.inputs.nested[0].n = 42; node.ports[0].id = 'mutated'; node.custom.note = 'mutated';
+      if (${JSON.stringify(outcome)} === 'destroy') {
+        view.destroy(); window.destroyedHTML = inspectorRoot.outerHTML;
+        if (${JSON.stringify(activation)} === 'keyboard') throw Error('private teardown failure');
+      }`);
+    await cdp.evaluate(`window.freeze = value => {
+      if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); }
+      return value;
+    }; freeze(zeroHost);`);
+    await edit(labelSelector, consumedLabel);
+    await edit(inputsSelector, consumedInputs);
+    await cdp.evaluate(`window.latest = freeze({node: {...zeroHost.node, x: 91, revision: 19,
+      ports: [{id: 'latest', direction: 'out', offset: -0}],
+      custom: {note: 'latest metadata', enabled: true, optional: null}}});
+      view.setState(latest);
+      inputs.setSelectionRange(8, 17);
+      window.observeProposal = node => ({...node, inputs: {...node.inputs,
+        nested: node.inputs.nested.map((value, index) => index === 0 ? {...value, n: observeNumber(value.n)}
+          : index === 1 ? observeNumber(value) : value)},
+        ports: node.ports.map(port => ({...port, offset: observeNumber(port.offset)}))});`);
+    const before = await draftState();
+    assert.deepEqual(before, {label: consumedLabel, inputs: consumedInputs,
+      invalid: 'false', error: '', status: '', calls: 0, runs: 0});
+    await consumeInspectorSubmits();
+    await activateApply(activation);
+    await assertConsumedApply(before);
+    assert.deepEqual(await cdp.evaluate('[inputs.selectionStart, inputs.selectionEnd]'), [8, 17]);
+    await assertZeroNode('zeroHost.node');
+    assert.deepEqual(await cdp.evaluate('({...observeZeroNode(latest.node), x: latest.node.x})'),
+    {...zeroNodeObservation, x: 91, revision: 19,
+      ports: [{id: 'latest', direction: 'out', offset: negativeZero}],
+      custom: {note: 'latest metadata', enabled: true, optional: null}});
+
+    await cdp.evaluate(`document.querySelector('main').removeEventListener('submit', consumeSubmit, true);
+      submitMutationObserver.disconnect();`);
+    // Cancellation removal never retries: a separate deliberate activation is required.
+    assert.equal(await cdp.evaluate('changes.length'), 0);
+    await click(inputsSelector);
+    await activateApply(activation);
+    assert.equal(await cdp.evaluate('changes.length'), 1);
+    assert.deepEqual(await cdp.evaluate('observeProposal(changes[0])'), consumedProposal);
+    assert.equal(await cdp.evaluate(`proposalDetached && Object.isFrozen(latest.node.inputs)
+      && latest.node.ports[0].id === 'latest' && latest.node.custom.note === 'latest metadata'`), true);
+    assert.deepEqual(await cdp.evaluate('observedSubmits'),
+      Array.from({length: 2}, () => ({trusted: true, cancelable: true, cancelled: true, apply: true})));
+
+    if (outcome === 'echo') {
+      assert.deepEqual(await draftState(), {...before, calls: 1, status: 'Changes proposed.'});
+      await click(resetSelector);
+      await click('main button[type="submit"]');
+      assert.deepEqual(await cdp.evaluate('observeProposal(changes[1])'), consumedProposal,
+        'Argument mutation cannot change the synchronously accepted snapshot.');
+    } else if (outcome === 'override') {
+      assert.deepEqual(await draftState(), {label: 'Host override', inputs: '{\n  "accepted": [\n    -0,\n    true\n  ]\n}',
+        invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+    } else {
+      assert.equal(await cdp.evaluate('!inspectorRoot.isConnected && inspectorRoot.outerHTML === destroyedHTML'), true);
+      await cdp.evaluate(`view.setState(zeroHost); view.destroy();
+        document.querySelector('main').append(inspectorRoot);
+        inspectorForm.addEventListener('submit', event => event.preventDefault());
+        submitMutations.length = 0;
+        submitMutationObserver.observe(inspectorRoot,
+          {subtree: true, childList: true, characterData: true, attributes: true});`);
+      await edit(labelSelector, 'Reinserted unsent draft');
+      await edit(inputsSelector, '{"ambiguous":1,"ambiguous":2}');
+      await activateApply(activation);
+      await click(resetSelector);
+      assert.deepEqual(await draftState(), {label: 'Reinserted unsent draft', inputs: '{"ambiguous":1,"ambiguous":2}',
+        invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+      assert.equal(await cdp.evaluate('submitMutations.length'), 0);
+      assert.equal(await cdp.evaluate('observedSubmits.length'), 3);
+    }
+    await assertZeroNode('zeroHost.node');
+    assert.deepEqual(await cdp.evaluate('({...observeZeroNode(latest.node), x: latest.node.x})'),
+    {...zeroNodeObservation, x: 91, revision: 19,
+      ports: [{id: 'latest', direction: 'out', offset: negativeZero}],
+      custom: {note: 'latest metadata', enabled: true, optional: null}});
+    await assertNoZeroEffects();
+    assert.deepEqual(networkRequests, requests, 'Consumed and deliberate Apply perform no network work.');
+  });
+}
+
+for (const activation of ['pointer', 'keyboard']) {
+  test(`host-consumed ${activation} Apply preserves callback failure and invalid state until host recovery`, async () => {
+    await mountZeroInspector(`changes.push(structuredClone(node));
+      if (window.refuse) throw Error('private ordinary callback failure');`);
+    await cdp.evaluate('window.refuse = true');
+    await edit(labelSelector, consumedLabel);
+    await edit(inputsSelector, consumedInputs);
+    await click('button[type="submit"]');
+    const failed = await draftState();
+    assert.deepEqual(failed, {label: consumedLabel, inputs: consumedInputs, invalid: 'false', error: '',
+      status: 'Could not apply changes. Your draft is retained; try again.', calls: 1, runs: 0});
+    await consumeInspectorSubmits();
+    await click(inputsSelector);
+    await activateApply(activation);
+    await assertConsumedApply(failed);
+
+    await edit(inputsSelector, '{ "nested": [');
+    const invalid = await draftState();
+    assert.deepEqual(invalid, {label: consumedLabel, inputs: '{ "nested": [', invalid: 'true',
+      error: 'Invalid JSON. Use double-quoted keys and values, without trailing commas.', status: '', calls: 1, runs: 0});
+    await cdp.evaluate('submitMutations.length = 0');
+    await activateApply(activation);
+    await assertConsumedApply(invalid, 2);
+    await cdp.evaluate(`document.querySelector('main').removeEventListener('submit', consumeSubmit, true);
+      window.refuse = false;`);
+    await click(inputsSelector);
+    await activateApply(activation);
+    assert.equal(await cdp.evaluate('changes.length === 1 && document.activeElement === inputs'), true,
+      'An unconsumed invalid Apply validates without publishing.');
+    if (activation === 'pointer') {
+      await edit(inputsSelector, consumedInputs);
+    } else {
+      await click(resetSelector);
+      assert.deepEqual(await draftState(), {label: 'Accepted zero', inputs: zeroInputsText,
+        invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+      await click(inputsSelector);
+    }
+    assert.equal(await cdp.evaluate('changes.length'), 1, 'Correction and Reset never retry.');
+    await activateApply(activation);
+    assert.equal(await cdp.evaluate('changes.length'), 2);
+    if (activation === 'keyboard') await assertZeroNode('changes[1]');
+    else assert.equal(await cdp.evaluate(`changes[1].label === ${JSON.stringify(consumedLabel)}
+      && Object.is(changes[1].inputs.nested[0].n, -0)`), true);
+    await assertZeroNode('zeroHost.node');
+    await assertNoZeroEffects();
+  });
+}
+
+test('an ancestor consumes only its own inspector while another mount applies normally', async () => {
+  await mountZeroInspector();
+  await cdp.evaluate(`window.otherContainer = document.createElement('aside'); document.body.append(otherContainer);
+    window.otherCalls = [];
+    window.other = mountInspector({container: otherContainer, state: zeroHost, onChange: node => otherCalls.push(node)});`);
+  await edit('aside [name="label"]', 'Other café 雪');
+  await edit(labelSelector, consumedLabel);
+  await edit(inputsSelector, consumedInputs);
+  const before = await draftState();
+  await consumeInspectorSubmits();
+  await click('main button[type="submit"]');
+  await assertConsumedApply(before);
+  await click('aside button[type="submit"]');
+  assert.equal(await cdp.evaluate('otherCalls.length === 1 && changes.length === 0'), true);
+  await assertZeroNode('otherCalls[0]', {label: 'Other café 雪'});
+  assert.deepEqual(await draftState(), before);
+  assert.equal(await cdp.evaluate('capturedSubmits.length === 1 && observedSubmits.length === 1'), true);
+  await assertNoZeroEffects();
+});
+
 test('zero signs survive mount and a pointer label-only Apply with literal JSON escaping', async () => {
   await mountZeroInspector();
   assert.equal(await cdp.evaluate('inputs.value'), zeroInputsText);

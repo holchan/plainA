@@ -191,6 +191,7 @@ export function mountInspector({ container, state, onChange }) {
   }
 
   form.addEventListener('submit', event => {
+    if (event.defaultPrevented) return;
     event.preventDefault();
     if (destroyed || !current.node) return;
     const applyGeneration = stateGeneration;
