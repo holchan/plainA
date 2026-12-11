@@ -69,7 +69,8 @@ export function createTextView({ document = globalThis.document, readDraft, edit
   toolbar.append(play, options, retry);
   root.append(fieldLabel, previewDetails, toolbar, menu, status);
   const events = new (document.defaultView.AbortController)();
-  const listen = (element, name, handler) => element.addEventListener(name, handler, { signal: events.signal });
+  const listen = (element, name, handler, capture = false) =>
+    element.addEventListener(name, handler, { signal: events.signal, capture });
   let disposed = false;
   let dirty = false;
   let pending = null;
@@ -286,6 +287,15 @@ export function createTextView({ document = globalThis.document, readDraft, edit
   });
   listen(editor, 'compositionstart', () => { composing = true; updateButtons(); });
   listen(editor, 'compositionend', () => { composing = false; updateButtons(); });
+  // Confirm an outside destination, including after a blur with no relatedTarget.
+  // Clicking a disabled control can blur to body without actually leaving the view.
+  // Observe capture so an outside host control can contain its bubbling focusin.
+  listen(document, 'focusin', event => {
+    if (composing && !root.contains(event.target)) {
+      composing = false;
+      updateButtons();
+    }
+  }, true);
   listen(play, 'pointerdown', event => {
     if (event.button !== 0) return;
     held = false;
@@ -301,6 +311,9 @@ export function createTextView({ document = globalThis.document, readDraft, edit
   });
   listen(options, 'click', () => menu.hidden ? openMenu() : closeMenu());
   listen(root, 'keydown', event => {
+    if (event.defaultPrevented || composing || event.isComposing || event.keyCode === 229
+        || event.getModifierState('AltGraph') || event.shiftKey || event.ctrlKey
+        || event.metaKey || event.altKey) return;
     if (event.key === 'Escape' && !menu.hidden) {
       event.preventDefault();
       closeMenu(true);
@@ -317,9 +330,19 @@ export function createTextView({ document = globalThis.document, readDraft, edit
       items[next].focus();
     }
   });
-  listen(root, 'focusout', () => queueMicrotask(() => {
-    if (!disposed && !root.contains(document.activeElement)) closeMenu();
-  }));
+  listen(root, 'focusout', event => {
+    // Native focus transfer can run a microtask before activeElement reaches the
+    // destination. An internal relatedTarget is not a departure from this view.
+    if (root.contains(event.relatedTarget)) return;
+    if (event.relatedTarget && composing) {
+      composing = false;
+      updateButtons();
+    }
+    queueMicrotask(() => {
+      if (disposed || root.contains(document.activeElement)) return;
+      closeMenu();
+    });
+  });
   setActions(choices);
   refresh();
   return Object.freeze({

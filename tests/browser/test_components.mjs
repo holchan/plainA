@@ -20,6 +20,7 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 let server, browser, profile, cdp, origin;
 let browserExited;
 const browserErrors = [];
+const browserRequests = [];
 
 class CDP {
   constructor(socket) {
@@ -29,6 +30,7 @@ class CDP {
     socket.addEventListener('message', event => {
       const value = JSON.parse(event.data);
       if (value.method === 'Runtime.exceptionThrown') browserErrors.push(value.params.exceptionDetails.text);
+      if (value.method === 'Network.requestWillBeSent') browserRequests.push(value.params.request.url);
       if (!value.id) return;
       const request = this.pending.get(value.id);
       if (!request) return;
@@ -154,6 +156,7 @@ before(async () => {
   cdp = new CDP(socket);
   await cdp.call('Page.enable');
   await cdp.call('Runtime.enable');
+  await cdp.call('Network.enable');
   await cdp.call('Emulation.setDeviceMetricsOverride', { width: 1000, height: 1000, deviceScaleFactor: 1, mobile: false });
 });
 
@@ -261,6 +264,327 @@ async function settle(index, result) {
   await cdp.evaluate(`host.receipts[${index}].resolve(${JSON.stringify(result)})`);
   await until(() => cdp.evaluate(`!view.element.querySelector('[role="status"]').textContent.includes('Awaiting')`), 'Submission did not settle.');
 }
+
+// Observe cancellation at the host boundary, before the component sees each key.
+// Wrapping this event's methods also detects redundant cancellation of consumed keys.
+async function observeOptionKeys() {
+  await cdp.evaluate(`
+    window.sendChoice = view.element.querySelector('[data-action="send"]');
+    window.queueChoice = view.element.querySelector('[data-action="queue"]');
+    window.keyReports = [];
+    window.cancelOptionKey = false;
+    document.addEventListener('keydown', event => {
+      if (cancelOptionKey) event.preventDefault();
+      const report = {key:event.key, trusted:event.isTrusted, shift:event.shiftKey,
+        control:event.ctrlKey, meta:event.metaKey, alt:event.altKey,
+        composing:event.isComposing, code:event.keyCode, altGraph:event.getModifierState('AltGraph'),
+        prevented:0, stopped:0, bubbled:false};
+      keyReports.push(report);
+      const prevent = event.preventDefault.bind(event);
+      const stop = event.stopPropagation.bind(event);
+      event.preventDefault = () => { report.prevented++; prevent(); };
+      event.stopPropagation = () => { report.stopped++; stop(); };
+    }, true);
+    document.addEventListener('keydown', event => {
+      const report = keyReports.at(-1);
+      report.bubbled = true;
+      report.defaultPrevented = event.defaultPrevented;
+    });
+    window.optionState = () => ({
+      expanded:optionNode.getAttribute('aria-expanded'),
+      hidden:view.element.querySelector('.plaina-view-options').hidden,
+      pressed:[...view.element.querySelectorAll('.plaina-view-options button')].map(item => item.getAttribute('aria-pressed')),
+      selected:playNode.textContent, draft:host.draft, text:editorNode.value,
+      edits:host.edits.length, submits:host.calls.length, clears:host.clears.length,
+    });
+  `);
+}
+
+const optionCommands = [
+  {target:'playNode', key:'ArrowDown', open:false, next:'sendChoice', expanded:'true'},
+  {target:'optionNode', key:'ArrowDown', open:false, next:'sendChoice', expanded:'true'},
+  {target:'sendChoice', key:'ArrowDown', open:true, next:'queueChoice', expanded:'true'},
+  {target:'queueChoice', key:'ArrowUp', open:true, next:'sendChoice', expanded:'true'},
+  {target:'queueChoice', key:'Home', open:true, next:'sendChoice', expanded:'true'},
+  {target:'sendChoice', key:'End', open:true, next:'queueChoice', expanded:'true'},
+  {target:'queueChoice', key:'Escape', open:true, next:'optionNode', expanded:'false'},
+  {target:'editorNode', key:'Escape', open:true, next:'optionNode', expanded:'false'},
+];
+
+async function prepareOptionCommand(command) {
+  await cdp.evaluate(`
+    if (optionNode.getAttribute('aria-expanded') === 'true') optionNode.click();
+    if (${command.open}) optionNode.click();
+    ${command.target}.focus();
+    window.beforeKeyFocus = document.activeElement;
+    keyReports.length = 0;
+  `);
+  assert.equal(await cdp.evaluate(`document.activeElement === ${command.target}`), true);
+  const state = await cdp.evaluate('optionState()');
+  assert.deepEqual([state.pressed, state.selected, state.edits, state.submits, state.clears],
+    [['true', 'false', 'false'], 'Play: Send now', 0, 0, 0]);
+  return state;
+}
+
+async function assertRefusedOptionKey(before, {cancelled = false, trusted = true} = {}) {
+  assert.equal(await cdp.evaluate('document.activeElement === beforeKeyFocus'), true, 'Refused key retains exact focused element.');
+  assert.deepEqual(await cdp.evaluate('optionState()'), before);
+  const reports = await cdp.evaluate('keyReports');
+  assert.equal(reports.length, 1);
+  assert.deepEqual([reports[0].trusted, reports[0].prevented, reports[0].stopped,
+    reports[0].bubbled, reports[0].defaultPrevented], [trusted, 0, 0, true, cancelled]);
+  return reports[0];
+}
+
+async function assertOrdinaryOptionCommand(command) {
+  await cdp.evaluate('keyReports.length = 0');
+  await key(command.key);
+  assert.equal(await cdp.evaluate(`document.activeElement === ${command.next}`), true,
+    `${command.key} on ${command.target} focuses ${command.next}.`);
+  assert.equal(await cdp.evaluate("optionNode.getAttribute('aria-expanded')"), command.expanded);
+  assert.deepEqual(await cdp.evaluate('[host.edits.length, host.calls.length, host.clears.length]'), [0, 0, 0]);
+}
+
+for (const command of optionCommands) {
+  test(`host-consumed ${command.key} on ${command.target} retains options and the next ordinary command recovers`, async () => {
+    await observeOptionKeys();
+    const before = await prepareOptionCommand(command);
+    await cdp.evaluate('cancelOptionKey = true');
+    await key(command.key);
+    await assertRefusedOptionKey(before, {cancelled:true});
+    await cdp.evaluate('cancelOptionKey = false');
+    await assertOrdinaryOptionCommand(command);
+  });
+}
+
+for (const [modifier, mask] of [['shift', 8], ['control', 2], ['meta', 4], ['alt', 1]]) {
+  test(`real ${modifier} modified options keys add no component cancellation or movement`, async () => {
+    await observeOptionKeys();
+    for (const command of optionCommands) {
+      const before = await prepareOptionCommand(command);
+      await key(command.key, mask);
+      const report = await assertRefusedOptionKey(before);
+      assert.equal(report[modifier], true, 'Chromium delivered the requested modifier.');
+      await assertOrdinaryOptionCommand(command);
+    }
+  });
+}
+
+for (const [signal, init] of [
+  ['isComposing', {isComposing:true}],
+  ['legacy keyCode 229', {keyCode:229}],
+  ['AltGraph', {modifierAltGraph:true}],
+]) {
+  test(`injected ${signal} refuses custom options keys without claiming OS IME conformance`, async () => {
+    await observeOptionKeys();
+    for (const command of optionCommands) {
+      const before = await prepareOptionCommand(command);
+      await cdp.evaluate(`${command.target}.dispatchEvent(new KeyboardEvent('keydown', {
+        key:${JSON.stringify(command.key)}, bubbles:true, cancelable:true, ...${JSON.stringify(init)},
+      }))`);
+      const report = await assertRefusedOptionKey(before, {trusted:false});
+      if (signal === 'isComposing') assert.equal(report.composing, true);
+      if (signal === 'legacy keyCode 229') assert.equal(report.code, 229);
+      if (signal === 'AltGraph') assert.equal(report.altGraph, true);
+      await assertOrdinaryOptionCommand(command);
+    }
+  });
+}
+
+test('injected editor composition lifecycle owns real intervening keys until compositionend', async () => {
+  await observeOptionKeys();
+  await click('button[aria-label="Play options"]');
+  await cdp.evaluate(`editorNode.focus(); editorNode.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));
+    window.beforeKeyFocus = editorNode;`);
+  const before = await cdp.evaluate('optionState()');
+  await key('Escape');
+  const report = await assertRefusedOptionKey(before);
+  assert.equal(report.composing, false, 'The lifecycle guard must work without a per-key composing flag.');
+  assert.notEqual(report.code, 229);
+  assert.deepEqual(await cdp.evaluate('[playNode.disabled, view.refresh()]'), [true, false]);
+  // Moving to another control in this view must not end the lifecycle.
+  await cdp.evaluate('optionNode.focus(); window.beforeKeyFocus = optionNode; keyReports.length = 0');
+  await key('ArrowDown');
+  await assertRefusedOptionKey(before);
+  assert.deepEqual(await cdp.evaluate('[playNode.disabled, view.refresh()]'), [true, false]);
+  await cdp.evaluate(`editorNode.dispatchEvent(new CompositionEvent('compositionend', {bubbles:true}));`);
+  assert.deepEqual(await cdp.evaluate('[playNode.disabled, view.refresh()]'), [false, true]);
+  await assertOrdinaryOptionCommand(optionCommands[1]);
+  await key('End');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate('[host.calls.length, playNode.textContent, document.activeElement === playNode]'), [0, 'Play: Queue', true]);
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate('host.calls'), [{draft:{text:'Summarize the release notes.', revision:'r1'}, action:'queue'}]);
+  await settle(0, {status:'rejected'});
+});
+
+async function addOutsideControl({containFocus = false} = {}) {
+  await cdp.evaluate(`
+    window.outsideNode = document.createElement('button');
+    outsideNode.type = 'button'; outsideNode.id = 'outside'; outsideNode.textContent = 'Outside Text';
+    document.querySelector('main').append(outsideNode);
+    window.outsideFocus = {contained:${containFocus}, received:0, bubbled:0, departures:0};
+    view.element.addEventListener('focusout', event => {
+      if (event.relatedTarget === outsideNode) outsideFocus.departures++;
+    });
+    outsideNode.addEventListener('focusin', event => {
+      outsideFocus.received++;
+      if (outsideFocus.contained) event.stopPropagation();
+    });
+    document.addEventListener('focusin', event => {
+      if (event.target === outsideNode) outsideFocus.bubbled++;
+    });
+  `);
+}
+
+async function leaveAndReturnToEditor() {
+  await click('#outside');
+  assert.equal(await cdp.evaluate('document.activeElement === outsideNode'), true);
+  assert.deepEqual(await cdp.evaluate('[outsideFocus.received, outsideFocus.bubbled]'),
+    [1, await cdp.evaluate('outsideFocus.contained ? 0 : 1')]);
+  await click('.plaina-text-view textarea');
+  assert.equal(await cdp.evaluate('document.activeElement === editorNode'), true);
+}
+
+for (const containFocus of [false, true]) {
+  const focusBoundary = containFocus ? ' with host-contained focusin' : '';
+
+  test(`missed compositionend recovers on departure without remounting or changing canonical draft bytes${focusBoundary}`, async () => {
+    const text = 'Review café 📝\r\n第二行\rLast line\n';
+    await cdp.evaluate(`
+      host.edit(${JSON.stringify(text)}); view.refresh();
+      actions.forEach(Object.freeze); Object.freeze(actions); view.setActions(actions);
+      window.other = makeView(); document.querySelector('main').append(other.element);
+      window.otherEditor = other.element.querySelector('textarea');
+      window.otherPlay = other.element.querySelector('button');
+      editorNode.focus(); editorNode.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));
+    `);
+    await addOutsideControl({containFocus});
+    const requestsBefore = browserRequests.length;
+    assert.deepEqual(await cdp.evaluate('[view.refresh(), other.refresh(), playNode.disabled, otherPlay.disabled]'), [false, true, true, false]);
+    await key('Tab'); // Preview is still inside the same view.
+    assert.equal(await cdp.evaluate("document.activeElement === view.element.querySelector('summary')"), true);
+    assert.deepEqual(await cdp.evaluate('[view.refresh(), playNode.disabled]'), [false, true]);
+    await leaveAndReturnToEditor();
+    assert.equal(await cdp.evaluate('outsideFocus.departures'), 1, 'Text focusout confirms the actual outside destination.');
+    assert.deepEqual(await cdp.evaluate(`[
+      view.refresh(), other.refresh(), playNode.disabled, otherPlay.disabled,
+      editorNode === view.element.querySelector('textarea'), host.draft, editorNode.value,
+      host.edits, host.calls, host.clears,
+    ]`), [true, true, false, false, true, {text, revision:'r2'}, text.replace(/\r\n?/g, '\n'), [], [], []]);
+    await cdp.evaluate('optionNode.focus()');
+    await key('ArrowDown');
+    assert.equal(await cdp.evaluate("document.activeElement.dataset.action"), 'send');
+    await key('End');
+    assert.equal(await cdp.evaluate("document.activeElement.dataset.action"), 'queue');
+    await key('Enter');
+    assert.deepEqual(await cdp.evaluate(`[playNode.textContent, document.activeElement === playNode,
+      [...view.element.querySelectorAll('.plaina-view-options button')].map(item => item.getAttribute('aria-pressed'))]`),
+      ['Play: Queue', true, ['false', 'true', 'false']]);
+    // Let the existing hold interval elapse: navigation/recovery must schedule no send.
+    await delay(500);
+    assert.deepEqual(await cdp.evaluate('[host.edits, host.calls, host.clears]'), [[], [], []]);
+    assert.equal(browserRequests.length, requestsBefore, 'Navigation and recovery issue no browser network requests.');
+    assert.deepEqual(await cdp.evaluate('actions'), [
+      {id:'send', label:'Send now', supported:true}, {id:'queue', label:'Queue', supported:true},
+      {id:'steer', label:'Steer', supported:false, reason:'Recipient does not support steering.'},
+    ]);
+    await key('Enter');
+    assert.deepEqual(await cdp.evaluate('host.calls'), [{draft:{text, revision:'r2'}, action:'queue'}]);
+    await settle(0, {status:'accepted'});
+    assert.deepEqual(await cdp.evaluate('[host.clears, host.draft]'), [['r2'], {text:'', revision:'r3'}]);
+  });
+
+  test(`missed compositionend enables explicit Retry while retaining each failed Unicode multiline buffer${focusBoundary}`, async () => {
+    const text = 'Retain café 📝\n第二行\n';
+    const otherText = 'Other failed buffer 📝\n';
+    await cdp.evaluate(`window.other = makeView(); other.element.id = 'other'; document.querySelector('main').append(other.element);
+      window.otherEditor = other.element.querySelector('textarea'); host.editFails = true;`);
+    await replaceDraft(text);
+    await click('#other textarea');
+    await key('a', process.platform === 'darwin' ? 4 : 2);
+    await cdp.call('Input.insertText', {text:otherText});
+    await click('.plaina-text-view textarea');
+    await addOutsideControl({containFocus});
+    const editsBefore = await cdp.evaluate('host.edits');
+    assert.ok(editsBefore.includes(text) && editsBefore.includes(otherText));
+    await cdp.evaluate(`editorNode.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));`);
+    assert.deepEqual(await cdp.evaluate('[retryNode.disabled, playNode.disabled, view.refresh()]'), [true, true, false]);
+    // A disabled Retry can blur to body. A later real outside focus still recovers.
+    await click('.plaina-text-view .plaina-view-toolbar button:nth-child(3)');
+    assert.deepEqual(await cdp.evaluate('[retryNode.disabled, host.edits]'), [true, editsBefore]);
+    assert.equal(await cdp.evaluate('document.activeElement === document.body'), true,
+      'A disabled Retry blurs to body without confirming an outside focus destination.');
+    await leaveAndReturnToEditor();
+    assert.equal(await cdp.evaluate('outsideFocus.departures'), 0, 'Outside focus after a null-target blur needs independent observation.');
+    assert.deepEqual(await cdp.evaluate(`[retryNode.hidden, retryNode.disabled, playNode.disabled,
+      view.refresh(), other.refresh(), editorNode.value, otherEditor.value, host.edits, host.draft, host.calls, host.clears]`),
+      [false, false, true, false, false, text, otherText, editsBefore,
+        {text:'Summarize the release notes.', revision:'r1'}, [], []]);
+    await cdp.evaluate('host.editFails = false');
+    await click('.plaina-text-view .plaina-view-toolbar button:nth-child(3)');
+    assert.deepEqual(await cdp.evaluate('[host.draft, editorNode.value, otherEditor.value, host.edits, host.calls, host.clears, playNode.disabled]'),
+      [{text, revision:'r2'}, text, otherText, [...editsBefore, text], [], [], false]);
+    await click('.plaina-text-view .plaina-view-toolbar button');
+    assert.deepEqual(await cdp.evaluate('host.calls'), [{draft:{text, revision:'r2'}, action:'send'}]);
+    await settle(0, {status:'rejected'});
+  });
+
+  for (const outcome of ['pending', 'unknown']) {
+    test(`composition departure preserves the ${outcome} submission fence and revision-checked clearing${focusBoundary}`, async () => {
+      await click('.plaina-view-toolbar button');
+      const text = 'Newer unsent café 📝\n第二行\n';
+      await replaceDraft(text);
+      if (outcome === 'unknown') await settle(0, {status:'unknown'});
+      await addOutsideControl({containFocus});
+      const editsBefore = await cdp.evaluate('host.edits');
+      const draft = {text, revision:`r${1 + editsBefore.length}`};
+      await cdp.evaluate(`editorNode.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));`);
+      assert.equal(await cdp.evaluate('view.refresh()'), false);
+      await leaveAndReturnToEditor();
+      assert.deepEqual(await cdp.evaluate('[view.refresh(), playNode.disabled, host.edits, host.calls.length, host.clears, host.draft, editorNode.value]'),
+        [true, true, editsBefore, 1, [], draft, text]);
+      await click('.plaina-view-toolbar button');
+      assert.deepEqual(await cdp.evaluate('[host.edits, host.calls.length, host.clears]'), [editsBefore, 1, []]);
+      if (outcome === 'pending') await settle(0, {status:'accepted'});
+      else {
+        assert.equal(await cdp.evaluate(`view.resolveSubmission({...host.calls[0]}, {status:'accepted'})`), false);
+        assert.equal(await cdp.evaluate('playNode.disabled'), true);
+        assert.equal(await cdp.evaluate(`view.resolveSubmission(host.calls[0], {status:'accepted'})`), true);
+      }
+      assert.deepEqual(await cdp.evaluate('[host.calls.length, host.clears, host.draft, editorNode.value, playNode.disabled]'),
+        [1, ['r1'], draft, text, false]);
+      await click('.plaina-view-toolbar button');
+      assert.deepEqual(await cdp.evaluate('host.calls'), [
+        {draft:{text:'Summarize the release notes.', revision:'r1'}, action:'send'},
+        {draft, action:'send'},
+      ]);
+      await settle(1, {status:'rejected'});
+    });
+  }
+}
+
+test('destroyed Text key and composition listeners stay inactive after retained DOM is reattached', async () => {
+  await observeOptionKeys();
+  await click('button[aria-label="Play options"]');
+  await cdp.evaluate(`
+    window.retainedRoot = view.element;
+    view.destroy(); document.querySelector('main').prepend(retainedRoot);
+    editorNode.focus(); editorNode.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));
+    window.beforeKeyFocus = editorNode;
+  `);
+  const before = await cdp.evaluate('optionState()');
+  await key('Escape');
+  await assertRefusedOptionKey(before);
+  await cdp.evaluate('optionNode.focus(); window.beforeKeyFocus = optionNode; keyReports.length = 0');
+  await key('ArrowDown');
+  await assertRefusedOptionKey(before);
+  await click('.plaina-view-options button');
+  await click('.plaina-view-toolbar button');
+  await addOutsideControl();
+  await leaveAndReturnToEditor();
+  assert.deepEqual(await cdp.evaluate('[host.edits, host.calls, host.clears, playNode.disabled, view.refresh()]'), [[], [], [], false, false]);
+});
 
 test('asset entrypoints load scoped CSS and the same named factories without source fallback', async () => {
   assert.equal(await cdp.evaluate(`getComputedStyle(view.element).display`), 'grid');
