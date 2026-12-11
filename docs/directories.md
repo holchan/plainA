@@ -150,8 +150,16 @@ From the checkout, using the assigned dependency interpreter:
 C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -B -m pytest tests/test_directories.py tests/test_file_catalog.py tests/test_file_watch.py tests/test_node_library.py tests/test_definitions.py -q -p no:cacheprovider
 ```
 
-Native symlink tests require the host's symlink capability, including privileges
-on Windows. Report that coverage separately; a missing prerequisite and skip
-does not establish conformance. The native `other` test uses a FIFO only on hosts
-supporting `os.mkfifo`. Delegating fault-injection tests preserve real enumeration
-and metadata operations while testing closure, failure and explicit recovery.
+Native link tests record platform coverage separately. Successful symlink creation
+requires real file, directory, dangling and selected-root symlink assertions. A
+Windows privilege refusal (`WinError 1314`) instead requires unchanged scratch
+bytes, no created link and a complete empty observation; it establishes no
+symlink classification conformance. Other creation failures fail the test.
+Windows also requires a real scratch junction, nonfollowing child metadata and
+lexical selected-root resolution. POSIX hosts require a real FIFO classified as
+`other`; Windows has no `os.mkfifo`, so junction coverage establishes neither
+FIFO nor `other` conformance there. These are explicit platform scenarios, with
+no skipped tests. JUnit properties `symlink_coverage` and
+`special_entry_coverage` retain the observed coverage. Delegating fault-injection
+tests preserve real enumeration and metadata operations while testing closure,
+failure and explicit recovery.

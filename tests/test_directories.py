@@ -268,31 +268,95 @@ def test_native_name_unicode_failure_closes_and_recovers(disk, monkeypatch):
     assert list_directory(str(root)) == expected
 
 
-def test_real_symlinks_are_nonfollowing_and_selected_root_keeps_lexical_identity(tmp_path):
+def test_native_symlink_capability_and_nonfollowing_classification(tmp_path, record_property):
     root, outside = tmp_path / "links", tmp_path / "outside"
     root.mkdir()
     outside.mkdir()
     (outside / "data").write_bytes(b"outside body")
+    before = effects(tmp_path)
     try:
         (root / "file-link").symlink_to(outside / "data")
+    except OSError as error:
+        # Windows may deny this specific native capability. This branch proves
+        # refusal and unchanged disk, never successful symlink classification.
+        assert os.name == "nt" and error.winerror == 1314
+        record_property("symlink_coverage", "unavailable: Windows privilege refusal 1314")
+        assert effects(tmp_path) == before
+        assert not os.path.lexists(root / "file-link")
+        assert list_directory(str(root)) == {"path": str(root), "entries": []}
+    else:
+        # Once the prerequisite succeeds, every remaining fixture is required.
         (root / "directory-link").symlink_to(outside, target_is_directory=True)
         (root / "dangling-link").symlink_to(outside / "missing")
         alias = tmp_path / "root-link"
         alias.symlink_to(root, target_is_directory=True)
-    except (OSError, NotImplementedError) as error:
-        pytest.skip(f"Native symlink prerequisite unavailable on {os.name}: {type(error).__name__}")
-    assert list_directory(str(alias)) == {"path": str(alias), "entries": [
-        {"name": "dangling-link", "path": str(alias / "dangling-link"), "kind": "symlink"},
-        {"name": "directory-link", "path": str(alias / "directory-link"), "kind": "symlink"},
-        {"name": "file-link", "path": str(alias / "file-link"), "kind": "symlink"}]}
+        record_property("symlink_coverage", "real file, directory, dangling and selected-root symlinks")
+        assert list_directory(str(alias)) == {"path": str(alias), "entries": [
+            {"name": "dangling-link", "path": str(alias / "dangling-link"), "kind": "symlink"},
+            {"name": "directory-link", "path": str(alias / "directory-link"), "kind": "symlink"},
+            {"name": "file-link", "path": str(alias / "file-link"), "kind": "symlink"}]}
+    assert (outside / "data").read_bytes() == b"outside body"
 
 
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Native FIFO prerequisite unavailable")
-def test_native_nonregular_entry_is_other_without_opening(tmp_path, monkeypatch):
-    os.mkfifo(tmp_path / "pipe")
-    with native_observer(monkeypatch, tmp_path):
-        assert list_directory(str(tmp_path)) == {"path": str(tmp_path), "entries": [
-            {"name": "pipe", "path": str(tmp_path / "pipe"), "kind": "other"}]}
+def windows_junction(link, target):
+    """Create a scratch mount-point reparse entry without a shell or privilege change."""
+    import ctypes
+    from ctypes import wintypes
+    import struct
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    kernel.DeviceIoControl.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    substitute = ("\\??\\" + str(target)).encode("utf-16-le")
+    printable = str(target).encode("utf-16-le")
+    names = substitute + b"\0\0" + printable + b"\0\0"
+    data = struct.pack("<IHHHHHH", 0xA0000003, 8 + len(names), 0,
+                       0, len(substitute), len(substitute) + 2, len(printable)) + names
+    link.mkdir()
+    handle = kernel.CreateFileW(str(link), 0x40000000, 7, None, 3, 0x02200000, None)
+    assert handle != wintypes.HANDLE(-1).value, ctypes.get_last_error()
+    try:
+        returned = wintypes.DWORD()
+        assert kernel.DeviceIoControl(handle, 0x900A4, data, len(data), None, 0,
+                                      ctypes.byref(returned), None), ctypes.get_last_error()
+    finally:
+        assert kernel.CloseHandle(handle), ctypes.get_last_error()
+
+
+def test_native_special_entries_use_nonfollowing_metadata(tmp_path, monkeypatch, record_property):
+    if os.name == "nt":
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "private.txt").write_bytes(b"outside body")
+        root = tmp_path / "selected"
+        root.mkdir()
+        junction = root / "junction"
+        windows_junction(junction, outside)
+        assert junction.lstat().st_reparse_tag == 0xA0000003
+        with native_observer(monkeypatch, root) as counts:
+            assert list_directory(str(root)) == {"path": str(root), "entries": [
+                {"name": "junction", "path": str(junction), "kind": "directory"}]}
+        assert counts["scans"] == [str(root)]
+        assert counts["metadata"] == ["junction"]
+        # Selecting the root follows the junction, preserving its lexical path.
+        with native_observer(monkeypatch, junction) as counts:
+            assert list_directory(str(junction)) == {"path": str(junction), "entries": [
+                {"name": "private.txt", "path": str(junction / "private.txt"), "kind": "file"}]}
+        assert counts["scans"] == [str(junction)]
+        assert (outside / "private.txt").read_bytes() == b"outside body"
+        record_property("special_entry_coverage", "real Windows junction; native FIFO unavailable")
+    else:
+        os.mkfifo(tmp_path / "pipe")
+        with native_observer(monkeypatch, tmp_path):
+            assert list_directory(str(tmp_path)) == {"path": str(tmp_path), "entries": [
+                {"name": "pipe", "path": str(tmp_path / "pipe"), "kind": "other"}]}
+        record_property("special_entry_coverage", "real native FIFO classified as other")
 
 
 @pytest.mark.parametrize("tagged", [None, {"kind": "text", "value": "x"},
