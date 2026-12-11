@@ -1,0 +1,125 @@
+# Compose a saved execution output
+
+Use `plaina.saved_outputs.saved_output_definition(code, kind)` to read one exact
+saved occurrence and output port as an ordinary node. Supported kinds are `text`,
+`json`, `ref`, and `capture`. Publish a retained capture of the installed
+`plaina.saved_outputs` source with its real source digest and installed artifact
+identity through `definition.put`, then place and wire the returned definition.
+Constructing a definition performs no registration or read.
+
+Every reader has a required generic tagged-JSON `request` input, a one/null-schema
+`run` action and a typed `value` output. State and defaults are empty; behavior is
+`read` with `local_read`. The retained `execute_text`, `execute_json`, `execute_ref`
+or `execute_capture` entrypoint fixes the kind independently of mutable settings.
+Unsupported kinds fail with `invalid_declaration`.
+
+The complete input envelope is:
+
+```json
+{"kind":"json","value":{"execution":{"workspace":"workspace-id","object":"execution-id"},"port":"value"}}
+```
+
+Its payload must contain exactly `execution` (a public execution Ref) and `port`
+(a nonempty strict-Unicode string). Port names are literal: `run`, `Run`, spaces,
+punctuation and Unicode are distinct. There is no trimming, pattern matching,
+case folding, unknown-ID fallback or latest-result selection. The entire payload
+is detached and bounded to 65,536 UTF-8 JSON bytes, depth 16 and 16,384 values,
+including object keys. The complete returned Observation is validated, detached
+and subject to serialization limits (1 MiB, depth 64, 100,000 values) and the
+Runtime's cumulative evaluation/execution budgets. Overflow fails with no
+truncated or empty substitute.
+
+## Historical Text and JSON composition
+
+Explicitly run a Text node to retain its current value and save the execution Ref
+from the accepted receipt. An editable JSON selector node can emit the request
+above and connect to a saved Text reader. Connect its `value` to Join's `parts`
+and Join to `node_library`'s `encode_text` input. Selecting the first saved value
+continues to produce its original text and UTF-8 octets after the Text state is
+edited and another occurrence is captured. CRLF, null characters and non-BMP
+Unicode remain literal text. Submit the encoder's `run` action to save those
+historical octets as later explicit work; this creates only an encoder occurrence
+and does not run the original Text producer, reader or Join as actions.
+
+A saved JSON reader connects directly to `node_library`'s Select or Encode JSON.
+JSON null, false, integer zero, floating-point values and negative zero retain
+their types and signs. Select paths are arrays of literal keys/indexes; a key
+such as `a/b.compass` is not interpreted as a path expression. See
+[node library](node-library.md) for those consumers and
+[runtime](runtime.md) for public command shapes.
+
+Outputs use the public tagged Value envelopes:
+
+| Kind | Envelope |
+| --- | --- |
+| Text | `{"kind":"text","value":"old\r\ncompass 🧭"}` |
+| JSON | `{"kind":"json","value":{"items":[null,false,0,1.0,-0.0]}}` |
+| Ref | `{"kind":"ref","value":{"workspace":"w","object":"file-id"}}` |
+| Capture | `{"kind":"capture","value":{"workspace":"w","object":"capture-id"}}` |
+
+Ref and capture readers return the saved identity without dereferencing its
+target. A saved successful decision is data; reading it grants no fresh dispatch
+permission and establishes no provider completion.
+
+## Evidence, capture and reopening
+
+The reader delegates once to `Runtime.read(kind="execution_output")`, preserving
+the saved value's original Sources. These can include the original state,
+definitions and retained input captures. Runtime additionally attaches the
+consumed selector's Sources and the reader's definition evidence. Those describe
+the historical data and the new selection separately. The reader creates no
+execution Source or new value digest and owns no second history store.
+
+When downstream work is submitted, Runtime preserves original state Sources as
+historical evidence rather than requiring their revisions to remain current.
+State actually read during input resolution, including the editable selector,
+is rechecked under the admission lock. A concurrent selector edit rejects the
+pending submission with `conflict`; an edit to the historical producer does not.
+The downstream occurrence retains the chosen input and its original Sources.
+
+Previewing the reader or its value consumers creates no execution and never
+evaluates the selected producer, loads its code or refreshes a live File. An
+explicit reader `run` saves only the reader's own occurrence, chosen value and
+consumed selector. Change the selector with `state.compare_set` and submit a
+fresh reader command ID to capture a different selection. Earlier reader results
+and their consumed selection stay exact. Close and reopen the workspace to read
+those results independently of current code or placement. Replaying the original
+accepted command returns its receipt without another saved read or execution;
+different arguments under the same ID fail with `command_conflict`.
+
+A composition binding with `read="result"` refers to a child's result inside
+its containing action frame. A saved-output reader instead names an independent
+historical occurrence and needs no containing action frame. See
+[run history](run-history.md) for browsing retained occurrences.
+
+## Refusals and correction
+
+Malformed selectors fail with `invalid_selection`, invalid Unicode with
+`invalid_utf8`, and budget overflow with `size_limit`. The wrong saved Value kind
+fails with the fixed `invalid_result` message. Runtime preserves
+`missing_reference`, `not_terminal`, `execution_unsuccessful`, `missing_port` and
+native integrity/storage refusals. Neither failed nor interrupted/unknown-dispatch
+producer work becomes a successful value.
+
+Malformed tagged inputs can be refused before reader admission. An admissible
+JSON request whose selection fails is accepted as reader work, then retained as
+a failed occurrence with null outputs. Correct the selection, or independently
+let the real producer settle, then submit a fresh reader ID. The reader never
+waits, cancels, retries, reconciles or upgrades producer state. Earlier failures
+survive reopening. Unknown dispatch still needs reconciliation by its actual
+execution owner before a potentially duplicate effect.
+
+## Installed verification
+
+Build a wheel from a task-owned temporary source copy, then install with
+`pip install --no-index --no-deps --target <isolated-target> <wheel>` using the
+declared dependency interpreter. Set `PYTHONPATH` to that target before running:
+
+```text
+python -B -m pytest tests/test_saved_outputs.py tests/test_node_library.py tests/test_run_history.py tests/test_runtime.py tests/test_definitions.py -q -p no:cacheprovider
+```
+
+The saved-output suite requires a non-null artifact identity, compares installed
+`saved_outputs.py` bytes independently with the candidate, and publishes actual
+installed source through real FileStore commands. It has no prerequisite on
+`capture_nodes` and never fabricates an artifact digest.
