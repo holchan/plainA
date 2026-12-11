@@ -525,6 +525,292 @@ def test_stalled_body_times_out_without_invoking_runtime(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("shutdown", [False, True], ids=["restore-capacity", "shutdown"])
+def test_body_budget_bounds_continuing_transmission(tmp_path, monkeypatch, shutdown):
+    monkeypatch.setattr(host, "MAX_CONNECTIONS", 1)
+    monkeypatch.setattr(host, "REQUEST_TIMEOUT", 0.3)
+    body_budget = 4 if shutdown else 0.6
+    # Keep the behavioral regression runnable against the original reader too.
+    monkeypatch.setattr(host, "BODY_TIMEOUT", body_budget, raising=False)
+    monkeypatch.setattr(host, "ERROR_CLEANUP_TIMEOUT", 0.25)
+    workspace = tmp_path / "workspace"
+    server = host.WorkspaceServer(workspace, port=0)
+    body_started, transmitting, stop, finished, closed = (threading.Event() for _ in range(5))
+    handlers, invocations = [], []
+    process, acquire, invoke = server.process_request_thread, host._Handler._body, server.runtime.invoke
+
+    def track_handler(request, address):
+        handlers.append(threading.current_thread())
+        try:
+            process(request, address)
+        finally:
+            finished.set()  # process_request_thread has released the sole slot.
+
+    def track_body(handler):
+        body_started.set()
+        return acquire(handler)
+
+    def track_invoke(command):
+        invocations.append(command)
+        return invoke(command)
+
+    def close():
+        server.shutdown()
+        server.server_close()
+        closed.set()
+
+    serving_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+    closer = threading.Thread(target=close)
+    peer = sender = response = None
+    try:
+        effect = workspace / "effect.txt"
+        effect.write_bytes(b"before\n")
+        target = history_node(server.runtime, '''
+def execute(context, inputs):
+    with (context.runtime.workspace.path / "effect.txt").open("ab") as stream:
+        stream.write(b"explicit effect\\n")
+    return {"value": {"kind": "text", "value": "done"}}
+''', effects=["local_commit"])
+        submission = {"id": "unfinished-body", "op": "execution.submit", "args": {
+            "target": {"node": target, "port": "run"}, "inputs": {}, "parent": None,
+            "expected_definition": server.runtime.inspect(target)["body"]["definition"]["revision"]}}
+        body = json.dumps(submission).encode()
+        database = server.runtime.workspace.database
+        before = durable_rows(database)
+        monkeypatch.setattr(server, "process_request_thread", track_handler)
+        monkeypatch.setattr(host._Handler, "_body", track_body)
+        monkeypatch.setattr(server.runtime, "invoke", track_invoke)
+        serving_thread.start()
+        peer = socket.create_connection(server.server_address, timeout=3)
+        started = time.monotonic()
+        peer.sendall((f"POST /api/command HTTP/1.1\r\nHost: 127.0.0.1:{server.server_port}\r\n"
+                      f"Content-Type: application/json\r\nContent-Length: {len(body) + 65536}\r\n\r\n"
+                      ).encode() + body[:-1])
+        assert body_started.wait(1)
+
+        def send_slowly():
+            count = 0
+            while not stop.wait(0.01):  # Progress is much faster than REQUEST_TIMEOUT.
+                try:
+                    peer.sendall(b" ")  # Keep JSON incomplete and far below Content-Length.
+                except OSError:
+                    return
+                count += 1
+                if count == 3:
+                    transmitting.set()
+
+        sender = threading.Thread(target=send_slowly)
+        sender.start()
+        assert transmitting.wait(1)
+        # Shutdown must beat even the shortened total body deadline.
+        deadline = time.monotonic() + 1.5 if shutdown else started + body_budget + 0.25 + 1.5
+        if shutdown:
+            closer.start()
+        peer.settimeout(max(0.01, deadline - time.monotonic()))
+        response = HTTPResponse(peer)
+        response.begin()
+        assert response.status == 408
+        assert response.getheader("Content-Type") == "application/json; charset=utf-8"
+        assert response.getheader("Connection") == "close"
+        data = response.read()
+        assert len(data) == int(response.getheader("Content-Length"))
+        assert json.loads(data) == {"error": {"code": "request_timeout",
+            "message": "Request body timed out", "refs": [], "evidence": []}}
+        if not shutdown:
+            assert time.monotonic() >= started + body_budget
+        assert finished.wait(max(0, deadline - time.monotonic())), "Trickling body retained capacity"
+        for handler in tuple(handlers):
+            handler.join(max(0, deadline - time.monotonic()))
+            assert not handler.is_alive()
+        if shutdown:
+            assert closed.wait(max(0, deadline - time.monotonic())), "Shutdown waited for body completion"
+            closer.join(max(0, deadline - time.monotonic()))
+            serving_thread.join(max(0, deadline - time.monotonic()))
+            assert not closer.is_alive() and not serving_thread.is_alive()
+            with open_workspace(workspace):
+                assert durable_rows(database) == before
+        else:
+            with closing(HTTPConnection("127.0.0.1", server.server_port,
+                                        timeout=max(0.01, deadline - time.monotonic()))) as fresh:
+                fresh.request("GET", "/api/describe")
+                admitted = fresh.getresponse()
+                assert admitted.status == 200
+                assert json.loads(admitted.read())["id"] == "plaina.local/1"
+            for handler in tuple(handlers):
+                handler.join(max(0, deadline - time.monotonic()))
+                assert not handler.is_alive()
+        assert time.monotonic() < deadline
+        assert not stop.is_set() and peer.fileno() != -1  # No client EOF released the handler.
+        assert invocations == []
+        assert durable_rows(database) == before
+        assert effect.read_bytes() == b"before\n"
+        if not shutdown:
+            # Only an explicit complete fresh request may dispatch the rejected command.
+            receipt = api(server, "POST", "/api/command", submission)
+            assert receipt["disposition"] == "accepted" and receipt["error"] is None
+            assert invocations == [submission]
+            assert effect.read_bytes() == b"before\nexplicit effect\n"
+    finally:
+        stop.set()
+        if peer is not None:
+            try:
+                peer.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            peer.close()
+        if response is not None:
+            response.close()
+        if sender is not None:
+            sender.join(2)
+        if serving_thread.ident is not None:
+            if closer.ident is None:
+                closer.start()
+            closer.join(5)
+            serving_thread.join(5)
+        else:
+            server.server_close()
+        for handler in handlers:
+            handler.join(2)
+        assert sender is None or not sender.is_alive()
+        assert not closer.is_alive() and not serving_thread.is_alive()
+        assert all(not handler.is_alive() for handler in handlers)
+
+
+def test_multichunk_unicode_body_completes_before_budget_and_leaf_drains_after_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(host, "MAX_CONNECTIONS", 1)
+    monkeypatch.setattr(host, "REQUEST_TIMEOUT", 0.5)
+    body_budget = 1.0
+    monkeypatch.setattr(host, "BODY_TIMEOUT", body_budget)
+    workspace = tmp_path / "workspace"
+    server = host.WorkspaceServer(workspace, port=0)
+    body_started, body_complete, closing_started, closed = (threading.Event() for _ in range(4))
+    handlers, invocations, receipts, acquired_at = [], [], [], []
+    process, acquire, invoke = server.process_request_thread, host._Handler._body, server.runtime.invoke
+    release = workspace / "release"
+
+    def track_handler(request, address):
+        handlers.append(threading.current_thread())
+        process(request, address)
+
+    def track_body(handler):
+        body_started.set()
+        result = acquire(handler)
+        acquired_at.append(time.monotonic())
+        body_complete.set()
+        return result
+
+    def track_invoke(command):
+        invocations.append(command)
+        receipt = invoke(command)
+        receipts.append(receipt)
+        return receipt
+
+    def close():
+        server.shutdown()
+        closing_started.set()
+        server.server_close()
+        closed.set()
+
+    serving_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+    closer = threading.Thread(target=close)
+    peer = response = None
+    try:
+        target = history_node(server.runtime, '''
+import time
+
+def execute(context, inputs):
+    path = context.runtime.workspace.path
+    marker = path / "entering"
+    marker.write_bytes(b"running")
+    marker.replace(path / "entered")
+    watchdog = time.monotonic() + 10
+    while not (path / "release").exists():
+        if time.monotonic() >= watchdog:
+            raise RuntimeError("Test did not release the trusted leaf")
+        time.sleep(0.01)
+    with (path / "effect.txt").open("ab") as stream:
+        stream.write(b"one effect\\n")
+    return {"value": {"kind": "text", "value": "caf\u00e9 \U0001f600"}}
+''', effects=["local_commit"])
+        submission = {"id": "multichunk-\U0001f600", "op": "execution.submit", "args": {
+            "target": {"node": target, "port": "run"}, "inputs": {}, "parent": None,
+            "expected_definition": server.runtime.inspect(target)["body"]["definition"]["revision"]}}
+        body = json.dumps(submission, ensure_ascii=False).encode("utf-8")
+        split = body.index("\U0001f600".encode("utf-8"))
+        # Split a four-byte codepoint across four separate network writes.
+        chunks = [body[:split + 1], body[split + 1:split + 2], body[split + 2:split + 3],
+                  body[split + 3:split + 4], body[split + 4:]]
+        monkeypatch.setattr(server, "process_request_thread", track_handler)
+        monkeypatch.setattr(host._Handler, "_body", track_body)
+        monkeypatch.setattr(server.runtime, "invoke", track_invoke)
+        serving_thread.start()
+        peer = socket.create_connection(server.server_address, timeout=4)
+        started = time.monotonic()
+        peer.sendall((f"POST /api/command HTTP/1.1\r\nHost: 127.0.0.1:{server.server_port}\r\n"
+                      f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+                      ).encode() + chunks[0])
+        assert body_started.wait(1)
+        for index, chunk in enumerate(chunks[1:], 1):
+            # Finish at 80% of the total budget, below each inactivity interval.
+            threading.Event().wait(max(0, started + index * body_budget * 0.2 - time.monotonic()))
+            peer.sendall(chunk)
+        assert body_complete.wait(1)
+        assert acquired_at[0] < started + body_budget
+        entered = workspace / "entered"
+        watchdog = time.monotonic() + 2
+        while not entered.exists() and time.monotonic() < watchdog:
+            closed.wait(0.01)
+        assert entered.exists(), {"invocations": invocations, "receipts": receipts}
+        assert entered.read_bytes() == b"running"
+        closer.start()
+        assert closing_started.wait(1)
+        with pytest.raises(ValueError, match="foreground host"):
+            open_workspace(workspace)
+        # A real trusted leaf stays running past the body budget during shutdown.
+        assert not closed.wait(body_budget + 0.1)
+        assert invocations == [submission]
+        assert not (workspace / "effect.txt").exists()
+        release.write_bytes(b"finish")
+        response = HTTPResponse(peer)
+        response.begin()
+        assert response.status == 200
+        receipt = json.loads(response.read())
+        assert receipt["disposition"] == "accepted" and receipt["error"] is None
+        assert closed.wait(2)
+        closer.join(2)
+        serving_thread.join(2)
+        for handler in handlers:
+            handler.join(2)
+            assert not handler.is_alive()
+        assert not closer.is_alive() and not serving_thread.is_alive()
+        with open_workspace(workspace) as reopened:
+            execution = receipt["refs"]["execution"]
+            assert reopened.inspect(execution)["body"]["status"] == "succeeded"
+            assert reopened.read({"kind": "execution_output", "execution": execution,
+                                  "port": "value"})["value"] == {"kind": "text", "value": "caf\u00e9 \U0001f600"}
+            with closing(sqlite3.connect(reopened.workspace.database)) as database:
+                assert database.execute("SELECT count(*) FROM objects WHERE kind='execution'").fetchone() == (1,)
+        assert (workspace / "effect.txt").read_bytes() == b"one effect\n"
+        assert invocations == [submission]
+    finally:
+        release.write_bytes(b"finish")
+        if peer is not None:
+            peer.close()
+        if response is not None:
+            response.close()
+        if serving_thread.ident is not None:
+            if closer.ident is None:
+                closer.start()
+            closer.join(5)
+            serving_thread.join(5)
+        else:
+            server.server_close()
+        for handler in handlers:
+            handler.join(2)
+        assert not closer.is_alive() and not serving_thread.is_alive()
+        assert all(not handler.is_alive() for handler in handlers)
+
+
+@pytest.mark.parametrize("shutdown", [False, True], ids=["restore-capacity", "shutdown"])
 @pytest.mark.parametrize("refusal,status,code,message", [
     ("Content-Length: 1\r\n", 400, "invalid_body", "One decimal Content-Length is required"),
     ("Origin: https://remote.example\r\n", 403, "forbidden_origin", "Cross-origin access is unavailable"),
