@@ -35,6 +35,7 @@ workers may enter or finish callback code in a different order.
 | `jobs()` | Tuple of retained snapshots in submission order. |
 | `wait(id, timeout=None)` | Terminal snapshot. An elapsed wait raises `TimeoutError` and leaves the job untouched; it does not establish an unknown effect or cancel work. |
 | `wait_any(job_ids, timeout=None)` | One retained terminal snapshot from the selected IDs, in caller selection order when several are terminal. Validates the whole selection before returning; neither consumes nor forgets results. |
+| `wait_all(job_ids, timeout=None)` | One tuple of retained terminal snapshots for every selected ID, in caller selection order. Validates the whole selection before returning; neither consumes nor forgets results. |
 | `cancel(id)` | `True` only if cancellation wins the atomic race with worker claim. Removes queued work and immediately frees a queue slot. Returns `False` for running or terminal jobs. |
 | `forget(id)` | Remove and return a terminal record, freeing a retained-record slot. Active jobs raise `ValueError`. No records are automatically evicted. |
 | `shutdown(wait=True, cancel_pending=False)` | Reject new submissions, drain accepted work and join all workers. With `cancel_pending=True`, cancel unclaimed work. With `wait=False`, return while running callbacks continue and publish their actual results. A later call can join them. |
@@ -47,7 +48,7 @@ detached JSON. Capture/copy mutable inputs explicitly before submitting when
 later edits must not affect a run. Results are not automatically logged or
 serialized; handle their potentially sensitive contents accordingly.
 
-Both `wait` and `wait_any` accept `timeout=None` for indefinite observation, or a
+`wait`, `wait_any` and `wait_all` accept `timeout=None` for indefinite observation, or a
 finite nonnegative built-in `int` or `float` in seconds. Booleans, numeric
 subclasses, negative values, NaN, infinity and other types raise `ValueError`,
 even when the selected job is already terminal. This deliberately replaces
@@ -112,6 +113,20 @@ pre-claim cancellation wakes observers. If any selected ID is forgotten before
 the observer next checks under the queue lock, it raises `KeyError`, even when
 another selected result is ready. If observation wins that race, it returns
 the retained snapshot; callers coordinate removal with other observers.
+
+`wait_all` observes a selected batch as one bounded operation. It returns only
+when every selected job is terminal (`completed`, `failed`, `unknown` or
+`cancelled`), preserving selection order even when callbacks finish in another
+order. A missing or forgotten ID raises `KeyError`
+after the complete selection has been validated; an invalid timeout raises
+`ValueError` even if all selected jobs are already terminal. The timeout is one
+monotonic budget for the batch, rather than a separate budget per callback, and
+an expired budget raises `TimeoutError` without changing any job. Large finite
+budgets are safe because native condition waits are capped at
+`threading.TIMEOUT_MAX`. A callback cannot wait for unfinished work in its own
+executor. The returned tuple and snapshots are observations only: the
+foreground owner still validates outcomes and owns publication or other
+external effects.
 
 This is in-memory observation within one executor. The foreground host still
 owns outcome validation, publication and retention; keeping a returned snapshot
