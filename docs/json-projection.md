@@ -1,8 +1,9 @@
-# Project a field or column from JSON records
+# JSON record projection
 
-`plaina.json_projection` selects one literal path from every member of a supplied
-JSON list. It preserves row order, duplicates, present nulls and nested selected
-values. For example:
+`plaina.json_projection.project_values(values, path)` selects one literal nested
+path independently from every supplied JSON value. It returns one detached list
+in input order, preserving duplicates, nulls, selected nested arrays/objects,
+integer versus float types and floating zero signs.
 
 ```python
 from plaina.json_projection import project_values
@@ -15,132 +16,128 @@ assert project_values([
 assert project_values([[0, False], ["x", None]], [1]) == [False, None]
 ```
 
-This transforms supplied JSON and preserves consumed provenance. It does not
-parse records, invoke per-member actions, refresh Files or activate consumers.
-Use existing Decode JSON and Encode JSON nodes for wire text. A typical editable
-composition is Text → Decode JSON → projection → Encode JSON → explicit sink.
-No CSV or JSON Lines adapter is required.
+`values` must be a built-in list of 0–1024 built-in JSON values. `path` must be a
+built-in list of 0–32 built-in strict-Unicode strings or nonnegative integers;
+booleans and subclasses are refused. Strings select exact object keys; integers
+select exact array indices. `""`, `"0"`, `"__proto__"`, `"a/b"` and `"a.b"` are literal
+keys. There is no trimming, normalization, coercion, dot/slash interpretation,
+flattening, reference dereferencing, skipped record or default. Present null is
+successful; any missing key, out-of-range index or wrong container fails the
+whole projection. Empty path copies the entire input list. Empty input returns
+`[]` only after validating the entire path.
 
-## Helper and ports
+Before traversal, the complete combined `{"values": values, "path": path}` request
+is validated and detached through public strict serialization with inclusive
+`Limits(max_bytes=65536, max_depth=16, max_values=16384)`. Unselected fields and
+later rows count too. Keys count as values; the request wrapper contributes to
+nesting, value and byte budgets. The complete selected list is validated with
+the same limits and the ordinary Runtime Observation contract. Runtime's
+existing observation and cumulative execution limits also apply. Projection
+cannot expand a validated input into a larger JSON list, but retained provenance
+and enclosing executions still consume Runtime budgets.
 
-`project_values(values, path)` accepts a built-in list of 0–1024 built-in JSON
-values and a built-in list of 0–32 path segments. Each segment must be a built-in
-strict-Unicode string or nonnegative integer; booleans and subclasses are refused.
-String segments select exact object keys, integer segments exact array indices.
-The keys `""`, `"0"`, `"__proto__"`, `"a/b"` and `"a.b"` are literal keys. There
-is no trimming, Unicode normalization, dot/slash expression syntax, coercion,
-flattening, default value, row skipping or opaque-reference dereferencing.
+Malformed types/paths, nonfinite numbers, unsupported or cyclic containers yield
+payload-free `ApiError("invalid_command", ...)`; failed member selection yields
+`invalid_selection`, invalid Unicode yields `invalid_utf8`, and count, depth,
+value, byte or numeric-conversion excess yields `size_limit`. A refusal returns
+no partial list or fallback null and does not mutate inputs or earlier results.
 
-An empty path returns a detached copy of the complete input list. An empty input
-returns `[]` after validating the entire path. A missing key, out-of-range index
-or wrong intermediate container in any row refuses the entire call. Present null
-is successful. Integer versus float and floating zero signs survive. Inputs,
-separate results and duplicate selected containers do not share mutable ownership.
-Trusted callers must not mutate arguments concurrently with a call.
+## Ordinary node ports
 
-`projection_definition(code)` returns a detached declaration. It changes only
-the supplied Code record's `entrypoint` to `execute_project`, without source
-access, registration or evaluation. Publish the actual module bytes as retained
-source, naming their SHA256 and the installed wheel artifact SHA256. Runtime
-validates those pins at publication and uses its existing Python leaf ABI.
+`projection_definition(code)` returns a detached definition with pure behavior,
+`effects=[]`, empty object state and no defaults. It copies the supplied Code
+record and changes only its entrypoint to `execute_project`. Construction does
+not read source, register a feature or evaluate anything. Publish actual module
+source through FileStore, then `definition.put` validates its digest and installed
+artifact identity. `execute_project(context, inputs)` uses the standard retained
+leaf ABI for both value preview and explicit execution.
 
-| Port | Direction/mode | Cardinality | Schema |
+| Port | Direction/mode | Cardinality | Value |
 | --- | --- | --- | --- |
-| `input` | in/value | one, required | Generic tagged JSON |
-| `path` | in/value | one, required | Tagged JSON array of string/nonnegative integer segments |
-| `run` | in/action | one | null |
-| `value` | out/value | one | Generic tagged JSON |
+| `input` | in/value | one, required | Generic tagged JSON; payload must be a list at consumption |
+| `path` | in/value | one, required | Tagged JSON array of literal strings/nonnegative integers |
+| `run` | in/action | one | Null occurrence |
+| `value` | out/value | one | Generic tagged JSON containing the selected list |
 
-The generic JSON schema is structurally identical to existing Select and
-Decode/Encode JSON ports; the path schema matches Select. List shape and the
-tighter resource limits are checked when consumed. There are no defaults,
-state is an empty object, behavior is `pure`, and effects are `[]`.
-`execute_project(context, inputs)` consumes ordinary Observations and returns
-`{"value": {"kind": "json", "value": selected_list}}`; Runtime owns inherited
-sources, retained outputs and execution evidence.
+The generic JSON schemas match the existing Decode JSON, Select and Encode JSON
+ports structurally. The path schema matches Select's existing path schema.
+A generic decoded JSON output can bind directly to `input`. For `path`, supply
+`{"kind":"json","value":["profile","name"]}` as a setting or use an explicitly
+path-typed producer. A general JSON output requires its declared schema to be
+specialized to that path schema before it can be wired to `path`.
 
-## Whole-request validation and refusal
+## Compose, retain and correct
 
-Before selecting any row, the helper validates and detaches the complete
-`{"values": values, "path": path}` request using public strict serialization
-with `Limits(max_bytes=65536, max_depth=16, max_values=16384)`. These inclusive
-budgets count the combined object and both lists, including keys, unselected
-fields and later rows. The byte budget is compact strict UTF-8 JSON. Container
-depth and value occurrences follow [serialization](serialization.md).
+Publish captured source for installed `plaina.text`, `plaina.node_library` and
+`plaina.json_projection` through ordinary `file.reference`, `source.capture` and
+`definition.put` commands. Use the installed host's non-null
+`runtime.describe()["artifact_sha256"]` and the SHA256 of the actual source bytes.
+Place editable Text, Decode JSON, projection and Encode JSON nodes with
+`graph.edit`. Connect:
 
-The complete selected list passes those same limits and is detached again.
-Output alone cannot exceed the admitted combined request's size/depth/value
-budgets because this operation selects subtrees without expansion. Runtime's
-existing Observation/envelope, cumulative evaluation and retained-output limits
-also apply unchanged. No overflow returns a truncated or partial output.
-
-Errors are fixed payload-free `ApiError` records:
-
-| Code | Cause |
-| --- | --- |
-| `invalid_command` | Malformed JSON values, types, cycles or path segments, including unsupported containers/subclasses and nonfinite numbers |
-| `invalid_selection` | Any row lacks the requested key/index or has the wrong container kind |
-| `invalid_utf8` | Invalid Unicode in any field, key or segment |
-| `size_limit` | Row/segment count, byte/depth/value budget or number-conversion excess |
-
-An ordinary Runtime submission with missing inputs, incompatible tagged kinds
-or an invalid path schema is refused **before admission**, creating no execution.
-A schema-compatible scalar input or later missing field reaches the projection:
-`execution.submit` can return a locally accepted receipt while its occurrence
-has `status: "failed"`, `outputs: null` and a sanitized error. Reading that
-output returns `execution_unsuccessful`. Always inspect the occurrence status;
-local acceptance does not establish successful transformation.
-
-## Capture, read, reopen and correct
-
-After publishing and placing the definitions, wire Text `value` to decoder
-`input`, decoder `value` to projection `input`, and projection `value` to encoder
-`input`. Set the projection's authored settings to
-`{"path": {"kind": "json", "value": ["profile", "name"]}}` through ordinary
-graph commands. Set Text state to the literal profile array above using
-`state.compare_set` with the currently inspected `state_revision`.
-
-With an open public Runtime `runtime` and the placed projection's ref `node`,
-preview and explicitly retain a result as follows. Persist the command and
-receipt through the host's ordinary workspace workflow:
-
-```python
-preview = runtime.evaluate({"node": node, "port": "value"})
-assert preview["value"] == {"kind": "json", "value": ["Ada", None, "Ada"]}
-command = {
-    "id": "retain-profile-names", "op": "execution.submit",
-    "args": {
-        "target": {"node": node, "port": "run"},
-        "expected_definition": runtime.inspect(node)["body"]["definition"]["revision"],
-        "inputs": {}, "parent": None,
-    },
-}
-receipt = runtime.invoke(command)
-assert receipt["error"] is None
-execution = receipt["refs"]["execution"]
-assert runtime.inspect(execution)["body"]["status"] == "succeeded"
-read_request = {"kind": "execution_output", "execution": execution, "port": "value"}
-saved = runtime.read(read_request)
-assert saved["value"] == {"kind": "json", "value": ["Ada", None, "Ada"]}
+```text
+Text.value -> Decode JSON.input
+Decode JSON.value -> projection.input
+projection.value -> Encode JSON.input
 ```
 
-Encoder preview produces exactly `["Ada",null,"Ada"]`. Publishing, placement,
-wiring, state edits and repeated previews create zero execution occurrences and
-do not write a value-connected sink. The deliberate projection `run` creates
-only its own occurrence with consumed input/path Observations and actual
-state/definition revisions. A later separate sink submission writes its
-then-current encoded bytes; it does not implicitly use a saved projection.
+Set Text state to the literal JSON profile array shown above and projection's
+`path` setting to `{"kind":"json","value":["profile","name"]}`. Previewing
+`projection.value` yields `{"kind":"json","value":["Ada",null,"Ada"]}`;
+Encode JSON yields `{"kind":"text","value":"[\"Ada\",null,\"Ada\"]"}`.
+For a table, Text `[[0,false],["x",null]]` with path `[1]` selects `[false,null]`.
 
-Close and reopen the same workspace with `open_workspace(workspace_path)`.
-`runtime.read(read_request)` returns the original saved Observation, and
-`runtime.invoke(command)` returns the original receipt without projection
-evaluation or a new occurrence/effect. Changing a command while reusing its ID
-returns `command_conflict`. Replaying a sink's accepted command does not write
-again.
+Publication, placement, wiring, editing and preview create no execution
+occurrences. Retain a result deliberately using the ordinary command below;
+`node` is the placed projection reference and `revision` its definition revision:
 
-To recover from a malformed later row, keep its failed receipt, correct Text
-through `state.compare_set`, and/or correct the authored `path` with a
-`graph.edit` settings replacement. Preview the corrected value and submit
-projection `run` with a **fresh ID**. Earlier failure evidence and successful
-outputs remain readable after reopen. For table columns, replace Text with
-`[[0,false],["x",null]]` and path with `[1]`: the selected list is `[false,null]`.
+```python
+capture_command = {"id": "capture-names", "op": "execution.submit", "args": {
+    "target": {"node": node, "port": "run"},
+    "expected_definition": revision, "inputs": {}, "parent": None}}
+receipt = runtime.invoke(capture_command)
+assert receipt["error"] is None  # local acceptance
+execution = runtime.inspect(receipt["refs"]["execution"])["body"]
+assert execution["status"] == "succeeded"  # separate transformation outcome
+read_request = {"kind": "execution_output",
+                "execution": receipt["refs"]["execution"], "port": "value"}
+retained = runtime.read(read_request)
+```
+
+The occurrence preserves consumed input/path observations and their ordered
+state/definition provenance. Close the workspace and reopen the same directory
+with `open_workspace`: `runtime.read(read_request)` returns the historical output.
+Replaying the identical accepted command returns its original receipt without
+evaluation; changing its contents under the same ID yields `command_conflict`.
+A value-connected explicit sink remains inactive. Submit the sink's own `run`
+separately to authorize writing the current encoded value.
+
+Change Text through `state.compare_set` with its current state revision. Preview
+and a new explicit projection submission see the replacement; old results retain
+the original values and revisions. Missing inputs, wrong tagged kinds and invalid
+path schemas are refused before admission. A generic JSON scalar, bad later row
+or exceeded projection budget can pass admission but leave a failed occurrence
+with null outputs and a sanitized error. Inspect the occurrence status rather
+than treating local acceptance as transformation success. Correct the ordinary
+Text producer/path setting (or path producer state) through public commands and
+submit a fresh command ID. Earlier failed evidence remains readable after reopen.
+
+This capability transforms supplied JSON and preserves consumed provenance. It
+does not parse records, invoke actions per member, refresh Files or activate
+consumers. Source references remain opaque JSON values.
+
+## Installed verification
+
+From the checkout in PowerShell, use the assigned dependency interpreter:
+
+```powershell
+$env:PYTHONPATH = 'src'
+& C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -B tests/test_json_projection.py
+```
+
+The runner builds a candidate wheel from copied source into a task-owned temporary
+directory, installs only into its temporary target, compares installed source
+bytes and checks the actual artifact digest. It sets that target on `PYTHONPATH`
+for `python -B -m pytest tests/test_json_projection.py tests/test_node_library.py
+tests/test_serialization.py tests/test_definitions.py tests/test_text.py -q -p
+no:cacheprovider`. It never installs into the shared dependency cache.

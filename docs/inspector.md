@@ -76,6 +76,20 @@ is replaced.
 An echoed inputs proposal preserves matching JSON formatting and cursor. Textareas
 use the browser's native LF newline representation.
 
+Numeric equality distinguishes positive and negative zero. Mounting, selection
+changes, accepted input changes and Reset render negative zero as the JSON number
+`-0` and positive zero as `0`, including nested values. Strings such as `"-0"`
+remain strings. For example, accepted inputs
+`{value: -0, nested: [0, -0], literal: '-0', other: null}` keep both negative-zero
+signs in the proposal when you edit only the label and apply:
+`Object.is(updatedNode.inputs.value, -0)` and
+`Object.is(updatedNode.inputs.nested[1], -0)` are both true.
+A same-ID accepted change from `0` to `-0` (or back) refreshes the inputs draft;
+an unchanged sign or object key reordering preserves it. Matching echoes retain
+raw numeric spelling such as `-0.0` and the cursor. This is the inspector's local
+proposal contract; it does not establish sign preservation in host storage,
+`JSON.stringify`-based browser storage or backend integration.
+
 **Reset draft** explicitly replaces both drafts from the current accepted node,
 including after same-ID `setState` notifications that preserved an unsent draft.
 Inputs return to indented JSON rather than retaining draft formatting. Reset does
@@ -129,8 +143,10 @@ Chrome/Edge locations. Set `PLAINA_INSPECTOR_ASSETS` to an explicit `plaina/web`
 directory to exercise installed assets; missing files fail without source fallback.
 
 Checks cover valid proposals, invalid JSON, duplicate decoded names and overflowing
-numbers, synchronous validation stalls on escape-heavy unfinished strings, caller
-immutability, unchanged and echoed update stability, changed selection and empty
+numbers, zero signs in rendered inputs and proposals with browser-side `Object.is`
+and reciprocal-sign oracles, synchronous validation stalls on escape-heavy
+unfinished strings, caller immutability, unchanged and echoed update stability,
+changed selection and empty
 selection, reset after invalid edits, reentrant accepted updates followed by
 callback failure, invalid reentrant state, literal malicious text, separate
 instances and mutation-free callback teardown with reattached controls. Host selection
