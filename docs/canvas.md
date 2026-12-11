@@ -113,6 +113,36 @@ recovery performs no Run, storage or network operation of its own.
 - Drag empty space to pan. The wheel zooms around the pointer; the toolbar has
   zoom in, zoom out, and reset controls. These view changes are local and do
   not alter graph coordinates or call `onChange`.
+- Choose **Fit graph** (or Tab to it and press Enter) to bring existing nodes
+  into view after panning or opening distant or negative coordinates. Fitting
+  measures the current node cards, including their widths and varying port-row
+  heights, and the usable viewport with fractional CSS pixel precision. It uses
+  card sizes measured without the current camera transform, so the result does
+  not depend on the previous pan or zoom, including at the 35% fit boundary.
+  It fits in the space below the toolbar, including when it wraps in a narrow panel.
+  The zoom label reserves stable space so percentage changes do not reflow it.
+  At the minimum zoom boundary, fractional coordinate arithmetic can round below
+  35%; Fit checks the actual rendered bounds at 35% before refusing that view.
+  Fitting centers their occupied bounds and chooses the largest uniform zoom
+  between 35% and 250% that leaves at least 24 CSS pixels on each side. It resets
+  native viewport scrolling and changes only this mount's local camera; it does
+  not rearrange nodes, save, call `onChange`, or Run. An empty graph returns to
+  the origin at 100% zoom with zero scroll.
+  Fit first cancels unfinished node drags, pans and pointer or keyboard
+  connections through the normal rollback and pointer-capture cleanup. A node
+  drag returns to its starting coordinates without reporting an edit. Selection
+  identity and any retained failed edit proposal survive; fitting never retries
+  or discards that proposal.
+  If the canvas is hidden or too small for the padding, show or enlarge it and
+  explicitly choose Fit graph again. If the graph cannot fit at 35%, enlarge the
+  canvas or reduce the graph's extent before retrying. Unrepresentable node
+  geometry requires a corrected graph. A local status explains the refusal;
+  the camera after gesture cancellation and the graph remain intact. Becoming
+  visible, resizing and receiving a graph do not automatically fit it.
+  Fitting covers node rectangles and keeps normal wire endpoints aligned with
+  their ports; it does not promise containment of every Bezier curve excursion.
+  The host owns viewport persistence and Runtime topology edits; Fit provides
+  neither.
 - Tab can reveal distant nodes through native viewport scrolling. Wires, pointer
   coordinates, and wheel zoom account for that scroll as well as pan and zoom.
   Starting a pan, node drag, or wheel zoom folds the native scroll offset into
