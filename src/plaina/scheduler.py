@@ -965,6 +965,14 @@ class Scheduler:
             for item_id in ordered:
                 if item_id in self._active or item_id in self._admitting:
                     continue
+                durable_item = None
+                if isinstance(self._queue, DurableQueueAdapter):
+                    # ordered() may predate completion and forgetting by another
+                    # worker. Only a currently queued item can block a drain or
+                    # acquire a new local observation.
+                    durable_item = self._queue.inspect(item_id)
+                    if durable_item is None or durable_item["status"] != "queued":
+                        continue
                 if (self._stopping and self._drain and self._drain_scope is not None
                         and item_id not in self._drain_scope):
                     if isinstance(self._queue, DurableQueueAdapter) and any(
@@ -989,7 +997,9 @@ class Scheduler:
                 if prior is None:
                     inspect = getattr(self._queue, "inspect", None)
                     item = None
-                    if callable(inspect):
+                    if durable_item is not None:
+                        item = deepcopy(durable_item)
+                    elif callable(inspect):
                         item = deepcopy(inspect(item_id))
                     else:
                         item = {"id": item_id}
