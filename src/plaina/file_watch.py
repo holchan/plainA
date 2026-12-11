@@ -1,6 +1,6 @@
 """Explicit, read-only file observations with caller-owned baselines."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from itertools import islice
 import os
@@ -154,3 +154,71 @@ def poll(paths, previous=(), *, max_paths=64, max_bytes=1_048_576) -> PollResult
         observations.append(Observation(path, status, old, revision))
         state.append(FileState(path, revision))
     return PollResult(tuple(observations), tuple(state))
+
+
+def execute(context, inputs):
+    """Observe once through the ordinary retained-source Runtime leaf ABI."""
+    from plaina.api import ApiError
+
+    if context.execution is None:
+        raise ApiError("activation_required", "File observation requires an explicit occurrence")
+    try:
+        arguments = {}
+        for name in ("paths", "previous", "max_paths", "max_bytes"):
+            tagged = inputs[name]["value"]
+            if (type(tagged) is not dict or set(tagged) != {"kind", "value"}
+                    or tagged["kind"] != "json"):
+                raise ValueError("Expected tagged JSON inputs")
+            arguments[name] = tagged["value"]
+        paths, previous = arguments["paths"], arguments["previous"]
+        if type(paths) is not list or type(previous) is not list:
+            raise ValueError("Expected path and baseline arrays")
+        if len(paths) > 256 or len(previous) > 256:
+            raise ValueError("File polling path count exceeds the admission bound")
+        if any(type(path) is not str or not os.path.isabs(path) for path in paths):
+            raise ValueError("Expected absolute text paths")
+        baseline = []
+        for entry in previous:
+            if (type(entry) is not dict or set(entry) != {"path", "revision"}
+                    or type(entry["path"]) is not str):
+                raise ValueError("Expected complete baseline records")
+            baseline.append(FileState(entry["path"], entry["revision"]))
+        # poll validates every bound, normalized selection and baseline before
+        # its first stat/read. Never substitute an empty baseline on failure.
+        result = poll(paths, baseline, max_paths=arguments["max_paths"],
+                      max_bytes=arguments["max_bytes"])
+    except (KeyError, TypeError, ValueError):
+        raise ApiError("invalid_selection", "File observation requires absolute text paths, "
+                       "complete normalized SHA-256 baseline records and valid count/byte bounds") from None
+    return {"result": {"kind": "json", "value": {
+        "observations": [asdict(item) for item in result.observations],
+        "state": [asdict(item) for item in result.state],
+    }}}
+
+
+def file_watch_definition(code: dict) -> dict:
+    """Declare an explicit stateless observer from a retained copy of this module.
+
+    Runtime validates the caller's source capture, source digest and artifact
+    identity. All inputs are required resolved ports or instance settings.
+    """
+    from plaina.api import detached
+
+    code = detached(code)
+    code["entrypoint"] = "execute"
+    json_type = {"type": "object", "required": ["kind", "value"],
+                 "additionalProperties": False,
+                 "properties": {"kind": {"const": "json"}, "value": {}}}
+    return {
+        "ports": [{"id": "run", "direction": "in", "mode": "action",
+                   "cardinality": "one", "type": {"type": "null"}}]
+                 + [{"id": name, "direction": "in", "mode": "value",
+                     "cardinality": "one", "type": detached(json_type)}
+                    for name in ("paths", "previous", "max_paths", "max_bytes")]
+                 + [{"id": "result", "direction": "out", "mode": "value",
+                     "cardinality": "one", "type": detached(json_type)}],
+        "defaults": {},
+        "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
+        "execution": {"behavior": "explicit", "effects": ["local_read"]},
+        "implementation": {"kind": "python", "code": code},
+    }
