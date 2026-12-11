@@ -1,21 +1,29 @@
-"""Bounded absolute-value and negation operations for ordinary numeric leaves."""
+"""Bounded unary operations for ordinary numeric leaves."""
 
 import math
 import operator
 from types import MappingProxyType
 
 from plaina.api import ApiError, detached
-from plaina.serialization import SerializationError, encode_json
+from plaina.serialization import Limits, SerializationError, encode_json
 
 __all__ = [
     "absolute",
     "negate",
+    "floor_number",
+    "ceil_number",
     "unary_definition",
     "execute_absolute",
     "execute_negate",
+    "execute_floor",
+    "execute_ceil",
 ]
 
-_OPERATIONS = MappingProxyType({"absolute": abs, "negate": operator.neg})
+_OPERATIONS = MappingProxyType({
+    "absolute": abs, "negate": operator.neg, "floor": math.floor, "ceil": math.ceil,
+})
+_JSON_LIMITS = Limits()
+_ROUNDING_LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 _EMPTY_STATE = {"schema": {"type": "object", "additionalProperties": False}, "initial": {}}
 
 
@@ -44,9 +52,21 @@ def negate(value: int | float) -> int | float:
     return -value
 
 
-def _bounded_json(value, error_code, message):
+def floor_number(value: int | float) -> int:
+    """Return the greatest integer at or below a finite built-in number."""
+    return _execute("floor", {"input": {"value": {"kind": "json", "value": value},
+                                        "sources": []}})["value"]["value"]
+
+
+def ceil_number(value: int | float) -> int:
+    """Return the least integer at or above a finite built-in number."""
+    return _execute("ceil", {"input": {"value": {"kind": "json", "value": value},
+                                       "sources": []}})["value"]["value"]
+
+
+def _bounded_json(value, error_code, message, limits=_JSON_LIMITS):
     try:
-        encode_json(value)
+        encode_json(value, limits=limits)
     except SerializationError as error:
         code = ("size_limit" if error.code in {
             "byte_limit", "depth_limit", "value_limit", "number_limit",
@@ -56,7 +76,8 @@ def _bounded_json(value, error_code, message):
 
 def _execute(operation, inputs):
     function = _operation(operation)
-    _bounded_json(inputs, "invalid_command", "Unary numeric input is not bounded JSON")
+    limits = _ROUNDING_LIMITS if operation in ("floor", "ceil") else _JSON_LIMITS
+    _bounded_json(inputs, "invalid_command", "Unary numeric input is not bounded JSON", limits)
     if type(inputs) is not dict or set(inputs) != {"input"}:
         raise ApiError("invalid_command", "Unary numeric input must contain one observation")
     observation = inputs["input"]
@@ -73,7 +94,7 @@ def _execute(operation, inputs):
     if type(result) is float and not math.isfinite(result):
         raise ApiError("invalid_result", "Unary numeric result must be finite")
     outputs = {"value": {"kind": "json", "value": result}}
-    _bounded_json(outputs, "invalid_result", "Unary numeric result is not bounded JSON")
+    _bounded_json(outputs, "invalid_result", "Unary numeric result is not bounded JSON", limits)
     return outputs
 
 
@@ -85,6 +106,16 @@ def execute_absolute(context, inputs):
 def execute_negate(context, inputs):
     """Runtime ABI entrypoint for the negation operation."""
     return _execute("negate", inputs)
+
+
+def execute_floor(context, inputs):
+    """Runtime ABI entrypoint for rounding toward negative infinity."""
+    return _execute("floor", inputs)
+
+
+def execute_ceil(context, inputs):
+    """Runtime ABI entrypoint for rounding toward positive infinity."""
+    return _execute("ceil", inputs)
 
 
 def _number_type():
