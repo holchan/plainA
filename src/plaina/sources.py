@@ -73,6 +73,19 @@ def _selection(value):
     return {"start": start, "end": end}
 
 
+def _capture_catalog_parameters(workspace, *, file=None, offset=0, limit=50):
+    if file is not None:
+        _fields(file, {"workspace", "object"})
+        _text(file["workspace"], nonempty=True)
+        _text(file["object"], nonempty=True)
+        if file["workspace"] != workspace:
+            raise SourceError("missing_reference", "Reference belongs to another workspace", [file])
+    if type(offset) is not int or offset < 0:
+        raise SourceError("invalid_selection", "Offset must be a nonnegative built-in integer")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise SourceError("invalid_selection", "Limit must be a built-in integer within 1..100")
+
+
 def _decode(data, selection=None):
     try:
         text = data.decode("utf-8", errors="strict")
@@ -150,6 +163,49 @@ def execute_catalog(context, inputs):
         parameters = request["value"]
         _catalog_parameters(**parameters)
         response = context.runtime.sources.query(**parameters)
+    except (SourceError, StoreError) as exc:
+        raise ApiError(exc.error["code"], exc.error["message"], exc.error["refs"]) from None
+    return {"value": {"kind": "json", "value": detached(response)}}
+
+
+def _capture_catalog_request_type():
+    return {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
+            "properties": {"kind": {"const": "json"}, "value": {
+                "type": "object", "additionalProperties": False,
+                "properties": {name: {} for name in ("file", "offset", "limit")}}}}
+
+
+def capture_catalog_definition(code):
+    """Declare a metadata read node pinned to caller-retained source/artifact."""
+    from plaina.api import ApiError, detached, validate_record
+
+    code = detached(code)
+    validate_record("Code", code, "invalid_declaration")
+    if code["entrypoint"] != "execute_capture_catalog":
+        raise ApiError("invalid_declaration", "Capture catalog requires execute_capture_catalog")
+    return {"ports": [
+        {"id": "run", "direction": "in", "mode": "action", "cardinality": "one", "type": {"type": "null"}},
+        {"id": "request", "direction": "in", "mode": "value", "cardinality": "one",
+         "type": _capture_catalog_request_type()},
+        {"id": "value", "direction": "out", "mode": "value", "cardinality": "one",
+         "type": {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
+                  "properties": {"kind": {"const": "json"}, "value": {}}}}],
+        "defaults": {}, "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
+        "execution": {"behavior": "read", "effects": ["local_read"]},
+        "implementation": {"kind": "python", "code": code}}
+
+
+def execute_capture_catalog(context, inputs):
+    """Observe one bounded metadata page; never resolve a discovered capture."""
+    from plaina.api import ApiError, detached, validate_schema
+    from plaina.sources import SourceError as StoreError
+
+    request = detached(inputs["request"]["value"])
+    validate_schema(_capture_catalog_request_type(), request, "invalid_selection")
+    try:
+        parameters = request["value"]
+        _capture_catalog_parameters(context.runtime.sources.workspace, **parameters)
+        response = context.runtime.sources.query_captures(**parameters)
     except (SourceError, StoreError) as exc:
         raise ApiError(exc.error["code"], exc.error["message"], exc.error["refs"]) from None
     return {"value": {"kind": "json", "value": detached(response)}}
@@ -340,12 +396,14 @@ class FileStore:
                 row = self._file(db, identity)
                 return row["revision"], self._file_metadata(row)
             row = self._capture(db, identity)
-            body = {"kind": "capture", "file": self._ref(row["file_id"]) if row["file_id"] else None,
-                    "sha256": row["digest"], "encoding": "utf-8",
-                    "selection": json.loads(row["selection"]) if row["selection"] is not None else None,
-                    "parent": self._ref(row["parent"]) if row["parent"] else None,
-                    "derived_from": json.loads(row["derivation"])}
-            return row["digest"], body
+            return row["digest"], self._capture_metadata(row)
+
+    def _capture_metadata(self, row):
+        return {"kind": "capture", "file": self._ref(row["file_id"]) if row["file_id"] else None,
+                "sha256": row["digest"], "encoding": "utf-8",
+                "selection": json.loads(row["selection"]) if row["selection"] is not None else None,
+                "parent": self._ref(row["parent"]) if row["parent"] else None,
+                "derived_from": json.loads(row["derivation"])}
 
     @staticmethod
     def _file_metadata(row):
@@ -381,6 +439,21 @@ class FileStore:
                 [*parameters, limit, offset]).fetchall()
             return {"entries": [{"ref": self._ref(row["id"]), "revision": row["revision"],
                                  "body": self._file_metadata(row)} for row in rows],
+                    "total": total, "offset": offset, "limit": limit}
+
+    def query_captures(self, *, file=None, offset=0, limit=50):
+        """Observe a live ID-ordered page of retained metadata, without bodies."""
+        _capture_catalog_parameters(self.workspace, file=file, offset=offset, limit=limit)
+        where = " WHERE file_id=?" if file is not None else ""
+        parameters = [file["object"]] if file is not None else []
+        with self._transaction() as db:
+            total = db.execute("SELECT count(*) FROM source_captures" + where, parameters).fetchone()[0]
+            # Avoid narrowing arbitrary Python offsets to SQLite's signed integer.
+            rows = [] if offset >= total else db.execute(
+                "SELECT * FROM source_captures" + where + " ORDER BY id ASC LIMIT ? OFFSET ?",
+                [*parameters, limit, offset]).fetchall()
+            return {"entries": [{"ref": self._ref(row["id"]), "revision": row["digest"],
+                                 "body": self._capture_metadata(row)} for row in rows],
                     "total": total, "offset": offset, "limit": limit}
 
     def _read_current(self, file):

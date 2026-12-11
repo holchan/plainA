@@ -186,6 +186,90 @@ the obstruction), following [publication and recovery](#publication-and-recovery
 then perform a new read. A failed execution has no successful output; correcting
 its request or completing host-owned recovery permits a later occurrence.
 
+## Rediscover retained captures
+
+Use `store.query_captures(*, file=None, offset=0, limit=50)` to discover retained
+passages without rereading their bodies or current external files. `file=None`
+includes every capture, including captures retained without a File (for example,
+derived text or retained node source). A File filter is an exact
+`{"workspace": "...", "object": "..."}` Ref in the same workspace. A foreign Ref
+gives `missing_reference`; a valid unknown local File gives an empty page.
+Malformed Ref shapes or non-string/empty Ref fields give `invalid_command`, and
+unpaired Unicode surrogates give `invalid_utf8`, before SQL is queried.
+
+`offset` is a nonnegative built-in integer and `limit` is a built-in integer in
+1..100, inclusive. Booleans, subclasses and other numeric types are refused with
+`invalid_selection`. Arbitrarily large valid offsets beyond the total return an
+empty page. The result is:
+
+```python
+{"entries": [{"ref": capture_ref, "revision": retained_sha256,
+              "body": {"kind": "capture", "file": file_ref_or_none,
+                       "sha256": retained_sha256, "encoding": "utf-8",
+                       "selection": selection_or_none, "parent": parent_ref_or_none,
+                       "derived_from": ordered_capture_refs}}],
+ "total": matching_count, "offset": offset, "limit": limit}
+```
+
+Each entry matches `inspect(capture_ref)` exactly. The revision is the retained
+full-body digest, including when several captures select different passages of
+equal bytes. Parent references, selections and ordered repeated derivation
+references are preserved. All nested results are detached. Deleting/changing
+external originals or renaming a File does not change retained capture metadata.
+
+Pages use ascending stable capture ID order, not capture time. They are live
+observations in one read transaction: later captures can change totals and offset
+positions. Offset pagination is not an immutable cursor traversal. The query
+reads only existing `source_captures` metadata, never body BLOBs, digest
+verification or original locators. It does not retain captures, load discovered
+code, advance triggers, send consumers or finish pending publication. SQLite
+failures remain visible. There is no second registry or migration.
+
+Discover first, then explicitly choose a retained passage to read:
+
+```python
+page = runtime.sources.query_captures(file=file_ref, limit=10)
+if page["entries"]:
+    selected = page["entries"][0]["ref"]  # host/user chooses an identity
+    passage = runtime.read({"kind": "capture", "capture": selected})
+    # passage["value"] is tagged text, using that capture's saved selection.
+```
+
+### Compose the capture catalogue node
+
+`capture_catalog_definition(code)` declares an ordinary empty-state read node
+with `local_read`, a `run` action, required tagged JSON object `request` and tagged
+JSON `value` output. Retain the actual installed `plaina.sources` bytes and pin
+their source digest and installed artifact in Code as for the File catalogue,
+using `entrypoint="execute_capture_catalog"`. Publish/place/connect through the
+existing Runtime commands; connect its output to JSON Select with path
+`["entries"]` to compose the metadata observations.
+
+The request Value is `{"kind":"json","value":{"file":file_ref,"offset":0,
+"limit":10}}`, inside the ordinary input Observation. Only `file`, `offset` and
+`limit` are accepted. `{}` uses the direct API defaults; explicit `file:null`
+also selects captures without Files. The output is
+`{"kind":"json","value":page}`. The complete bounded request is validated and
+detached before one metadata query per valid evaluation. Strict JSON and Runtime
+observation/retention budgets still apply: even 100 valid metadata entries can
+exceed the aggregate budget through large lineage lists. Oversized responses
+fail without truncation; request a smaller limit.
+
+Preview saves no execution or capture. Explicit `run` saves that occurrence's
+metadata page and consumed request; a later capture changes fresh discovery,
+while the saved observation survives reopen and command replay unchanged. Replay
+does not repeat the query or dispatch consumers. Reading a discovered capture's
+text is a separate explicit operation.
+
+Pending File publication gives `conflict` for both direct and node queries, with
+the journal and existing captures intact. The host must explicitly call
+`recover()` or reopen after resolving the obstruction, following
+[publication and recovery](#publication-and-recovery), then request a new
+observation. A request refused before admission creates no execution. An accepted
+execution that fails retains its request and error with null outputs. Correct the
+request or complete host-owned recovery and run a later occurrence; preserve the
+old failure evidence.
+
 ## Bytes, revisions and limits
 
 Public text uses strict UTF-8. Surrogates, invalid encodings, non-integer offsets
