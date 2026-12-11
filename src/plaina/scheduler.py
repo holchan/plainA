@@ -21,7 +21,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from math import isfinite
 from queue import Full
-from threading import Condition, RLock, Thread, current_thread
+from threading import Condition, RLock, TIMEOUT_MAX, Thread, current_thread
 import time
 from typing import Any, Callable, Literal
 from uuid import uuid4
@@ -282,6 +282,31 @@ def _policy_time(value: int | float | Fraction):
     return value
 
 
+def _wait_timeout(value: object) -> int | float | None:
+    """Validate the public observation timeout without coercing its value."""
+    if value is None:
+        return None
+    if type(value) not in (int, float):
+        raise ValueError("timeout must be None or a finite nonnegative number")
+    if type(value) is float and not isfinite(value):
+        raise ValueError("timeout must be None or a finite nonnegative number")
+    if value < 0:
+        raise ValueError("timeout must be None or a finite nonnegative number")
+    return value
+
+
+def _wait_remaining(timeout: int | float | None, started: float) -> int | float | None:
+    """Return remaining seconds, never exceeding the native wait limit."""
+    if timeout is None:
+        return None
+    elapsed = time.monotonic() - started
+    # Compare before subtracting so enormous integers never convert to float.
+    # Recompute the final remainder once it fits within a native wait.
+    if timeout > elapsed + TIMEOUT_MAX:
+        return TIMEOUT_MAX
+    return max(0.0, timeout - elapsed)
+
+
 class Scheduler:
     """Consume a durable queue through a fixed number of trusted callbacks.
 
@@ -499,9 +524,16 @@ class Scheduler:
             except KeyError:
                 raise KeyError(item_id) from None
 
-    def wait(self, item_id: str, timeout: float | None = None) -> Observation:
-        """Wait for one local observation to become terminal."""
+    def wait(self, item_id: str, timeout: int | float | None = None) -> Observation:
+        """Observe one local item until it is terminal or the budget expires.
+
+        ``timeout`` is ``None`` or a built-in finite nonnegative ``int`` or
+        ``float`` in seconds. A finite budget is total across wakes; each
+        native condition wait is capped at the platform-safe timeout limit.
+        """
+        timeout = _wait_timeout(timeout)
         _identifier(item_id, "item_id")
+        started = time.monotonic()
         with self._condition:
             if item_id not in self._records:
                 raise KeyError(item_id)
@@ -509,14 +541,16 @@ class Scheduler:
                 return self._detached(self._records[item_id])
             if current_thread() in self._threads:
                 raise RuntimeError("A callback cannot wait for its own scheduler")
-            if not self._condition.wait_for(
-                    lambda: item_id not in self._records
-                    or self._records[item_id].status in _TERMINAL,
-                    timeout):
-                raise TimeoutError("Scheduler item is not terminal")
-            if item_id not in self._records:
-                raise KeyError(item_id)
-            return self._detached(self._records[item_id])
+            while True:
+                if item_id not in self._records:
+                    raise KeyError(item_id)
+                if self._records[item_id].status in _TERMINAL:
+                    return self._detached(self._records[item_id])
+                remaining = _wait_remaining(timeout, started)
+                if remaining == 0:
+                    raise TimeoutError("Scheduler item is not terminal")
+                self._condition.wait(
+                    TIMEOUT_MAX if remaining is None else min(remaining, TIMEOUT_MAX))
 
     def history(self) -> tuple[Observation, ...]:
         """Return detached immutable observations in admission/observation order."""

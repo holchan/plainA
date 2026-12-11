@@ -54,6 +54,40 @@ failed or cancelled local observation. Unknown observations require reconciliati
 first. Forgetting does not delete durable records or free the queue's retained
 item budget; retire the finite store when its retention budget is exhausted.
 
+## Observe a result
+
+`wait(id, timeout=None)` observes one retained local item. `timeout` is seconds:
+either `None` (no observation deadline) or a finite, nonnegative built-in `int`
+or `float`. Booleans, numeric subclasses, strings, other numeric types, negative
+values, NaN and infinities raise `ValueError` with a fixed message that does not
+render the supplied value. Validation happens even for terminal or missing IDs,
+before any queue access or state change. This tightens compatibility: callers
+that previously relied on coercion or invalid timeouts being ignored on terminal
+items must supply values in this domain.
+
+A valid timeout with an unknown or forgotten ID raises `KeyError`. Zero polls
+the selected state: it returns a terminal observation immediately or raises
+`TimeoutError` for unfinished work. Callback threads cannot wait for unfinished
+work on their own scheduler, including a zero poll; they can immediately observe
+already-terminal items. Terminal states include completed, failed, cancelled
+and unknown. Returned values and exceptions retain their original Python
+identities; queue-item evidence is detached from retained scheduler state.
+
+A finite timeout is one total monotonic observation budget across notifications,
+unselected completions and other wakes. Each native condition wait is capped at
+`threading.TIMEOUT_MAX`. Large finite budgets such as `1e100` and `10**1000` are
+supported without native timeout overflow or conversion of an enormous integer
+to float. Both large budgets and `None` wake promptly when the selected item
+settles; neither imposes a minimum delay.
+
+Waiting does not claim, retry, cancel, forget or reconcile work. An observation
+timeout leaves the running callback active: release or otherwise let it finish,
+then call `wait` again for its actual result. An unknown result still needs
+independent effect readback and explicit reconciliation before any retry.
+Waiting itself performs no recovery or replay, including after malformed input
+or an expired observation budget. If another caller forgets a terminal item
+before the observer reacquires its lock, that observer receives `KeyError`.
+
 ## State and evidence
 
 Each ID moves through `accepted`, `running`, then `completed`, `failed`,

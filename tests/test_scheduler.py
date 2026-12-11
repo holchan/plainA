@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from contextlib import closing
+from contextlib import closing, contextmanager
+from copy import deepcopy
 from fractions import Fraction
 import os
 from pathlib import Path
+from queue import Queue
 import sqlite3
 import subprocess
 import sys
@@ -14,6 +16,7 @@ import textwrap
 from threading import Event, Lock
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -1114,6 +1117,402 @@ def _queue_sql_preimage(path):
         database.execute("BEGIN")
         return (database.execute("SELECT * FROM meta ORDER BY singleton").fetchall(),
                 database.execute("SELECT * FROM items ORDER BY sequence").fetchall())
+
+
+@contextmanager
+def _wait_harness(queue, callback, *, releases=(), **options):
+    """Own real workers and observers, including bounded cleanup on failure."""
+    scheduler = Scheduler(DurableQueueAdapter(queue, clock=lambda: 10), callback,
+                          clock=lambda: 10, **options)
+    observers = {}
+    native_wait = scheduler._condition.wait
+
+    def traced_wait(timeout=None):
+        entries = observers.get(threading.current_thread())
+        if entries is not None:
+            entries.put(timeout)
+        return native_wait(timeout)
+
+    scheduler._condition.wait = traced_wait
+
+    def observe(item_id, timeout):
+        entries, results, errors = Queue(), [], []
+
+        def run():
+            try:
+                results.append(scheduler.wait(item_id, timeout))
+            except BaseException as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=run, daemon=True)
+        observers[thread] = entries
+        thread.start()
+        return thread, entries, results, errors
+
+    try:
+        yield scheduler, observe
+    finally:
+        for event in releases:
+            event.set()
+        scheduler.stop(wait=False, cancel_pending=True)
+        for thread in (*scheduler._threads, *observers):
+            thread.join(5)
+        assert not any(thread.is_alive() for thread in (*scheduler._threads, *observers)), (
+            "scheduler wait test leaked a worker or observer")
+        scheduler.stop()
+
+
+@pytest.mark.parametrize("timeout", [None, 30, threading.TIMEOUT_MAX * 2, 1e100, 10**1000],
+                         ids=["unbounded", "seconds", "native-limit", "huge-float", "huge-int"])
+@pytest.mark.parametrize("status", ["completed", "failed", "unknown"])
+def test_real_wait_observes_one_effect_with_platform_safe_budget(
+        tmp_path, durable_types, timeout, status):
+    DurableQueue, _, _, _ = durable_types
+    entered, release = Event(), Event()
+    effect = tmp_path / "effect.bin"
+    effect.write_bytes(b"before\n")
+    value = {"receipt": ["original"]}
+    error = (ValueError("callback failed") if status == "failed" else
+             OutcomeUnknown("effect needs readback") if status == "unknown" else None)
+    calls = []
+
+    def callback(item):
+        calls.append(item["id"])
+        entered.set()
+        assert release.wait(5)
+        with effect.open("ab") as stream:
+            stream.write(b"one effect\n")
+        if error is not None:
+            raise error
+        return value
+
+    with DurableQueue(tmp_path / "queue.db") as queue, _wait_harness(
+            queue, callback, releases=[release]) as (scheduler, observe):
+        scheduler.admit("selected", {"parts": ["original"]})
+        scheduler.start()
+        assert entered.wait(5)
+        running = scheduler.history()
+        claimed = queue.snapshot()
+        stored = _queue_sql_preimage(queue.path)
+        thread, entries, results, errors = observe("selected", timeout)
+        native_budget = entries.get(timeout=5)
+        assert 0 < native_budget <= threading.TIMEOUT_MAX
+        with scheduler._condition:
+            assert thread.is_alive() and results == [] and errors == []
+            assert scheduler.history() == running
+            assert _queue_sql_preimage(queue.path) == stored
+            assert effect.read_bytes() == b"before\n"
+        release.set()
+        thread.join(5)
+        assert not thread.is_alive() and errors == []
+        result, = results
+        assert result.status == status
+        assert result.value is (value if error is None else None)
+        assert result.error is error and result.callback_error is error
+        assert result.settlement_error is None
+        assert calls == ["selected"]
+        assert effect.read_bytes() == b"before\none effect\n"
+
+        # Independently derive the entire expected row from the actual claim.
+        expected = deepcopy(claimed.items[0])
+        expected["state"] = status
+        expected["attempts"][0].update(
+            state=status, updated_at=10,
+            evidence={"scheduler": {"completed": "callback_completed",
+                                    "failed": "callback_failed",
+                                    "unknown": "callback_unknown"}[status]})
+        settled = queue.snapshot()
+        assert settled.revision == claimed.revision + 1
+        assert settled.items == (expected,)
+        stored = _queue_sql_preimage(queue.path)
+        result.item["payload"]["parts"].append("detached edit")
+        result.item["attempts"][0]["evidence"]["scheduler"] = "detached edit"
+        again = scheduler.wait("selected", 0)
+        assert again.item["payload"] == {"parts": ["original"]}
+        assert again.item["attempts"] == expected["attempts"]
+        assert again.value is result.value and again.callback_error is error
+        assert _queue_sql_preimage(queue.path) == stored
+
+
+class _TimeoutInt(int):
+    def __float__(self):
+        raise AssertionError("timeout subclass was coerced")
+
+
+class _TimeoutFloat(float):
+    pass
+
+
+class _MalformedTimeout:
+    def __repr__(self):
+        raise AssertionError("malformed timeout was rendered")
+
+    def __float__(self):
+        raise AssertionError("malformed timeout was coerced")
+
+
+@pytest.mark.parametrize("timeout", [True, False, -1, -0.5, -(10**1000), float("nan"),
+                         float("inf"), -float("inf"), "private timeout text", b"1",
+                         [], {}, Fraction(1), _TimeoutInt(1), _TimeoutFloat(1),
+                         _MalformedTimeout()],
+                         ids=["true", "false", "negative-int", "negative-float",
+                              "negative-huge-int", "nan", "inf", "negative-inf", "text",
+                              "bytes", "list", "dict", "fraction", "int-subclass",
+                              "float-subclass", "malformed"])
+@pytest.mark.parametrize("state", ["running", "terminal"])
+def test_real_wait_rejects_invalid_budget_before_any_observation_io(
+        tmp_path, durable_types, monkeypatch, timeout, state):
+    DurableQueue, _, _, _ = durable_types
+    entered, release = Event(), Event()
+    effect = tmp_path / "effect.bin"
+    effect.write_bytes(b"before\n")
+    value = object()
+
+    def callback(item):
+        entered.set()
+        assert release.wait(5)
+        with effect.open("ab") as stream:
+            stream.write(b"one effect\n")
+        return value
+
+    with DurableQueue(tmp_path / "queue.db") as queue, _wait_harness(
+            queue, callback, releases=[release]) as (scheduler, _):
+        scheduler.admit("selected", {"parts": ["original"]})
+        scheduler.start()
+        assert entered.wait(5)
+        if state == "terminal":
+            release.set()
+            assert scheduler.wait("selected", 5).value is value
+            scheduler.stop()
+        local, stored, effect_bytes = (scheduler.history(), _queue_sql_preimage(queue.path),
+                                       effect.read_bytes())
+        governing = (scheduler.started, scheduler.stopping, scheduler.error)
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("invalid wait accessed the queue")
+
+        with monkeypatch.context() as patch:
+            for name in ("enqueue", "ordered", "claim", "complete", "fail", "mark_unknown",
+                         "recover", "snapshot", "inspect", "cancel", "reconcile"):
+                patch.setattr(scheduler._queue, name, forbidden)
+            # Validation precedes terminal lookup and missing-ID handling alike.
+            for item_id in ("selected", "missing"):
+                with pytest.raises(ValueError) as raised:
+                    scheduler.wait(item_id, timeout)
+                assert str(raised.value) == "timeout must be None or a finite nonnegative number"
+        assert scheduler.history() == local
+        for before, after in zip(local, scheduler.history(), strict=True):
+            assert after.value is before.value and after.error is before.error
+            assert after.callback_error is before.callback_error
+            assert after.settlement_error is before.settlement_error
+        assert (scheduler.started, scheduler.stopping, scheduler.error) == governing
+        assert _queue_sql_preimage(queue.path) == stored
+        assert effect.read_bytes() == effect_bytes
+        release.set()
+        assert scheduler.wait("selected", 5).value is value
+        assert effect.read_bytes() == b"before\none effect\n"
+
+
+@pytest.mark.parametrize("timeout", [0, 0.0, -0.0])
+def test_real_wait_zero_polls_without_stopping_the_callback(tmp_path, durable_types, timeout):
+    DurableQueue, _, _, _ = durable_types
+    entered, release = Event(), Event()
+    effect = tmp_path / "effect.bin"
+    effect.write_bytes(b"before\n")
+    receipt, calls = object(), []
+
+    def callback(item):
+        calls.append(item["id"])
+        entered.set()
+        assert release.wait(5)
+        with effect.open("ab") as stream:
+            stream.write(b"one effect\n")
+        return receipt
+
+    with DurableQueue(tmp_path / "queue.db") as queue, _wait_harness(
+            queue, callback, releases=[release]) as (scheduler, _):
+        scheduler.admit("selected", {})
+        local, stored = scheduler.history(), _queue_sql_preimage(queue.path)
+        with pytest.raises(TimeoutError):
+            scheduler.wait("selected", timeout)
+        assert scheduler.history() == local
+        assert _queue_sql_preimage(queue.path) == stored
+        scheduler.start()
+        assert entered.wait(5)
+        local, stored = scheduler.history(), _queue_sql_preimage(queue.path)
+        with pytest.raises(TimeoutError):
+            scheduler.wait("selected", timeout)
+        assert scheduler.history() == local
+        assert _queue_sql_preimage(queue.path) == stored
+        assert effect.read_bytes() == b"before\n"
+        release.set()
+        assert scheduler.wait("selected", 5).value is receipt
+        assert scheduler.wait("selected", timeout).value is receipt
+        assert calls == ["selected"]
+        assert effect.read_bytes() == b"before\none effect\n"
+
+
+def test_real_wait_keeps_one_budget_across_wakes_and_unselected_completion(
+        tmp_path, durable_types, monkeypatch):
+    import plaina.scheduler as module
+
+    DurableQueue, _, _, _ = durable_types
+    elapsed = [0.0]
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+    entered, release = Event(), Event()
+    selected_effect, other_effect = tmp_path / "selected.bin", tmp_path / "other.bin"
+    selected_effect.write_bytes(b"before\n")
+    receipt, calls = object(), []
+
+    def callback(item):
+        calls.append(item["id"])
+        if item["id"] == "selected":
+            entered.set()
+            assert release.wait(5)
+            with selected_effect.open("ab") as stream:
+                stream.write(b"one effect\n")
+            return receipt
+        other_effect.write_bytes(b"other effect\n")
+
+    with DurableQueue(tmp_path / "queue.db") as queue, _wait_harness(
+            queue, callback, releases=[release], concurrency=2) as (scheduler, observe):
+        scheduler.admit("selected", {})
+        scheduler.start()
+        assert entered.wait(5)
+        local, selected_row = scheduler.inspect("selected"), queue.snapshot().items[0]
+        thread, entries, results, errors = observe("selected", 0.5)
+        assert entries.get(timeout=5) == pytest.approx(0.5)
+        with scheduler._condition:
+            elapsed[0] = 0.1
+            scheduler._condition.notify_all()  # A wake without a state change.
+        assert entries.get(timeout=5) == pytest.approx(0.4)
+        with scheduler._condition:
+            elapsed[0] = 0.2
+            scheduler.admit("other", {})
+        assert scheduler.wait("other", 5).status == "completed"
+        assert other_effect.read_bytes() == b"other effect\n"
+        with scheduler._condition:
+            # Discard notifications already accounted for before this wake.
+            while not entries.empty():
+                entries.get_nowait()
+            assert results == [] and errors == [] and thread.is_alive()
+            assert scheduler.inspect("selected") == local
+            elapsed[0] = 0.4
+            scheduler._condition.notify_all()
+        assert entries.get(timeout=5) == pytest.approx(0.1)
+        stored, history = _queue_sql_preimage(queue.path), scheduler.history()
+        with scheduler._condition:
+            elapsed[0] = 0.6
+            scheduler._condition.notify_all()
+        thread.join(5)
+        assert not thread.is_alive() and results == []
+        assert len(errors) == 1 and type(errors[0]) is TimeoutError
+        assert scheduler.history() == history
+        assert _queue_sql_preimage(queue.path) == stored
+        assert queue.snapshot().items[0] == selected_row
+        assert selected_effect.read_bytes() == b"before\n"
+        release.set()
+        assert scheduler.wait("selected", 5).value is receipt
+        assert selected_effect.read_bytes() == b"before\none effect\n"
+        assert calls == ["selected", "other"]
+
+
+def test_real_wait_large_integer_uses_the_final_budget_remainder(
+        tmp_path, durable_types, monkeypatch):
+    import plaina.scheduler as module
+
+    DurableQueue, _, _, _ = durable_types
+    elapsed = [0.0]
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+    timeout = int(threading.TIMEOUT_MAX) + 20
+    with DurableQueue(tmp_path / "queue.db") as queue, _wait_harness(
+            queue, lambda item: pytest.fail("observation dispatched work")) as (scheduler, observe):
+        scheduler.admit("selected", {})
+        local, stored = scheduler.history(), _queue_sql_preimage(queue.path)
+        thread, entries, results, errors = observe("selected", timeout)
+        assert entries.get(timeout=5) == threading.TIMEOUT_MAX
+        with scheduler._condition:
+            elapsed[0] = timeout - 0.125
+            scheduler._condition.notify_all()
+        assert entries.get(timeout=5) == pytest.approx(0.125)
+        with scheduler._condition:
+            elapsed[0] = timeout + 1
+            scheduler._condition.notify_all()
+        thread.join(5)
+        assert not thread.is_alive() and results == []
+        assert len(errors) == 1 and type(errors[0]) is TimeoutError
+        assert scheduler.history() == local
+        assert _queue_sql_preimage(queue.path) == stored
+
+
+def test_real_wait_forgetting_before_reacquisition_keeps_key_error(tmp_path, durable_types):
+    DurableQueue, _, _, _ = durable_types
+    effect = tmp_path / "effect.bin"
+    effect.write_bytes(b"no dispatch\n")
+    with DurableQueue(tmp_path / "queue.db") as queue, _wait_harness(
+            queue, lambda item: effect.write_bytes(b"unexpected dispatch\n")) as (scheduler, observe):
+        scheduler.admit("selected", {"parts": ["original"]})
+        thread, entries, results, errors = observe("selected", None)
+        assert entries.get(timeout=5) <= threading.TIMEOUT_MAX
+        with scheduler._condition:
+            assert scheduler.cancel("selected")
+            cancelled = scheduler.wait("selected", 10**1000)
+            assert cancelled.status == "cancelled" and cancelled.value is None
+            assert cancelled.error is None
+            stored = _queue_sql_preimage(queue.path)
+            assert scheduler.forget("selected") == cancelled
+        thread.join(5)
+        assert not thread.is_alive() and results == []
+        assert len(errors) == 1 and type(errors[0]) is KeyError
+        assert errors[0].args == ("selected",)
+        for timeout in (None, 0, 1e100, 10**1000):
+            for item_id in ("selected", "never-known"):
+                with pytest.raises(KeyError) as raised:
+                    scheduler.wait(item_id, timeout)
+                assert raised.value.args == (item_id,)
+        assert scheduler.history() == ()
+        assert _queue_sql_preimage(queue.path) == stored
+        assert effect.read_bytes() == b"no dispatch\n"
+
+
+def test_real_wait_from_callback_refuses_unfinished_but_observes_terminal(
+        tmp_path, durable_types):
+    DurableQueue, _, _, _ = durable_types
+    receipt, checks = object(), []
+    effect = tmp_path / "effect.bin"
+    effect.write_bytes(b"before\n")
+
+    def callback(item):
+        if item["id"] != "selected":
+            return
+        local, stored = scheduler.history(), _queue_sql_preimage(queue.path)
+        for timeout in (None, 0, 1e100, 10**1000):
+            for item_id in ("selected", "later"):
+                with pytest.raises(RuntimeError, match="cannot wait"):
+                    scheduler.wait(item_id, timeout)
+            assert scheduler.wait("terminal", timeout) == cancelled
+        with pytest.raises(ValueError, match="timeout must be"):
+            scheduler.wait("selected", True)
+        with pytest.raises(KeyError):
+            scheduler.wait("missing", 0)
+        assert scheduler.history() == local
+        assert _queue_sql_preimage(queue.path) == stored
+        assert effect.read_bytes() == b"before\n"
+        effect.write_bytes(b"before\none effect\n")
+        checks.append("validated")
+        return receipt
+
+    with DurableQueue(tmp_path / "queue.db") as queue, _wait_harness(
+            queue, callback) as (scheduler, _):
+        scheduler.admit("terminal", {})
+        scheduler.cancel("terminal")
+        cancelled = scheduler.wait("terminal", 0)
+        scheduler.admit("selected", {})
+        scheduler.admit("later", {})
+        scheduler.start()
+        assert scheduler.wait("selected", 5).value is receipt
+        assert checks == ["validated"]
+        assert effect.read_bytes() == b"before\none effect\n"
 
 
 def _persist_unknown_attempt(queue, item_id):
