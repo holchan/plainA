@@ -1,4 +1,4 @@
-# Replace an existing JSON value
+# Edit an existing JSON value
 
 Use `plaina.json_update.replace_value(document, path, replacement)` to revise one
 existing value in a supplied JSON document and return the complete detached
@@ -16,6 +16,15 @@ revised = replace_value(document, ["request", "prompt"], "Review release notes")
 assert revised == {"request": {"prompt": "Review release notes", "temperature": 0},
                    "meta": {"keep": [None, False, 0]}}
 assert document["request"]["prompt"] == "draft"
+
+from plaina.json_update import remove_value
+
+request = {"request": {"optional": None, "keep": False}, "tail": [1, 2, 3]}
+assert remove_value(request, ["request", "optional"]) == {
+    "request": {"keep": False}, "tail": [1, 2, 3]}
+assert remove_value(request, ["tail", 1]) == {
+    "request": {"optional": None, "keep": False}, "tail": [1, 3]}
+assert request["request"]["optional"] is None
 ```
 
 ## Literal existing-only selection
@@ -260,3 +269,64 @@ on `PYTHONPATH`, run:
 ```powershell
 C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -B -m pytest tests/test_json_update.py tests/test_node_library.py tests/test_serialization.py tests/test_definitions.py -q -p no:cacheprovider
 ```
+
+## Remove one existing member
+
+`remove_value(document, path)` returns the complete detached document with one
+existing object key or array member deleted. Array deletion shifts following
+members left once. It never substitutes null, creates parents or removes the
+root. An empty path fails `invalid_selection`. Missing keys, out-of-range indices
+and wrong traversal containers fail with the same code. The original request,
+including the removed field, stays unchanged.
+
+Removal uses the literal selector rules above: a nonempty built-in list of at
+most 32 built-in strings or nonnegative built-in integers of at most 256 bits.
+Booleans and subclasses are refused. Dots, slashes, empty strings and `__proto__`
+remain literal keys; string `"0"` selects an object key, while integer `0` selects
+an array index. There is no path-expression parser.
+
+Before traversal, removal validates and detaches the complete combined envelope
+`{"document": document, "path": path}` with
+`Limits(max_bytes=65536, max_depth=16, max_values=16384)`. Removed subtrees and
+later fields are validated in full. Before returning, the complete tagged output
+`{"kind":"json","value": complete_document}` must fit those same limits.
+Envelope keys and container levels count toward the limits. Cycles, nonfinite
+numbers, malformed Unicode, unsupported types and budget overflow fail without
+mutation or partial output. Unicode is preserved without normalization.
+
+`removal_definition(code)` returns a detached ordinary pure declaration selecting
+`execute_remove`, with empty state/defaults and no effects. It uses the same Code
+record, source capture and publication process as Update. Its ports are `input`,
+`path`, `run` and `value`, with the same envelopes and cardinalities as above;
+there is no `replacement` port. `execute_remove(context, inputs)` consumes input
+and path Observations and returns
+`{"value":{"kind":"json","value": complete_document}}`. Runtime owns source,
+state, topology, occurrence and output retention. Construction performs no reads
+or registration. Removal shares the fixed payload-free JSON update error messages
+and codes above. Runtime admission, cumulative budgets and effect rules apply.
+
+Compose editable Text -> Decode JSON -> Remove -> existing Select and Encode
+JSON. For the request in the first example, begin with the tagged path
+`["request","missing"]` and explicitly run Remove. The accepted occurrence fails
+`invalid_selection` with `outputs: null`. Correct its path setting to
+`["request","optional"]`; preview shows `{"request":{"keep":false},"tail":[1,2,3]}`
+without creating work. Select can read `["request","keep"]`; Encode JSON formats
+the complete surviving request. Run with a fresh command ID to retain success.
+Edit the upstream Text, then explicitly run with another fresh ID to capture its
+new state revision. Replaying an earlier command ID returns its original receipt
+without reevaluation. Reopening preserves both original outputs, the removed
+input evidence, source/topology pins and the earlier failed occurrence. Reading
+the failed occurrence's output gives `execution_unsuccessful`; correction does
+not erase or retry that failure. Publication, wiring, preview and editing create
+zero occurrences.
+
+With the isolated candidate wheel target on `PYTHONPATH`, verify removal and
+replacement together:
+
+```powershell
+C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -m pytest tests/test_json_remove.py tests/test_json_update.py -q
+```
+
+The suites require installed candidate bytes, build a separate scratch wheel and
+target, capture real module sources through FileStore commands, and reopen their
+temporary workspaces. No package is installed into the shared dependency cache.
