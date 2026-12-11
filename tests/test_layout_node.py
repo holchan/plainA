@@ -50,6 +50,14 @@ FORK_EXPECTED = {
     "edges": [edge("cd", "c", "d"), edge("ab", "a", "b"),
               edge("bd", "b", "d"), edge("ac", "a", "c")],
     "view": {"zoom": 1.25, "title": "Fork / join \u6771\u4eac"}}
+VERTICAL_OPTIONS = {"direction": "top_to_bottom", "node_width": 10, "node_height": 6,
+                    "horizontal_spacing": 3, "vertical_spacing": 4, "bounds": [0, 0, 23, 26]}
+VERTICAL_EXPECTED = {
+    "nodes": [node("d", 0.0, 20.0), node("b", 0.0, 10.0),
+              node("a", 0.0, 0.0), node("c", 13.0, 10.0)],
+    "edges": [edge("cd", "c", "d"), edge("ab", "a", "b"),
+              edge("bd", "b", "d"), edge("ac", "a", "c")],
+    "view": {"zoom": 1.25, "title": "Fork / join \u6771\u4eac"}}
 PINNED = {"nodes": [node("b"), node("p", 0, 0), node("a")],
           "edges": [edge("ab", "a", "b")], "note": ["obstacle", {}]}
 PIN_OPTIONS = {"node_width": 10, "node_height": 10, "horizontal_spacing": 5,
@@ -101,6 +109,13 @@ def records(runtime):
     with closing(sqlite3.connect(runtime.workspace.database)) as db:
         return {json.loads(row[0])["command_id"]: json.loads(row[0]) for row in db.execute(
             "SELECT body FROM objects WHERE kind='execution' ORDER BY id")}
+
+
+def canonical_rows(runtime):
+    """Read canonical objects, authored state and history independently of Runtime."""
+    with closing(sqlite3.connect(runtime.workspace.database)) as db:
+        return {table: db.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall()
+                for table in ("objects", "cells", "revisions", "code")}
 
 
 def setup(runtime, sink, value):
@@ -173,6 +188,8 @@ def check_rectangles(graph, sizes, bounds):
 
 @pytest.mark.parametrize("graph,options,expected,serialized", [
     (FORK, {}, FORK_EXPECTED, FORK_SERIALIZED), (PINNED, PIN_OPTIONS, PIN_EXPECTED, PIN_SERIALIZED),
+    (FORK, VERTICAL_OPTIONS, VERTICAL_EXPECTED,
+     json.dumps(VERTICAL_EXPECTED, ensure_ascii=False, sort_keys=True, separators=(",", ":"))),
 ])
 def test_compose_preview_capture_then_separately_write(tmp_path, graph, options, expected, serialized):
     sink = tmp_path / "sink.bin"
@@ -192,6 +209,9 @@ def test_compose_preview_capture_then_separately_write(tmp_path, graph, options,
         assert body["ports"] == [port("run", "in", action=True),
                                   port("request", "in", schema=OBJECT), port("value", schema=OBJECT)]
         assert body["implementation"]["code"] == {**code, "entrypoint": "execute_layout"}
+        # A request edit is available state, never an execution or sink effect.
+        change(runtime, refs["producer"], supplied)
+        canonical = canonical_rows(runtime)
         for _ in range(2):
             preview = runtime.evaluate({"node": refs["layout"], "port": "value"})
             assert preview["value"] == tagged(expected)
@@ -200,6 +220,7 @@ def test_compose_preview_capture_then_separately_write(tmp_path, graph, options,
                 "kind": "text", "value": serialized}
             preview["value"]["value"]["nodes"][0]["metadata"]["tags"].append("local edit")
         assert records(runtime) == {}
+        assert canonical_rows(runtime) == canonical
         assert sink.read_bytes() == b"sentinel\n"
         receipt = submit(runtime, refs["layout"], "capture")
         rows = records(runtime)
@@ -210,7 +231,8 @@ def test_compose_preview_capture_then_separately_write(tmp_path, graph, options,
         assert execution["dispatch"] == "not_dispatched"
         assert execution["outputs"]["value"]["value"] == tagged(expected)
         assert execution["inputs"]["request"]["value"] == tagged(original)
-        input_sources = [{"kind": "state", "ref": refs["producer"], "revision": "s0"},
+        input_sources = [{"kind": "state", "ref": refs["producer"], "revision":
+                          runtime.inspect(refs["producer"])["body"]["state_revision"]},
                          {"kind": "definition", **runtime.inspect(refs["producer"])["body"]["definition"]}]
         assert execution["inputs"]["request"]["sources"] == input_sources
         assert saved(runtime, receipt) == {"value": tagged(expected),
@@ -232,32 +254,43 @@ def test_compose_preview_capture_then_separately_write(tmp_path, graph, options,
         assert presentation.read_bytes() == original_file
 
 
-def test_current_state_new_capture_and_reopened_original_replay(tmp_path, monkeypatch):
+@pytest.mark.parametrize("initial,expected,current,current_expected", [
+    (request(), FORK_EXPECTED, request(PINNED, PIN_OPTIONS), PIN_EXPECTED),
+    (request(FORK, VERTICAL_OPTIONS), VERTICAL_EXPECTED,
+     request(FORK, {"direction": "left_to_right"}), FORK_EXPECTED),
+])
+def test_current_state_new_capture_and_reopened_original_replay(
+        tmp_path, monkeypatch, initial, expected, current, current_expected):
     sink = tmp_path / "sink.bin"
     sink.write_bytes(b"sentinel\n")
     workspace = tmp_path / "workspace"
     with open_workspace(workspace) as runtime:
-        root, refs, code, _ = setup(runtime, sink, request())
+        root, refs, code, _ = setup(runtime, sink, initial)
         original_command = submission(runtime, refs["layout"], "original")
         receipt = runtime.invoke(original_command)
         original = saved(runtime, receipt)
-        assert original["value"] == tagged(FORK_EXPECTED)
+        assert original["value"] == tagged(expected)
         evidence = records(runtime)["original"]
         topology = runtime.inspect(root)["body"]
-        change(runtime, refs["producer"], request(PINNED, PIN_OPTIONS))
+        change(runtime, refs["producer"], current)
         stale = runtime.invoke({"id": "stale-edit", "op": "state.compare_set", "args": {
             "instance": refs["producer"], "expected_revision": "s0", "value": {"request": request()}}})
         assert stale["error"]["code"] == "conflict"
-        assert runtime.evaluate({"node": refs["layout"], "port": "value"})["value"] == tagged(PIN_EXPECTED)
+        canonical = canonical_rows(runtime)
+        for _ in range(2):
+            assert runtime.evaluate({"node": refs["layout"], "port": "value"})["value"] == tagged(current_expected)
+        assert canonical_rows(runtime) == canonical
+        assert set(records(runtime)) == {"original"}
         second = submit(runtime, refs["layout"], "new")
-        assert saved(runtime, second)["value"] == tagged(PIN_EXPECTED)
-        assert records(runtime)["new"]["inputs"]["request"]["value"] == tagged(request(PINNED, PIN_OPTIONS))
+        assert saved(runtime, second)["value"] == tagged(current_expected)
+        assert records(runtime)["new"]["inputs"]["request"]["value"] == tagged(current)
         assert saved(runtime, receipt) == original
         assert records(runtime)["original"] == evidence
         assert runtime.inspect(root)["body"] == topology
         assert sink.read_bytes() == b"sentinel\n"
     with open_workspace(workspace) as runtime:
         assert saved(runtime, receipt) == original
+        assert saved(runtime, second)["value"] == tagged(current_expected)
         assert records(runtime)["original"] == evidence
         retained_source = runtime.read({"kind": "capture", "capture": code["source"]})
         assert hashlib.sha256(retained_source["value"]["value"].encode("utf-8")).hexdigest() == code["sha256"]
@@ -294,7 +327,7 @@ def test_current_state_new_capture_and_reopened_original_replay(tmp_path, monkey
         assert records(runtime) == before
         assert producer_calls == geometry_calls == []
         assert sink.read_bytes() == b"sentinel\n"
-        assert runtime.evaluate({"node": refs["layout"], "port": "value"})["value"] == tagged(PIN_EXPECTED)
+        assert runtime.evaluate({"node": refs["layout"], "port": "value"})["value"] == tagged(current_expected)
         assert producer_calls == geometry_calls == [True]
 
 
@@ -359,6 +392,10 @@ def bad_request(case):
         value["options"] = {"pinned_node_ids": ["private-marker"]}
     elif case == "geometry":
         value["options"] = {"origin": [True, 0]}
+    elif case == "direction":
+        value["options"] = {"direction": "private-marker"}
+    elif case == "vertical-bounds":
+        value["options"] = {**VERTICAL_OPTIONS, "bounds": [0, 0, 22, 26]}
     return value
 
 
@@ -375,6 +412,8 @@ def bad_request(case):
     ("options-type", "invalid_result", "known options"),
     ("bad-pin", "invalid_result", "unknown_pinned_node"),
     ("geometry", "invalid_result", "invalid_geometry"),
+    ("direction", "invalid_result", "invalid_direction"),
+    ("vertical-bounds", "invalid_result", "bounds_exceeded"),
 ])
 def test_accepted_transformation_failure_retains_evidence_and_recovers(tmp_path, case, code, detail):
     sink = tmp_path / "sink.bin"
@@ -383,6 +422,14 @@ def test_accepted_transformation_failure_retains_evidence_and_recovers(tmp_path,
     with open_workspace(tmp_path / "workspace") as runtime:
         root, refs, _, _ = setup(runtime, sink, invalid)
         topology = runtime.inspect(root)["body"]
+        if case in {"direction", "vertical-bounds"}:
+            canonical = canonical_rows(runtime)
+            preview = runtime.evaluate({"node": refs["layout"], "port": "value"})
+            assert preview["error"]["code"] == code
+            assert preview["error"]["message"] == "Layout proposal rejected: " + detail
+            assert canonical_rows(runtime) == canonical
+            assert records(runtime) == {}
+            assert sink.read_bytes() == b"sentinel\n"
         receipt = submit(runtime, refs["layout"], "failed")
         failed = records(runtime)["failed"]
         assert failed["status"] == "failed"
@@ -398,13 +445,20 @@ def test_accepted_transformation_failure_retains_evidence_and_recovers(tmp_path,
         assert refused_sink["refs"] == {}
         assert set(records(runtime)) == {"failed"}
         assert sink.read_bytes() == b"sentinel\n"
-        change(runtime, refs["producer"], request())
-        assert runtime.evaluate({"node": refs["layout"], "port": "value"})["value"] == tagged(FORK_EXPECTED)
+        corrected = request(FORK, VERTICAL_OPTIONS) if case in {"direction", "vertical-bounds"} else request()
+        expected = VERTICAL_EXPECTED if case in {"direction", "vertical-bounds"} else FORK_EXPECTED
+        change(runtime, refs["producer"], corrected)
+        assert runtime.evaluate({"node": refs["layout"], "port": "value"})["value"] == tagged(expected)
         recovered = submit(runtime, refs["layout"], "recovered")
-        assert saved(runtime, recovered)["value"] == tagged(FORK_EXPECTED)
+        assert saved(runtime, recovered)["value"] == tagged(expected)
         assert records(runtime)["failed"] == failed
         assert set(records(runtime)) == {"failed", "recovered"}
         assert runtime.inspect(root)["body"] == topology
+        assert sink.read_bytes() == b"sentinel\n"
+    with open_workspace(tmp_path / "workspace") as runtime:
+        assert records(runtime)["failed"] == failed
+        assert saved(runtime, receipt)["error"]["code"] == "execution_unsuccessful"
+        assert saved(runtime, recovered)["value"] == tagged(expected)
         assert sink.read_bytes() == b"sentinel\n"
 
 
@@ -436,8 +490,9 @@ def test_strict_codec_refuses_complete_metadata_before_placement(monkeypatch, ca
     assert "private-marker" not in json.dumps(error.value.error)
 
 
+@pytest.mark.parametrize("direction", ["left_to_right", "top_to_bottom"])
 @pytest.mark.parametrize("scenario", ["cycle-disconnected", "negative-varied", "empty", "all-pins", "touching"])
-def test_retained_geometry_invariants_at_runtime(tmp_path, scenario):
+def test_retained_geometry_invariants_at_runtime(tmp_path, scenario, direction):
     graph = {"nodes": [node("a"), node("b"), node("c"), node("island")],
              "edges": [edge("ab", "a", "b"), edge("ba", "b", "a"), edge("bc", "b", "c")]}
     sizes = {"a": [13, 17], "b": [11, 9], "c": [20, 7], "island": [4, 15]}
@@ -454,6 +509,10 @@ def test_retained_geometry_invariants_at_runtime(tmp_path, scenario):
         if scenario == "touching":
             graph["edges"] = [edge("ab", "a", "b")]
             options.update(pinned_node_ids=["a"], origin=[-20, -30], horizontal_spacing=0, vertical_spacing=0)
+            if direction == "top_to_bottom":
+                graph["nodes"][1].update(x=-20, y=-13)
+                options["bounds"] = [-20, -30, 13, 26]
+    options["direction"] = direction
     snapshot = deepcopy(graph)
     with open_workspace(tmp_path / "workspace") as runtime:
         root = page(runtime)

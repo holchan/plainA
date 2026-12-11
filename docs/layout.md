@@ -1,6 +1,6 @@
 # Deterministic canvas layout
 
-Use `plaina.layout.layout_graph` to propose a left-to-right arrangement of a
+Use `plaina.layout.layout_graph` to propose a left-to-right or top-to-bottom arrangement of a
 browser canvas graph. It returns a deep copy with new node `x` and `y` values.
 The caller owns adopting, displaying and saving that proposal. The direct
 function performs no I/O, execution, callbacks or implicit state changes.
@@ -41,10 +41,35 @@ proposal = layout_graph(graph, pinned_node_ids=["text"])
 assert [(node["x"], node["y"]) for node in proposal["nodes"]] == [(10, 15), (280, 0)]
 ```
 
+For a tall workspace, select physical vertical flow explicitly. This fork/join
+keeps the authored node order while placing ranks in rows:
+
+```python
+graph = {
+    "nodes": [
+        {"id": identity, "label": identity, "x": -17, "y": 23,
+         "ports": [{"id": "in", "label": "Input", "direction": "in"},
+                   {"id": "out", "label": "Output", "direction": "out"}]}
+        for identity in ["d", "c", "a", "b"]
+    ],
+    "edges": [
+        {"id": identity, "source": {"node": source, "port": "out"},
+         "target": {"node": target, "port": "in"}}
+        for identity, source, target in [
+            ("ab", "a", "b"), ("ac", "a", "c"), ("bd", "b", "d"), ("cd", "c", "d")]
+    ],
+}
+proposal = layout_graph(graph, direction="top_to_bottom", node_width=10, node_height=6,
+                        horizontal_spacing=3, vertical_spacing=4, origin=(0, 0),
+                        bounds=(0, 0, 23, 26))
+assert [(n["id"], n["x"], n["y"]) for n in proposal["nodes"]] == [
+    ("d", 0, 20), ("c", 13, 10), ("a", 0, 0), ("b", 0, 10)]
+```
+
 ## API and graph contract
 
 ```python
-layout_graph(graph, *, horizontal_spacing=80, vertical_spacing=40,
+layout_graph(graph, *, direction="left_to_right", horizontal_spacing=80, vertical_spacing=40,
              node_width=200, node_height=120, node_dimensions=None,
              origin=(0, 0), bounds=None, pinned_node_ids=None) -> dict
 ```
@@ -72,8 +97,9 @@ metadata is copied without interpreting or validating its application schema.
 
 | Option | Meaning |
 | --- | --- |
-| `horizontal_spacing` | Nonnegative gap between nominal columns, in canvas units. |
-| `vertical_spacing` | Nonnegative gap between movable nodes within a column, and after clearing a colliding pin. Zero gaps allow touching rectangles. |
+| `direction` | Exactly the built-in string `left_to_right` (default) or `top_to_bottom`. No coercion, aliases or string subclasses. |
+| `horizontal_spacing` | Physical horizontal gap: between nominal columns for left-to-right, or between movable slots and after clearing a colliding pin for top-to-bottom. |
+| `vertical_spacing` | Physical vertical gap: between movable slots and after clearing a colliding pin for left-to-right, or between nominal rows for top-to-bottom. Both gaps are nonnegative canvas units; zero allows touching rectangles. |
 | `node_width`, `node_height` | Positive default dimensions for nodes without an override. |
 | `node_dimensions` | Optional mapping from existing node IDs to `(width, height)` pairs. Omitted nodes use defaults. Unknown IDs are rejected. |
 | `origin` | `(x, y)` top-left starting point; negative coordinates are allowed. |
@@ -89,18 +115,20 @@ dimension arguments. It does not measure DOM, fonts, labels or port positions.
 
 ## Placement and limits
 
-Strongly connected regions occupy one column, with their nodes stacked in ID
-order. After collapsing those regions, a node's column follows the longest
-directed path from a source. Edges between distinct regions whose endpoints are
-both movable therefore advance to the right, including acyclic regions before and after cycles.
-Backward/internal cycle edges are retained unchanged.
+Both directions use the same strongly connected regions and longest-path ranks
+of the condensed graph. For `left_to_right`, ranks occupy columns and members
+stack vertically. For `top_to_bottom`, ranks occupy rows and members occupy
+horizontal slots. Edges between distinct regions whose endpoints are both
+movable therefore advance physically right or down respectively, including
+acyclic regions before and after cycles. Backward/internal cycle edges remain unchanged.
 
-Nodes within a column sort by case-sensitive Unicode ID order. Disconnected
-regions and isolated nodes share columns, starting at column zero when they have
-no predecessors; movable nodes occupy distinct vertical slots. Column width uses
-its widest node, including pins. Pins still participate in topology and nominal
-column widths, so an entirely pinned column reserves its width before a later
-movable column. Their actual fixed coordinates do not move nominal columns.
+Members within each rank sort by case-sensitive Unicode ID order. Disconnected
+regions and isolated nodes share ranks, starting at rank zero without predecessors.
+Column advance uses the widest member; row advance uses the tallest member,
+including nominal dimensions of pins. An entirely pinned rank still reserves
+its nominal extent before a later movable rank. Actual pin coordinates do not
+move nominal columns or rows. Width, height, origin and bounds retain their
+physical meanings in both directions; authored records are never transposed.
 
 Before placement, layout validates all fixed rectangles for overlap and inclusive
 bounds containment. Movable nodes start at the origin's `y` in each nominal column
@@ -108,14 +136,19 @@ and stack by ID, omitting pins from the stack. For each movable rectangle, fixed
 obstacles are checked in increasing top coordinate, breaking ties by node ID. On
 an intersection, the movable node advances to the obstacle's bottom plus
 `vertical_spacing` before continuing the scan. A wide pin may obstruct several
-columns. Only actual intersections cause this advance; touching edges or corners
+columns. In `top_to_bottom`, movable nodes instead start at the origin's `x` in
+each row and advance rightward by width plus `horizontal_spacing`. Fixed obstacles
+are scanned by increasing left edge, breaking ties by Unicode node ID; a collision
+advances the movable rectangle to that obstacle's right edge plus
+`horizontal_spacing`. A tall pin may obstruct several rows. These ordered scans
+cannot re-enter an obstacle already cleared. Only actual intersections cause an advance; touching edges or corners
 are valid, and pins need not maintain spacing from other rectangles.
 
 This policy returns no overlapping occupied rectangles. Arbitrary pinned positions
 can reverse or shorten edges incident to pins; layout preserves those positions
-and does not promise left-to-right flow on those edges. Bounds failure is visible
-even if a different packing could fit: layout does not search upward, shift
-columns or move pins to find another packing.
+and does not promise the selected flow on those edges. Bounds failure is visible
+even if a different packing could fit: layout does not search backward, shift
+ranks or move pins to find another packing. Full physical rectangles must fit.
 
 Layer calculations and placement are independent of node, port, edge, dimension
 mapping and pin list order. Repeated calls with the same topology, IDs, dimensions,
@@ -139,6 +172,7 @@ leaves the graph, dimension mapping and pin selection unchanged.
 
 | Code | Meaning / recovery |
 | --- | --- |
+| `invalid_direction` | Supply exactly `left_to_right` or `top_to_bottom` as a built-in string. Checked even for empty/all-pinned graphs. |
 | `invalid_graph` | Correct graph containers, IDs, labels, ports or edge references/directions. |
 | `invalid_geometry` | Supply finite numeric coordinates and valid positive dimensions/nonnegative spacing. |
 | `unknown_node_dimension` | Correct an override ID to an existing node ID. |
@@ -185,21 +219,21 @@ The declaration selects the retained module's `execute_layout` entrypoint.
 Publish it through `definition.put` using the normal source capture, SHA256 and
 installed artifact pin; publication validates those pins without adding an executor.
 
-For example, this exact request uses the direct function's default options:
+For example, this exact request selects vertical flow with physical dimensions and gaps:
 
 ```json
-{"kind":"json","value":{"graph":{"nodes":[{"id":"b","label":"B","x":9,"y":8,"ports":[{"id":"in","label":"Input","direction":"in"}]},{"id":"a","label":"A","x":7,"y":6,"ports":[{"id":"out","label":"Output","direction":"out"}]}],"edges":[{"id":"ab","source":{"node":"a","port":"out"},"target":{"node":"b","port":"in"}}]},"options":{}}}
+{"kind":"json","value":{"graph":{"nodes":[{"id":"b","label":"B","x":9,"y":8,"ports":[{"id":"in","label":"Input","direction":"in"}]},{"id":"a","label":"A","x":7,"y":6,"ports":[{"id":"out","label":"Output","direction":"out"}]}],"edges":[{"id":"ab","source":{"node":"a","port":"out"},"target":{"node":"b","port":"in"}}]},"options":{"direction":"top_to_bottom","node_width":10,"node_height":6,"horizontal_spacing":3,"vertical_spacing":4}}}
 ```
 
 The exact result envelope is:
 
 ```json
-{"kind":"json","value":{"nodes":[{"id":"b","label":"B","x":280.0,"y":0.0,"ports":[{"id":"in","label":"Input","direction":"in"}]},{"id":"a","label":"A","x":0.0,"y":0.0,"ports":[{"id":"out","label":"Output","direction":"out"}]}],"edges":[{"id":"ab","source":{"node":"a","port":"out"},"target":{"node":"b","port":"in"}}]}}
+{"kind":"json","value":{"nodes":[{"id":"b","label":"B","x":0.0,"y":10.0,"ports":[{"id":"in","label":"Input","direction":"in"}]},{"id":"a","label":"A","x":0.0,"y":0.0,"ports":[{"id":"out","label":"Output","direction":"out"}]}],"edges":[{"id":"ab","source":{"node":"a","port":"out"},"target":{"node":"b","port":"in"}}]}}
 ```
 
 Object key order is immaterial. Array order and metadata survive unchanged.
 The request payload must contain exactly `graph` and `options`. `options` must
-be an object containing only the eight keyword names in the API above. Omitted
+be an object containing only the nine keyword names in the API above. Omitted
 options use their existing defaults; pairs and rectangles use JSON lists,
 for example `{"origin":[-20,-30],"node_dimensions":{"a":[180,100]},
 "pinned_node_ids":["b"]}`. `null` is supported only for options whose direct
@@ -272,7 +306,8 @@ read its output. The sink remains untouched. A separate, independently requested
 submission to `sink.run` can write the encoded proposal; this is a deliberate
 effect owned by that sink. No action route is needed for the value composition.
 
-Changing the producer with `state.compare_set` and its current state revision
+Changing direction, spacing, dimensions or pins in the producer's request with
+`state.compare_set` and its current state revision
 affects the next preview and a fresh explicit occurrence. Previously captured
 outputs and consumed input/source observations retain their original values.
 After closing and reopening the same workspace with `open_workspace(path)`, read
@@ -297,7 +332,7 @@ budgets can be locally accepted and subsequently record `status="failed"`,
 Adapter errors use the public error `message` as their sanitized detail:
 `Layout proposal rejected: <code>`. Geometry errors use `invalid_result` and
 preserve the payload-free `LayoutError.code` values in the rejection table above,
-including `invalid_graph`, `overlapping_pinned_nodes` and `bounds_exceeded`.
+including `invalid_direction`, `invalid_graph`, `overlapping_pinned_nodes` and `bounds_exceeded`.
 Codec byte/depth/value excess uses `size_limit` with `byte_limit`, `depth_limit`
 or `value_limit`; node/edge excess uses `size_limit` with `graph_count_limit`.
 Other codec failures use `invalid_result` with the strict codec code, such as
