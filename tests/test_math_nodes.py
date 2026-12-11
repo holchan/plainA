@@ -262,10 +262,15 @@ def test_extrema_declarations_empty_failure_and_new_command_recovery(host, opera
 def test_extrema_order_range_provenance_and_durable_occurrences(host, tmp_path,
         values, smallest, largest, expected_range, zero_bytes):
     runtime, root, code = host
-    nodes = {operation: place(host, operation)[0] for operation in ("minimum", "maximum")}
+    # Place the fixed graph in one public edit, without repeated intermediate graphs.
+    operations = ("minimum", "maximum", "subtract", "equal")
+    definitions = {operation: put(runtime, math_definition(code, operation))
+                   for operation in operations}
+    placed = edit(runtime, root, [add(operation, definitions[operation])
+                                  for operation in operations])["refs"]
+    nodes = {operation: placed[operation] for operation in ("minimum", "maximum")}
     producers = numeric_producers(host, values, targets=tuple(nodes))
-    range_node, _ = place(host, "subtract")
-    comparison, _ = place(host, "equal")
+    range_node, comparison = placed["subtract"], placed["equal"]
     edit(runtime, root, [binding(("maximum", "value"), ("subtract", "left")),
         binding(("minimum", "value"), ("subtract", "right")),
         binding(("subtract", "value"), ("equal", "left"))])
@@ -282,7 +287,7 @@ def execute(context, inputs):
 ''', [port("run", "in", action=True), port("input", "in", schema=schema),
         port("value", schema=schema)], "explicit", ["local_commit"])
     sink_node = edit(runtime, root, [add("sink", sink, {"sink": str(sink_path)}),
-        binding(("maximum", "value"), ("sink", "input"))])["refs"]["sink"]
+        binding(("subtract", "value"), ("sink", "input"))])["refs"]["sink"]
     observations = [runtime.evaluate({"node": producers[key], "port": "value"})
                     for key in ("a", "c", "b")]
     sources = [source for observation in observations for source in observation["sources"]]
@@ -318,9 +323,10 @@ def execute(context, inputs):
         assert type(output["value"]["value"]) is type(currents[operation]["value"]["value"])
         originals[operation] = (receipt, body, output)
     compared = submit(runtime, comparison, "compare-range", {"right": tagged(expected_range)})
-    assert saved(runtime, compared)["value"] == tagged(True)
+    compared_output = saved(runtime, compared)
+    assert compared_output["value"] == tagged(True)
     for _, _, output in originals.values():
-        assert all(source in saved(runtime, compared)["sources"] for source in output["sources"])
+        assert all(source in compared_output["sources"] for source in output["sources"])
     for key, number in (("a", 8), ("c", 9), ("b", 10)):
         command(runtime, "state.compare_set", {"instance": producers[key],
             "expected_revision": "s0", "value": {"number": number}})
@@ -334,21 +340,27 @@ def execute(context, inputs):
         assert current["sources"] != originals[operation][2]["sources"]
     assert not sink_path.exists()
     submit(runtime, sink_node, "explicit-sink")
-    assert sink_path.read_text() == "10\n"
+    assert sink_path.read_text() == "2\n"
     workspace = runtime.workspace.path
     runtime.close()
     with open_workspace(workspace) as reopened:
         cursor = reopened.inspect(root)["cursor"]
         for operation, (receipt, body, output) in originals.items():
             assert submit(reopened, nodes[operation], "original-" + operation) == receipt
-            assert saved(reopened, receipt) == output
-            assert type(saved(reopened, receipt)["value"]["value"]) is type(output["value"]["value"])
+            retained_output = saved(reopened, receipt)
+            assert retained_output == output
+            assert type(retained_output["value"]["value"]) is type(output["value"]["value"])
+            retained_body = reopened.inspect(receipt["refs"]["execution"])["body"]
+            assert retained_body == body
+            retained_values = retained_body["inputs"]["values"]["value"]["value"]
+            assert [type(item["value"]) for item in retained_values] == [type(value) for value in values]
             if zero_bytes is not None:
-                assert struct.pack(">d", saved(reopened, receipt)["value"]["value"]) == bytes.fromhex(zero_bytes)
-            assert reopened.inspect(receipt["refs"]["execution"])["body"] == body
+                assert struct.pack(">d", retained_output["value"]["value"]) == bytes.fromhex(zero_bytes)
+                assert [struct.pack(">d", item["value"]) for item in retained_values] == [
+                    struct.pack(">d", value) for value in values]
             assert submit(reopened, nodes[operation], "updated-" + operation) == fresh[operation]
         assert reopened.changes(cursor)["changes"] == []
-        assert sink_path.read_text() == "10\n"
+        assert sink_path.read_text() == "2\n"
 
 
 @pytest.mark.parametrize("invalid", [True, False, None, "private-operand-7351", [], {},

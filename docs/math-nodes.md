@@ -158,6 +158,10 @@ against integer `1152921504606846984` at Equal `right` yields `true`. The extrem
 are `-7` and exact integer `1152921504606846977`. The same ordinary bindings and
 execution model handle the entire composition.
 
+An effectful sink can consume Subtract's range through an ordinary value binding.
+Leave its action unrouted to inspect or explicitly run either extremum without
+writing to the sink. Submit the sink's own action to write the current range.
+
 Numbers travel as `{"kind": "json", "value": 12.5}`; booleans as
 `{"kind": "json", "value": true}`. The closed port schemas validate these
 envelopes, not bare numbers. The Runtime ABI supplies input Observations and
