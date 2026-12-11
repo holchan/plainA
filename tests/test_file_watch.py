@@ -6,6 +6,7 @@ from hashlib import sha256
 import itertools
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -330,8 +331,28 @@ def node_inputs(paths, previous=(), **bounds):
     return {name: {"kind": "json", "value": value} for name, value in values.items()}
 
 
+@pytest.fixture(scope="module")
+def observer_template(tmp_path_factory):
+    """Publish the real source once; each case gets a closed database copy."""
+    workspace = tmp_path_factory.mktemp("observer-template") / "workspace"
+    source = Path(file_watch.__file__).read_bytes()
+    with open_workspace(workspace) as runtime:
+        assert isinstance(runtime.sources, FileStore)
+        root = page(runtime)
+        code = retain_code(runtime, root, "file_watch.py", source)
+        original_code = detached(code)
+        body = file_watch_definition(code)
+        assert code == original_code
+        leaf = put(runtime, body)
+        assert execution_count(runtime) == 0
+    return SimpleNamespace(workspace=workspace, source=source, root=root, body=body, leaf=leaf)
+
+
 @pytest.fixture
-def observer(tmp_path, monkeypatch):
+def observer(tmp_path, monkeypatch, observer_template):
+    template = observer_template
+    workspace = tmp_path / "workspace"
+    shutil.copytree(template.workspace, workspace)
     paths = [tmp_path / name for name in ("binary.bin", "notes-研究.txt", "absent")]
     bodies = [bytes(range(256)) * 300, "Résumé 🧭\r\n研究".encode("utf-8")]
     for path, body in zip(paths, bodies):
@@ -352,16 +373,14 @@ def observer(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "stat", counted_stat)
     monkeypatch.setattr(os, "open", counted_open)
-    with open_workspace(tmp_path / "workspace") as runtime:
+    body = file_watch_definition(template.body["implementation"]["code"])
+    assert body == template.body
+    assert counts == {"poll": 0, "stat": 0, "open": 0}
+    with open_workspace(workspace) as runtime:
         assert isinstance(runtime.sources, FileStore)
-        root = page(runtime)
-        source = Path(file_watch.__file__).read_bytes()
-        code = retain_code(runtime, root, "file_watch.py", source)
-        original_code = detached(code)
-        body = file_watch_definition(code)
-        assert code == original_code
-        leaf = put(runtime, body)
-        captured = load_leaf(body["implementation"]["code"], source)
+        root, leaf = template.root, template.leaf
+        assert runtime.inspect(leaf["ref"])["body"] == body
+        captured = load_leaf(body["implementation"]["code"], template.source)
         actual_poll = captured.__globals__["poll"]
 
         def counted_poll(*args, **kwargs):

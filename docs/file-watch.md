@@ -233,6 +233,10 @@ during import and polling. Node tests publish the actual retained module through
 FileStore and Runtime, use real SQLite persistence and reopen, and count actual
 poll/stat/open boundaries for explicit activation, preview, replay and recovery.
 They verify complete-byte digests, ordered results, caller-supplied baselines and
-downstream inactivity. These checkout tests do not prove wheel isolation; see
+downstream inactivity. Node cases copy a closed workspace template containing
+the published source and definition, then reopen independent FileStore/SQLite
+owners and place fresh nodes. This avoids repeating identical source publication
+for each malformed-input case while retaining real validation and persistence.
+These checkout tests do not prove wheel isolation; see
 [development](development.md) for package checks and isolated wheel setup with a
 shared interpreter.
