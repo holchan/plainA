@@ -5,10 +5,124 @@ then pastes them with fresh node/edge identities and an explicit position offset
 It also deletes selected presentation nodes together with every incident wire,
 removes exact selected wires while retaining all nodes, or translates a selected
 group while retaining every identity and wire.
-These are synchronous Python data transformations. The caller owns the graph,
+The direct helpers are synchronous Python data transformations. The caller owns the graph,
 clipboard, ID allocation and publication of an accepted edit. These operations never
 save, execute nodes, invoke graph callbacks, access the system clipboard,
 or call a browser `onChange`/`onRun` handler.
+
+## Compose and retain a selection
+
+`selection_definition(code)` declares an ordinary pure leaf with empty state and
+`effects=[]`. Supply the existing Python code record (`source`, `sha256`,
+`artifact_sha256`, `entrypoint`) for a retained capture of `graph_clipboard.py`.
+The factory detaches that record and sets `entrypoint` to `execute_selection`;
+construction performs no registration, I/O or execution. Publish the declaration
+with `definition.put` and place/wire it with the usual composition commands.
+Existing definitions and direct helper calls keep their existing contracts.
+
+The node has one `run` input action (cardinality `one`, null schema), one required
+`request` input value and one `value` output. Both value ports accept exactly a
+tagged JSON object envelope, with no extra envelope fields. The request payload
+contains exactly `graph` and `selected_node_ids`. For example:
+
+```json
+{"kind":"json","value":{"graph":{"nodes":[{"id":"notes","label":"Caf\u00e9","x":-2.5,"y":0,"ports":[],"value":{"$ref":"missing/opaque.json","flags":[null,false,0]}}],"edges":[],"view":{"zoom":2}},"selected_node_ids":["notes"]}}
+```
+
+The exact output envelope is:
+
+```json
+{"kind":"json","value":{"graph":{"nodes":[{"id":"notes","label":"Caf\u00e9","x":-2.5,"y":0,"ports":[],"value":{"$ref":"missing/opaque.json","flags":[null,false,0]}}],"edges":[]},"excluded_edge_ids":[]}}
+```
+
+Extraction delegates to `copy_selection`. Selected nodes and internal edges keep
+source array order, original identities, positions and complete opaque record,
+port and endpoint metadata. Graph-level metadata such as `view` is omitted.
+`excluded_edge_ids` is a JSON array of crossing wire IDs in source edge order;
+wires with neither endpoint selected are omitted without a report. Empty and all
+selections are valid. Selection order does not reorder records. Self, parallel
+and cyclic edges retain the helper's semantics; node/edge identity namespaces
+remain independent. References are literal data and are never read or resolved.
+
+A state-bearing JSON request producer can feed `selection.request`. To compose
+an arrangement proposal, feed `selection.value` into the existing Select leaf
+with `path={"kind":"json","value":["graph"]}`, then into Object with text key
+`graph`. A second Object with text key `options` and tagged JSON `{}` supplies
+layout options. Merge these two objects through ordered `items` bindings and
+feed the result into the existing [layout proposal](layout.md) node's `request`.
+The extracted graph can also go directly from Select to Encode JSON. To encode
+the layout output, use another Select with an empty path followed by Encode JSON.
+Runtime bindings require identical schemas: narrow Select's `input`, Object's
+`value`, and Merge's `items`/`value` declarations to the same tagged JSON object
+schema as selection/layout; retain their original library implementations.
+
+This composition preserves the original graph and the selection's excluded-wire
+report. Placement, wiring, request edits and preview create no occurrences and
+activate no value-only downstream sink. A preview reads current producer state:
+
+```python
+preview = runtime.evaluate({"node": selection, "port": "value"})
+assert "error" not in preview
+```
+
+Explicitly capture a selection with a fresh command ID; `selection` is the placed
+instance Ref and `runtime` is the open workspace host:
+
+```python
+capture_command = {
+    "id": "retain-selection-1", "op": "execution.submit",
+    "args": {"target": {"node": selection, "port": "run"},
+             "expected_definition": runtime.inspect(selection)["body"]["definition"]["revision"],
+             "inputs": {}, "parent": None},
+}
+receipt = runtime.invoke(capture_command)
+assert receipt["disposition"] == "accepted"
+output_request = {"kind": "execution_output",
+                  "execution": receipt["refs"]["execution"], "port": "value"}
+retained_selection = runtime.read(output_request)
+assert "error" not in retained_selection
+```
+
+That action retains only the selection's own occurrence: its consumed request,
+ordered input sources, pinned definition/code identity and complete tagged
+result. It does not execute the producer or downstream nodes as separate
+occurrences. Later producer state revisions affect fresh previews and new explicit
+captures; they do not rewrite the original output/evidence. Close the host and
+reopen the same workspace with `open_workspace(path)`, then `read(output_request)`
+to retrieve that original observation. Reading it and replaying the identical
+accepted command return saved evidence without evaluating selection again.
+Reusing its ID with changed arguments returns `command_conflict`.
+
+The complete tagged request is detached and checked under `GRAPH_LIMITS` before
+extraction, including metadata and endpoints outside the selection. Complete
+request bounds include the envelope and selection together; individually bounded
+graph and selection arguments can still exceed that combined budget. Complete
+output codec bounds and Runtime observation/cumulative retention bounds also
+apply, without truncation. Missing or wrongly tagged inputs fail before admission.
+A well-typed malformed request fails visibly in preview; explicit submission can
+be accepted locally and then retain a failed occurrence with null outputs.
+Helper/codec failures use payload-free public errors: `invalid_result`, or
+`size_limit` for byte/depth/value/graph count limits, with the stable helper/codec
+code in the message. An invalid request never becomes an empty successful graph.
+
+Correct the producer through its public state contract, for example for a producer
+whose state is exactly `{"request": ...}`:
+
+```python
+correction = runtime.invoke({
+    "id": "correct-request-1", "op": "state.compare_set",
+    "args": {"instance": producer,
+             "expected_revision": runtime.inspect(producer)["body"]["state_revision"],
+             "value": {"request": {"graph": graph, "selected_node_ids": []}}},
+})
+assert correction["disposition"] == "accepted"
+```
+
+Preview again and submit a fresh capture ID to recover; retain the previous
+failure as evidence. An empty selection now succeeds because the corrected
+complete graph is valid. The node supplies data only: browser selection, topology
+adoption, ID allocation, system clipboard access, file publication and downstream
+activation remain separate host choices.
 
 ## Use
 
@@ -276,6 +390,23 @@ With the package importable and pytest installed, run from the repository root:
 ```text
 python -m pytest tests/test_graph_clipboard.py tests/test_edit_history.py tests/test_serialization.py -q -p no:cacheprovider
 ```
+
+For the retained selection and its existing consumers, build a candidate wheel
+and install it into a dedicated temporary target, as described in
+[development](development.md). Put that target on `PYTHONPATH` and run:
+
+```text
+python -B -m pytest tests/test_graph_selection_node.py tests/test_graph_clipboard.py tests/test_layout_node.py tests/test_node_library.py tests/test_definitions.py -q -p no:cacheprovider
+```
+
+The selection suite publishes actual candidate source through FileStore/Runtime,
+composes the library and layout leaves, compares complete independent SQLite
+snapshots around preview, checks file sentinels, retains success/failure evidence,
+and closes/reopens before checking saved results, failures and command replay.
+It also runs the tagged JSON examples above through the retained leaf.
+Failure/recovery cases use a smaller producer-selection-sink composition and
+install invalid requests through `state.compare_set`. The full layout/encoder
+composition is exercised separately; real persistence and validation apply to both.
 
 Tests use independent expected graph records for copy, JSON roundtrip, paste and
 recopy; partial/empty/complete node and edge deletion and group translation;
