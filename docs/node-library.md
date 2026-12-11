@@ -3,7 +3,7 @@
 `plaina.node_library.node_definition(code, operation)` builds ordinary immutable
 Runtime definition bodies. Publish them with `definition.put`, place them with
 `graph.edit`, and connect their value ports. There is no separate registry or
-executor. All nine operations are pure, have empty instance state, declare no
+executor. All ten operations are pure, have empty instance state, declare no
 effects, and make no network, model or process calls. Construction and editing
 do not activate work.
 
@@ -35,6 +35,7 @@ order.
 | `collect` | `items`: many JSON | JSON array of payloads, preserving order, duplicates, nulls and nested arrays. |
 | `concat` | `items`: many JSON arrays | JSON array: concatenate exactly one level. |
 | `merge` | `items`: many JSON objects | JSON object: merge disjoint keys; duplicate keys fail even when values agree. |
+| `length` | `input`: one JSON array, object or string | JSON number: array element count, object member count or string Unicode code-point count. |
 
 An unbound `many` input produces `[]` for `collect`/`concat` and `{}` for `merge`.
 Bindings use unique integer `order` values, independent of insertion order.
@@ -68,6 +69,39 @@ evaluate expressions, coerce values, merge objects or dereference references.
 Null, false, zero, arrays and nested objects remain distinct JSON payloads.
 Connect several `object` outputs to `merge.items` to assemble a larger object;
 duplicate constructed keys fail at `merge`, even when their values agree.
+
+`length` accepts only built-in lists, dicts and strings. Empty containers and
+strings return integer `0`; duplicates and nested values each count as one array
+element. Object keys, including `__proto__` and Unicode keys, are literal members;
+the count does not traverse keys or resolve paths. String length counts code
+points: `"A🚀e\u0301\u0000\r\n"` has length `7`, including the combining mark,
+NUL and both line-ending characters. It does not count bytes or grapheme clusters.
+Null, booleans, numbers, subclasses and other containers are rejected without
+coercion or a fallback count.
+
+The required `input` uses the generic tagged JSON schema. The `value` output uses
+`{"kind":"json","value":<number>}`, with payload schema `{"type":"number"}`
+matching the existing arithmetic/comparison inputs. The count itself is an exact
+built-in integer. Connect `collect.value` or `merge.value` to separate `length`
+nodes to count collected values or merged members.
+
+For a count-to-comparator composition, publish the captured `node_library.py`
+source with `node_definition(code, "decode_json")` and
+`node_definition(code, "length")`, and the captured `math_nodes.py` source with
+`plaina.math_nodes.math_definition(math_code, "greater_than")`. Place and wire:
+
+```text
+Text.value → decode_json.input
+decode_json.value → length.input
+length.value → greater_than.left
+greater_than.right setting: {"kind":"json","value":2}
+```
+
+Text state `{"text":"[1,1,null]"}` previews count `3` and comparison `true`.
+Changing it to `{"text":"[]"}` previews `0` and `false`. Submit `length.run`
+to retain just the count occurrence, or `greater_than.run` to retain the
+comparison and its consumed count. Neither action activates a connected
+consumer. Preview, wiring and state edits submit no execution.
 
 ## Preview and explicitly capture a composition
 
@@ -218,6 +252,16 @@ refuses the downstream submission before admission. Errors contain no input
 payloads. Fix the input or binding and explicitly retry with a fresh ID; the old
 failed occurrence stays inspectable and no node retries automatically.
 
+For `length`, a well-typed JSON scalar previews `invalid_length_input` with the
+fixed message `Length requires an array, object, or string`. Direct `length.run`
+is accepted but records a failed execution with null outputs and
+`invalid_result`, message `Data transformation rejected: invalid_length_input`.
+For example, Text state `{"text":"17"}` decodes successfully but cannot be
+counted. Change it to `{"text":"[\"ok\",null]"}` and submit with a fresh command
+ID to retain count `2`. The failed occurrence and earlier successful counts keep
+their original consumed values and source revisions after reopening. Replaying
+an accepted command returns its original receipt and never retries the failure.
+
 The existing [serialization limits](serialization.md#resource-limits) apply:
 1 MiB UTF-8, 64 container levels and 100,000 value occurrences by default.
 JSON object/collection/selection outputs use the same codec validator, including
@@ -227,6 +271,12 @@ retained-value and envelope bounds. An octet array costs more than raw bytes and
 may reach those bounds before the text codec's byte ceiling. No streaming,
 base64 or arbitrary binary Value is supplied. Operations do not mutate input
 containers; callers of the trusted leaf ABI must not mutate them concurrently.
+Before counting, `length` validates the entire supplied payload against these
+same strict finite JSON, Unicode and resource limits, including all nested
+members and the encoded JSON byte size. A small outer collection containing an
+invalid or oversized member fails; it never produces a partial or truncated
+successful count. The generic input schema does not bypass validation. Runtime
+may reject malformed records or large envelopes before the adapter is called.
 
 Run the behavioral checks with the configured Python environment:
 

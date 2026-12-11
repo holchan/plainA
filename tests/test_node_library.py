@@ -2,15 +2,18 @@
 
 import hashlib
 import importlib
+import json
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 import uuid
 
 import pytest
 
 from plaina.api import ApiError
 from plaina.definitions import text_definition
+import plaina.math_nodes as math_nodes
 import plaina.node_library as library
 from plaina.runtime import open_workspace
 from plaina.serialization import Limits, encode_json
@@ -155,12 +158,20 @@ def leaf(graph, operation, settings=None):
     ("collect", {}, json_value([])),
     ("concat", {}, json_value([])),
     ("merge", {}, json_value({})),
+    ("length", {"input": json_value([])}, json_value(0)),
+    ("length", {"input": json_value([1, 1, {"nested": [False]}])}, json_value(3)),
+    ("length", {"input": json_value({})}, json_value(0)),
+    ("length", {"input": json_value("")}, json_value(0)),
+    ("length", {"input": json_value({"__proto__": None, "Ω": False, "名前": [1]})}, json_value(3)),
+    ("length", {"input": json_value("A\U0001f680e\u0301\x00\r\n")}, json_value(7)),
 ])
 def test_runtime_transform_values(graph, operation, settings, expected):
     runtime, _, _ = graph
     node = leaf(graph, operation, settings)
     result = evaluate(runtime, node)
     assert result["value"] == expected
+    if operation == "length":
+        assert type(result["value"]["value"]) is int
     definition = runtime.inspect(node)["body"]["definition"]
     assert {"kind": "definition", **definition} in result["sources"]
     assert runtime.inspect(definition["ref"])["body"]["execution"] == {"behavior": "pure", "effects": []}
@@ -387,6 +398,38 @@ def test_declarations_are_detached_and_reject_unknown_operations(graph):
         with pytest.raises(ApiError) as caught:
             library.node_definition(captured, operation)
         assert caught.value.error["code"] == "invalid_declaration"
+
+
+def test_length_declaration_matches_numeric_math_ports(graph):
+    _, _, captured = graph
+    body = library.node_definition(captured, "length")
+    tagged_json = {"type": "object", "required": ["kind", "value"],
+                   "additionalProperties": False,
+                   "properties": {"kind": {"const": "json"}, "value": {}}}
+    tagged_number = {"type": "object", "required": ["kind", "value"],
+                     "additionalProperties": False,
+                     "properties": {"kind": {"const": "json"}, "value": {"type": "number"}}}
+    assert body["ports"] == [
+        {"id": "input", "direction": "in", "type": tagged_json,
+         "cardinality": "one", "mode": "value"},
+        {"id": "run", "direction": "in", "type": {"type": "null"},
+         "cardinality": "one", "mode": "action"},
+        {"id": "value", "direction": "out", "type": tagged_number,
+         "cardinality": "one", "mode": "value"},
+    ]
+    assert body["defaults"] == {}
+    assert body["state"] == {"schema": {"type": "object", "additionalProperties": False}, "initial": {}}
+    assert body["execution"] == {"behavior": "pure", "effects": []}
+    assert body["implementation"]["code"] == {**captured, "entrypoint": "execute_length"}
+    arithmetic = math_nodes.math_definition(captured, "add")
+    assert tagged_number == next(port["type"] for port in arithmetic["ports"] if port["id"] == "left")
+    body["ports"][-1]["type"]["properties"]["value"]["type"] = "boolean"
+    body["ports"][0]["type"]["properties"]["kind"]["const"] = "text"
+    body["implementation"]["code"]["sha256"] = "b" * 64
+    fresh = library.node_definition(captured, "length")
+    assert fresh["ports"][0]["type"] == tagged_json
+    assert fresh["ports"][-1]["type"] == tagged_number
+    assert fresh["implementation"]["code"] == {**captured, "entrypoint": "execute_length"}
 
 
 @pytest.mark.parametrize("operation", ["decode_json", "object"])
@@ -653,6 +696,7 @@ def test_dynamic_duplicate_keys_fail_at_merge_and_allow_explicit_retry(graph, tm
     ("encode_text", ["input", "value"]), ("decode_text", ["input", "value"]),
     ("select", ["input", "path", "value"]), ("object", ["key", "input", "value"]),
     ("collect", ["items", "value"]), ("concat", ["items", "value"]), ("merge", ["items", "value"]),
+    ("length", ["input", "value"]),
 ])
 def test_run_declaration_preserves_pure_value_contract(graph, operation, value_ports):
     _, _, captured = graph
@@ -770,6 +814,9 @@ def test_legacy_value_only_definition_requires_explicit_adoption(tmp_path):
     ("collect", {}, {"items": json_value([json_value(1)])}, "unsupported_operation"),
     ("concat", {}, {"items": json_value([])}, "unsupported_operation"),
     ("merge", {}, {"items": json_value([])}, "unsupported_operation"),
+    ("length", {}, {}, "missing_port"),
+    ("length", {"input": text_value("private-payload")}, {}, "invalid_result"),
+    ("length", {}, {"input": text_value("private-payload")}, "invalid_command"),
 ])
 def test_run_admission_refuses_invalid_inputs_without_an_occurrence(graph, operation, settings, overrides, error):
     runtime, _, _ = graph
@@ -856,6 +903,322 @@ def test_failed_transform_occurrences_survive_recovery_without_activating_sink(
         assert command(runtime, "execution.submit", args, "failed-transform") == receipt
         assert execution_count(runtime) == 2
         assert not sink_path.exists()
+
+
+class UnsupportedLength:
+    def __len__(self):
+        pytest.fail("Length must not inspect arbitrary objects")
+
+    def __iter__(self):
+        pytest.fail("Length must not iterate arbitrary objects")
+
+
+class ListSubclass(list, UnsupportedLength):
+    __len__ = UnsupportedLength.__len__
+    __iter__ = UnsupportedLength.__iter__
+
+
+class DictSubclass(dict, UnsupportedLength):
+    __len__ = UnsupportedLength.__len__
+
+    def items(self):
+        pytest.fail("Length must not traverse a dict subclass")
+
+
+class StringSubclass(str, UnsupportedLength):
+    __len__ = UnsupportedLength.__len__
+
+
+def nested_arrays(levels):
+    value = 0
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+def cyclic_array():
+    value = []
+    value.append(value)
+    return value
+
+
+@pytest.mark.parametrize("captured", [False, True], ids=["preview", "captured"])
+@pytest.mark.parametrize("payload,error", [
+    *[(value, "invalid_length_input") for value in (None, False, True, 0, -1, 1.5)],
+    (UnsupportedLength(), "unsupported_type"),
+    (ListSubclass(["private-payload"]), "unsupported_type"),
+    (DictSubclass({"private-payload": 0}), "unsupported_type"),
+    (StringSubclass("private-payload"), "unsupported_type"),
+    (("private-payload",), "unsupported_type"),
+    ({"private-payload"}, "unsupported_type"),
+    (b"private-payload", "unsupported_type"),
+    ([{"private-payload": (1,)}], "unsupported_type"),
+    ([{"private-payload": float("nan")}], "non_finite_number"),
+    ([{"private-payload": float("inf")}], "non_finite_number"),
+    ([float("-inf")], "non_finite_number"),
+    ([{"private-payload": "\ud800"}], "invalid_unicode"),
+    ({"private-payload\udfff": 0}, "invalid_unicode"),
+    ({0: "private-payload"}, "unsupported_key"),
+    (cyclic_array(), "cyclic_value"),
+    # The outer array has only one element in each nested budget case.
+    (["x" * 1_048_573], "byte_limit"),
+    ("x" * 1_048_575, "byte_limit"),
+    (nested_arrays(65), "depth_limit"),
+    ([[0] * 99_999], "value_limit"),
+], ids=[
+    "null", "false", "true", "zero", "negative", "float", "arbitrary-object",
+    "list-subclass", "dict-subclass", "str-subclass", "tuple", "set", "bytes",
+    "nested-tuple", "nested-nan", "nested-infinity", "negative-infinity",
+    "nested-surrogate", "surrogate-key", "nonstring-key", "cycle",
+    "nested-byte-limit", "encoded-byte-limit", "depth-limit", "nested-value-limit",
+])
+def test_length_validates_entire_payload_at_leaf_boundary(payload, error, captured):
+    # Runtime rejects/normalizes some malformed records before the leaf. Exercise
+    # the actual adapter ABI here, without replacing its validator or budgets.
+    inputs = {"input": {"value": json_value(payload), "sources": []}}
+    context = SimpleNamespace(execution={}) if captured else None
+    with pytest.raises(ApiError) as caught:
+        library.execute_length(context, inputs)
+    assert caught.value.error == {
+        "code": "invalid_result" if captured and error != "depth_limit" else error,
+        "message": ("Data transformation rejected: " + error
+                    if captured or error != "invalid_length_input"
+                    else "Length requires an array, object, or string"),
+        "refs": [], "evidence": [],
+    }
+    assert "private-payload" not in str(caught.value.error)
+
+
+@pytest.mark.parametrize("payload,expected", [
+    (["x" * 1_048_572], 1),
+    ("x" * 1_048_574, 1_048_574),
+    (nested_arrays(64), 1),
+    ([0] * 99_999, 99_999),
+], ids=["nested-bytes", "string-bytes", "depth", "values"])
+def test_length_accepts_inclusive_codec_budgets(payload, expected):
+    result = library.execute_length(None, {"input": {"value": json_value(payload), "sources": []}})
+    assert result == {"value": json_value(expected)}
+    assert type(result["value"]["value"]) is int
+
+
+def test_length_detaches_observations_and_preserves_inputs(graph):
+    runtime, _, _ = graph
+    settings = {"input": json_value([{"nested": [None, False]}, "same", "same"])}
+    node = leaf(graph, "length", settings)
+    result = evaluate(runtime, node)
+    assert result["value"] == json_value(3)
+    result["value"]["value"] = 900
+    result["sources"].clear()
+    settings["input"]["value"].clear()
+    assert evaluate(runtime, node)["value"] == json_value(3)
+    inputs = {"input": {"value": json_value([{"nested": [None, False]}]), "sources": []}}
+    output = library.execute_length(None, inputs)
+    output["value"]["value"] = 900
+    assert inputs == {"input": {"value": json_value([{"nested": [None, False]}]), "sources": []}}
+    assert library.execute_length(None, inputs) == {"value": json_value(1)}
+
+
+def sql_rows(runtime):
+    """Compare actual persisted rows, including receipts and retained sources."""
+    with closing(sqlite3.connect(runtime.workspace.database)) as database:
+        tables = database.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()
+        return {name: database.execute('SELECT * FROM "' + name + '" ORDER BY rowid').fetchall()
+                for (name,) in tables}
+
+
+def sql_executions(runtime):
+    with closing(sqlite3.connect(runtime.workspace.database)) as database:
+        rows = database.execute("SELECT objects.body FROM executions JOIN objects "
+                                "ON objects.id=executions.id ORDER BY executions.rowid").fetchall()
+        return [json.loads(body) for (body,) in rows]
+
+
+def test_length_composes_counts_and_retains_recoverable_evidence(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    sink_path = tmp_path / "counts.txt"
+    sink_path.write_bytes(b"original\r\n")
+    with open_workspace(workspace) as runtime:
+        assert isinstance(runtime.sources, FileStore)
+        captured = code(runtime, library)
+        math_code = code(runtime, math_nodes)
+        for module, record in ((library, captured), (math_nodes, math_code)):
+            observation = runtime.read({"kind": "capture", "capture": record["source"]})
+            assert observation["value"] == text_value(Path(module.__file__).read_bytes().decode("utf-8"))
+        definitions = {op: put(runtime, library.node_definition(captured, op))
+                       for op in ("decode_json", "length", "collect", "merge")}
+        comparator = math_nodes.math_definition(math_code, "greater_than")
+        definitions["compare"] = put(runtime, comparator)
+        # Runtime requires identical schemas on bindings. Specialize the ordinary
+        # formatter input for the comparator's boolean output, as a node author
+        # would; leave both library builders' declarations unchanged.
+        formatter = library.node_definition(captured, "encode_json")
+        formatter["ports"][0]["type"] = comparator["ports"][-1]["type"]
+        definitions["encode_json"] = put(runtime, formatter)
+        definitions["text"] = put(runtime, text_definition(code(runtime, importlib.import_module("plaina.text"))))
+        definitions["sink"] = file_sink(runtime, captured)
+        root = command(runtime, "composition.create", {"name": "Counts"})["refs"]["composition"]
+        nodes = edit(runtime, root, [
+            add("text", definitions["text"], state={"text": "[]"}),
+            add("parse", definitions["decode_json"]), add("length", definitions["length"]),
+            add("compare", definitions["compare"], {"right": json_value(2)}),
+            add("collect", definitions["collect"]), add("collected_length", definitions["length"]),
+            add("a", definitions["decode_json"], {"input": text_value('{"__proto__":null}')}),
+            add("b", definitions["decode_json"], {"input": text_value('{"Ω":[1,2],"名前":false}')}),
+            add("merge", definitions["merge"]), add("merged_length", definitions["length"]),
+            add("format", definitions["encode_json"]),
+            add("sink", definitions["sink"], {"sink": str(sink_path)}),
+            connect("text", "parse"), connect("parse", "length"), connect("length", "compare", "left"),
+            connect("b", "collect", "items", 20), connect("parse", "collect", "items", 10),
+            connect("collect", "collected_length"),
+            connect("b", "merge", "items", 20), connect("a", "merge", "items", 10),
+            connect("merge", "merged_length"), connect("compare", "format"), connect("format", "sink"),
+        ])
+        revision = runtime.inspect(nodes["text"])["body"]["state_revision"]
+        command(runtime, "state.compare_set", {"instance": nodes["text"],
+            "expected_revision": revision, "value": {"text": '[1,1,{"nested":[false]}]'}})
+        assert sql_executions(runtime) == []
+        initial_rows = sql_rows(runtime)
+        state_revision = runtime.inspect(nodes["text"])["body"]["state_revision"]
+        sources = [
+            {"kind": "state", "ref": nodes["text"], "revision": state_revision},
+            {"kind": "definition", **definitions["text"]},
+            {"kind": "definition", **definitions["decode_json"]},
+        ]
+        for _ in range(2):
+            assert evaluate(runtime, nodes["length"]) == {"value": json_value(3), "sources": sources + [
+                {"kind": "definition", **definitions["length"]}]}
+            assert evaluate(runtime, nodes["compare"])["value"] == json_value(True)
+            assert evaluate(runtime, nodes["collected_length"])["value"] == json_value(2)
+            assert evaluate(runtime, nodes["merged_length"])["value"] == json_value(3)
+            assert evaluate(runtime, nodes["sink"])["error"]["code"] == "activation_required"
+        assert sql_rows(runtime) == initial_rows
+        assert sink_path.read_bytes() == b"original\r\n"
+
+        args = submission(runtime, nodes["length"])
+        first = command(runtime, "execution.submit", args, "original-count")
+        saved = runtime.read(output_request(first))
+        original = runtime.inspect(first["refs"]["execution"])["body"]
+        assert original["inputs"] == {"input": {
+            "value": json_value([1, 1, {"nested": [False]}]), "sources": sources}}
+        assert saved == {"value": json_value(3), "sources": sources + [
+            {"kind": "definition", **definitions["length"]}]}
+        assert sql_executions(runtime) == [original]
+        assert sink_path.read_bytes() == b"original\r\n"
+        # Numeric/JSON consumption creates no text captures. Compare source rows
+        # separately from the deliberate execution/receipt/event persistence.
+        after_first = sql_rows(runtime)
+        assert {k: v for k, v in after_first.items() if k.startswith("source_")} == {
+            k: v for k, v in initial_rows.items() if k.startswith("source_")}
+
+        compare = command(runtime, "execution.submit", submission(runtime, nodes["compare"]), "compare-count")
+        compared = runtime.inspect(compare["refs"]["execution"])["body"]
+        assert compared["inputs"] == {
+            "left": saved, "right": {"value": json_value(2), "sources": []}}
+        assert runtime.read(output_request(compare)) == {"value": json_value(True), "sources": [
+            *saved["sources"], {"kind": "definition", **definitions["compare"]}]}
+        for key, expected, payload, provenance in [
+            ("collected_length", 2, [[1, 1, {"nested": [False]}], {"Ω": [1, 2], "名前": False}], [
+                *sources, {"kind": "definition", **definitions["collect"]}]),
+            ("merged_length", 3, {"__proto__": None, "Ω": [1, 2], "名前": False}, [
+                {"kind": "definition", **definitions["decode_json"]},
+                {"kind": "definition", **definitions["merge"]}]),
+        ]:
+            receipt = command(runtime, "execution.submit", submission(runtime, nodes[key]), key)
+            execution = runtime.inspect(receipt["refs"]["execution"])["body"]
+            assert execution["inputs"] == {"input": {"value": json_value(payload), "sources": provenance}}
+            assert runtime.read(output_request(receipt)) == {
+                "value": json_value(expected), "sources": [
+                    *provenance, {"kind": "definition", **definitions["length"]}]}
+        assert [row["target"]["node"] for row in sql_executions(runtime)] == [
+            nodes[key] for key in ("length", "compare", "collected_length", "merged_length")]
+
+        command(runtime, "state.compare_set", {"instance": nodes["text"],
+            "expected_revision": state_revision, "value": {"text": "[]"}})
+        after_edit = sql_rows(runtime)
+        assert evaluate(runtime, nodes["length"])["value"] == json_value(0)
+        assert evaluate(runtime, nodes["compare"])["value"] == json_value(False)
+        assert sql_rows(runtime) == after_edit
+        assert runtime.read(output_request(first)) == saved
+        later = command(runtime, "execution.submit", args, "later-count")
+        assert runtime.read(output_request(later))["value"] == json_value(0)
+        assert len(sql_executions(runtime)) == 5
+        assert sink_path.read_bytes() == b"original\r\n"
+
+        # Only an explicit sink submission writes bytes and retains its text
+        # observation. That new capture is evidence, not another length run.
+        before_sink = sql_rows(runtime)
+        sink_args = submission(runtime, nodes["sink"])
+        sink = command(runtime, "execution.submit", sink_args, "write-count")
+        assert sink_path.read_bytes() == b"original\r\nfalse"
+        sink_execution = runtime.inspect(sink["refs"]["execution"])["body"]
+        text_input = sink_execution["inputs"]["input"]
+        assert text_input["value"] == text_value("false")
+        capture_sources = [source for source in text_input["sources"] if source["kind"] == "capture"]
+        assert len(capture_sources) == 1
+        assert runtime.read({"kind": "capture", "capture": capture_sources[0]["ref"]})["value"] == text_value("false")
+        after_sink = sql_rows(runtime)
+        assert len(after_sink["source_captures"]) == len(before_sink["source_captures"]) + 1
+        assert len(after_sink["source_bodies"]) == len(before_sink["source_bodies"]) + 1
+        assert len(sql_executions(runtime)) == 6
+
+        revision = runtime.inspect(nodes["text"])["body"]["state_revision"]
+        command(runtime, "state.compare_set", {"instance": nodes["text"],
+            "expected_revision": revision, "value": {"text": "17"}})
+        before_failure = sql_rows(runtime)
+        assert evaluate(runtime, nodes["length"])["error"] == {
+            "code": "invalid_length_input", "message": "Length requires an array, object, or string",
+            "refs": [], "evidence": []}
+        assert sql_rows(runtime) == before_failure
+        failed = command(runtime, "execution.submit", args, "scalar-count")
+        failure = runtime.inspect(failed["refs"]["execution"])["body"]
+        assert failure["status"] == "failed"
+        assert failure["inputs"]["input"]["value"] == json_value(17)
+        assert failure["outputs"] is None
+        assert failure["error"] == {"code": "invalid_result",
+            "message": "Data transformation rejected: invalid_length_input", "refs": [], "evidence": []}
+        assert runtime.read(output_request(failed))["error"]["code"] == "execution_unsuccessful"
+        refused = runtime.invoke({"id": "bad-sink", "op": "execution.submit", "args": sink_args})
+        assert refused["error"]["code"] == "invalid_length_input"
+        assert not refused["refs"]
+        assert len(sql_executions(runtime)) == 7
+        revision = runtime.inspect(nodes["text"])["body"]["state_revision"]
+        command(runtime, "state.compare_set", {"instance": nodes["text"],
+            "expected_revision": revision, "value": {"text": '["ok",null]'}})
+        recovered = command(runtime, "execution.submit", args, "recovered-count")
+        recovered_output = runtime.read(output_request(recovered))
+        assert recovered_output["value"] == json_value(2)
+        assert runtime.inspect(failed["refs"]["execution"])["body"] == failure
+        assert runtime.inspect(first["refs"]["execution"])["body"] == original
+        final_rows = sql_rows(runtime)
+        assert [row["target"]["node"] for row in sql_executions(runtime)] == [
+            nodes[key] for key in ("length", "compare", "collected_length", "merged_length",
+                                  "length", "sink", "length", "length")]
+
+    with open_workspace(workspace) as runtime:
+        assert sql_rows(runtime) == final_rows
+        assert runtime.read(output_request(first)) == saved
+        assert runtime.inspect(first["refs"]["execution"])["body"] == original
+        assert runtime.read(output_request(later))["value"] == json_value(0)
+        assert runtime.read(output_request(recovered)) == recovered_output
+        assert runtime.inspect(failed["refs"]["execution"])["body"] == failure
+        assert runtime.read(output_request(failed))["error"]["code"] == "execution_unsuccessful"
+        assert evaluate(runtime, nodes["length"])["value"] == json_value(2)
+        assert evaluate(runtime, nodes["compare"])["value"] == json_value(False)
+
+        def unexpected_read(*args, **kwargs):
+            pytest.fail("Accepted-command replay must not read or retain a source")
+
+        with monkeypatch.context() as guard:
+            guard.setattr(runtime, "read", unexpected_read)
+            guard.setattr(runtime.sources, "read", unexpected_read)
+            guard.setattr(runtime.sources, "retain", unexpected_read)
+            for identity, submitted_args, receipt in [
+                ("original-count", args, first), ("scalar-count", args, failed),
+                ("write-count", sink_args, sink),
+            ]:
+                assert command(runtime, "execution.submit", submitted_args, identity) == receipt
+        assert sql_rows(runtime) == final_rows
+        assert sink_path.read_bytes() == b"original\r\nfalse"
 
 
 def test_documented_runtime_example():

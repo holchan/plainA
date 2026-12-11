@@ -22,6 +22,7 @@ def _value_type(kind, payload):
 
 
 _JSON = _value_type("json", {})
+_NUMBER = _value_type("json", {"type": "number"})
 _TEXT = _value_type("text", {"type": "string"})
 _BYTES = _value_type("json", {"type": "array", "items": {
     "type": "integer", "minimum": 0, "maximum": 255}})
@@ -47,6 +48,7 @@ def node_definition(code, operation):
         "collect": ([('items', _JSON, 'many')], _JSON),
         "concat": ([('items', _JSON, 'many')], _JSON),
         "merge": ([('items', _JSON, 'many')], _JSON),
+        "length": ([('input', _JSON, 'one')], _NUMBER),
     }
     if type(operation) is not str or operation not in operations:
         raise ApiError("invalid_declaration", "Unsupported data transformation")
@@ -193,3 +195,14 @@ def execute_merge(context, inputs):
                 raise ApiError("duplicate_key", "Merge keys must be disjoint")
             result[key] = child
     return _json_output(result)
+
+
+@_capture_errors
+def execute_length(context, inputs):
+    value = inputs["input"]["value"]["value"]
+    # Validate the complete payload before inspecting its outer size. This keeps
+    # nested unsupported values and all codec limits visible to this operation.
+    _codec(encode_json, value)
+    if type(value) not in (list, dict, str):
+        raise ApiError("invalid_length_input", "Length requires an array, object, or string")
+    return _json_output(len(value))
