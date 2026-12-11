@@ -62,6 +62,14 @@ export function mountPalette({ container, state, onSelect }) {
   search.setAttribute('role', 'combobox');
   search.setAttribute('aria-autocomplete', 'list');
   search.setAttribute('aria-haspopup', 'listbox');
+  const directionLabel = element(document, 'label', 'Port direction ');
+  const direction = element(document, 'select');
+  for (const [value, title] of [['all', 'All directions'], ['in', 'Has input'], ['out', 'Has output']]) {
+    const option = element(document, 'option', title);
+    option.value = value;
+    direction.append(option);
+  }
+  directionLabel.append(direction);
   const results = element(document, 'div', undefined, 'plaina-palette-results');
   results.id = resultId(document);
   results.setAttribute('role', 'listbox');
@@ -71,12 +79,13 @@ export function mountPalette({ container, state, onSelect }) {
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
   searchLabel.append(search);
-  root.append(searchLabel, results, status);
+  root.append(searchLabel, directionLabel, results, status);
   container.append(root);
 
   const events = new (document.defaultView.AbortController)();
   const listen = (target, type, handler) => target.addEventListener(type, handler, { signal: events.signal });
   let query = snapshot.query;
+  let portDirection = 'all';
   let activeIndex = -1;
   let dismissed = false;
   let composing = false;
@@ -86,10 +95,10 @@ export function mountPalette({ container, state, onSelect }) {
 
   function matchingDefinitions() {
     const needle = query.trim().toLowerCase();
-    return needle ? snapshot.definitions.filter(definition =>
-      definition.title.toLowerCase().includes(needle)
-      || definition.ports.some(port => port.label.toLowerCase().includes(needle)))
-      : snapshot.definitions;
+    return snapshot.definitions.filter(definition =>
+      (portDirection === 'all' || definition.ports.some(port => port.direction === portDirection))
+      && (!needle || definition.title.toLowerCase().includes(needle)
+        || definition.ports.some(port => port.label.toLowerCase().includes(needle))));
   }
 
   function updateActive(scroll = false) {
@@ -101,6 +110,22 @@ export function mountPalette({ container, state, onSelect }) {
       if (scroll) active.scrollIntoView({ block: 'nearest' });
     } else {
       search.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  function revealActive() {
+    const active = !dismissed && results.children[activeIndex];
+    if (!active) return;
+    // Reveal within the list only; presentation updates must not scroll the host page.
+    const bounds = active.getBoundingClientRect();
+    const top = results.getBoundingClientRect().top + results.clientTop;
+    const bottom = top + results.clientHeight;
+    // An oversized option spanning the viewport is already revealed.
+    // Keep its visible portion instead of alternating edge alignments.
+    const coversViewport = bounds.top <= top && bounds.bottom >= bottom;
+    if (!coversViewport) {
+      if (bounds.top < top) results.scrollTop += bounds.top - top;
+      else if (bounds.bottom > bottom) results.scrollTop += bounds.bottom - bottom;
     }
   }
 
@@ -161,6 +186,13 @@ export function mountPalette({ container, state, onSelect }) {
     activeIndex = -1;
     dismissed = false;
     render();
+  });
+  listen(direction, 'change', () => {
+    const activeId = matches[activeIndex]?.id;
+    portDirection = direction.value;
+    activeIndex = -1;
+    render(activeId);
+    revealActive();
   });
   listen(search, 'compositionstart', () => { composing = true; });
   listen(search, 'compositionend', () => { composing = false; });
@@ -225,20 +257,7 @@ export function mountPalette({ container, state, onSelect }) {
       render(activeId);
       if (preserve) {
         results.scrollTop = scrollTop;
-        const active = !dismissed && results.children[activeIndex];
-        if (active) {
-          // Reveal within the list only; refreshing must not scroll the host page.
-          const bounds = active.getBoundingClientRect();
-          const top = results.getBoundingClientRect().top + results.clientTop;
-          const bottom = top + results.clientHeight;
-          // An oversized option spanning the viewport is already revealed.
-          // Keep its visible portion instead of alternating edge alignments.
-          const coversViewport = bounds.top <= top && bounds.bottom >= bottom;
-          if (!coversViewport) {
-            if (bounds.top < top) results.scrollTop += bounds.top - top;
-            else if (bounds.bottom > bottom) results.scrollTop += bounds.bottom - bottom;
-          }
-        }
+        revealActive();
       }
     },
     destroy() {

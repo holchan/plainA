@@ -39,6 +39,27 @@ selection calls the same host callback as keyboard selection. The field is a
 combobox tied to an accessible listbox, and empty definitions and unmatched
 searches display a live status message.
 
+Use the native **Port direction** select to narrow the complete supplied
+catalogue locally. **All directions** is the default and includes definitions
+with no ports. **Has input** requires at least one declared `direction: 'in'`
+port; **Has output** requires at least one `direction: 'out'` port. A definition
+with both directions appears under either filter. Source order is retained.
+Direction and text matching combine with AND: the definition must satisfy both,
+but the text can match its title or any port label, including a port of the
+opposite direction. Types, modes, cardinalities and connection compatibility
+are not inferred. This local view filter does not perform backend exact-port
+catalogue querying or request additional definitions.
+
+Changing direction never calls `onSelect`. It keeps the exact query, search input
+and caret, retains an active matching choice by stable ID, and clears a choice
+that is excluded. A retained choice is revealed within the list without moving
+host scroll or control focus. An oversized choice already spanning the list
+viewport keeps its visible portion. Open results remain open; dismissed results stay dismissed
+until deliberate typing or search navigation. Direction belongs to each mount
+and survives both default and preserving `setState` refreshes. The select itself
+is retained across accepted updates, including when it has focus. It is not a
+field in the supplied state or an additional `setState` option.
+
 Palette navigation, Escape dismissal and Enter selection require no modifiers.
 Shift, Control, Meta, Alt, AltGraph and mixed modifiers leave native search-field
 editing available without moving the active result, reopening dismissed results
@@ -81,9 +102,9 @@ query explicitly; the palette does not maintain a separate query registry.
 An unchanged query preserves open/dismissed state and retains the active matching
 definition by its accepted `id`, even when definitions are inserted, reordered,
 renamed or replaced with new objects. Titles and ports are rendered from the
-newly accepted state. If that ID disappears or no longer matches the query, the
-active choice is cleared, with no replacement automatically highlighted. A later
-reappearance does not restore it. Ordinary navigation can choose again; explicit
+newly accepted state. If that ID disappears or no longer matches the query and
+chosen direction, the active choice is cleared, with no replacement automatically
+highlighted. A later reappearance does not restore it. Ordinary navigation can choose again; explicit
 Enter with no active choice keeps the existing first-match behavior. A changed
 query uses the default navigation reset even with preservation enabled.
 
@@ -107,8 +128,8 @@ boolean `preserveNavigation`; other fields, arrays, null and nonboolean values
 are rejected. Mounting with malformed state or updating with malformed state or
 options throws a `TypeError` before adopting any changes. Definitions and ports
 must be dense arrays: missing slots are invalid, even after valid entries.
-Invalid updates preserve the exact last valid view, navigation, focus and input
-selection so a corrected update can be accepted. Selection callback errors are not converted into
+Invalid updates preserve the direction and exact last valid view, navigation,
+focus and input selection so a corrected update can be accepted. Selection callback errors are not converted into
 successful results or retried; host error handling and any subsequent view
 updates belong in the callback.
 
@@ -123,11 +144,14 @@ node --test tests/browser/test_palette.mjs
 
 The suite starts an ephemeral loopback asset server and a headless Chromium
 profile, drives search and keyboard input through CDP, checks independent
-instances, literal hostile labels, native modified text selection, host-cancelled
+instances, literal hostile labels, native modified text selection, pointer-opened
+and keyboard-activated native direction options, host-cancelled
 keys and enclosing-form submission counts, and removes its profile under `C:/tmp`
 on Windows. Refresh checks cover replacement-object identity, literal refreshed
 titles/ports, active-option geometry, selection/caret retention, dismissal,
-invalid-update refusal (including sparse definitions and ports) and isolation.
+invalid-update refusal (including sparse definitions and ports), direction/query
+conjunctions, portless and bidirectional definitions, snapshot isolation after
+caller mutations, retained controls after destroy and mount isolation.
 Refusal checks retain the exact accepted option and verify that later Enter returns
 only its original definition before a corrected refresh is accepted. An oversized
 option check uses real keyboard navigation and pointer-wheel scrolling, then

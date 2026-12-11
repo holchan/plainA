@@ -639,6 +639,8 @@ test('focus departure clears composition without an end event and does not suppr
   await key('ArrowDown');
   assert.equal(await activeTitle(), undefined);
   await key('Tab');
+  assert.equal(await cdp.evaluate(`document.activeElement===document.querySelector('#one select')`), true);
+  await key('Tab');
   assert.equal(await cdp.evaluate(`document.activeElement===document.querySelector('#two input')`), true);
   await key('ArrowDown');
   await key('Enter');
@@ -1216,6 +1218,8 @@ test('keyboard navigation keeps the active option visible in a long result list 
   await key('Enter');
   assert.deepEqual(await cdp.evaluate('host.calls.map(item=>item.id)'), ['field-39']);
   await key('Tab');
+  assert.equal(await cdp.evaluate(`document.activeElement===document.querySelector('#one select')`), true);
+  await key('Tab');
   assert.equal(await cdp.evaluate(`document.activeElement===document.querySelector('#two input')`), true);
 });
 
@@ -1234,4 +1238,339 @@ test('invalid mounts and malformed updates fail without disturbing the caller or
     ].map(options=>{try{mountPalette(options);return false;}catch(error){return error instanceof TypeError;}});
     return {errors,unchanged:before===container.innerHTML,calls:host.calls.length};
   })()`), { errors:[true,true,true,true,true,true], unchanged:true, calls:0 });
+});
+
+// Independently authored direction cases; expected lists below are literal oracles.
+async function directionFixture() {
+  await cdp.evaluate(`window.directionDefinitions=deepFreeze([
+    {id:'notes',title:'Needle 🗒️ <img src=x onerror="window.host.pwned=true">',ports:[]},
+    {id:'receive',title:'Receive Ω',ports:[{id:'value',label:'Shared',direction:'in',type:'anything',mode:'out'}]},
+    {id:'emit',title:'Emit 中',ports:[{id:'value',label:'Shared',direction:'out',cardinality:'many'}]},
+    {id:'relay',title:'Relay 🧩',ports:[
+      {id:'incoming',label:'Inbound',direction:'in'},
+      {id:'outgoing',label:'Opposite needle',direction:'out'},
+    ]},
+  ]); window.directionBytes=JSON.stringify(directionDefinitions);
+  view.setState({definitions:directionDefinitions,query:''});
+  window.savedSearch=document.querySelector('#one input');
+  window.savedDirection=document.querySelector('#one select');
+  window.fixtureIds=Object.fromEntries(directionDefinitions.map(item=>[item.title,item.id]));`);
+}
+
+async function visibleDirectionIds() {
+  return cdp.evaluate(`[...document.querySelectorAll('#one [role="option"]')]
+    .filter(option=>option.getBoundingClientRect().height>0)
+    .map(option=>fixtureIds[option.querySelector('span').textContent])`);
+}
+
+// Open the actual native popup with a pointer, then activate its option with
+// native keys. No value assignment or synthetic change event drives this helper.
+async function chooseDirection(value, selector = '#one select') {
+  const before = await cdp.evaluate('[host.calls.length,host.otherCalls.length]');
+  await click(selector);
+  await key('Home');
+  for (let i = 0; i < ['all', 'in', 'out'].indexOf(value); i++) await key('ArrowDown');
+  await key('Enter');
+  assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(selector)}).value`), value);
+  assert.deepEqual(await cdp.evaluate('[host.calls.length,host.otherCalls.length]'), before,
+    'Changing direction alone must never select a definition');
+}
+
+async function directionState() {
+  return cdp.evaluate(`({
+    query:savedSearch.value,selection:[savedSearch.selectionStart,savedSearch.selectionEnd,savedSearch.selectionDirection],
+    sameInput:savedSearch===document.querySelector('#one input'),
+    sameSelect:savedDirection===document.querySelector('#one select'),direction:savedDirection.value,
+    focused:document.activeElement===savedDirection,
+    active:document.getElementById(savedSearch.getAttribute('aria-activedescendant'))?.querySelector('span').textContent??null,
+    hidden:document.querySelector('#one [role="listbox"]').hidden,
+    expanded:savedSearch.getAttribute('aria-expanded'),calls:host.calls.length,
+  })`);
+}
+
+test('direction narrowing and widening reveal the retained active result without scrolling the host', async () => {
+  await cdp.evaluate(`window.longDefinitions=deepFreeze([
+    ...Array.from({length:40},(_,i)=>({id:'output-'+i,title:'Output '+i,
+      ports:[{id:'value',label:'Value',direction:'out'}]})),
+    ...Array.from({length:40},(_,i)=>({id:'input-'+i,title:'Input '+i,
+      ports:[{id:'value',label:'Value',direction:'in'}]})),
+  ]); view.setState({definitions:longDefinitions,query:''});
+    window.savedSearch=document.querySelector('#one input');
+    window.savedDirection=document.querySelector('#one select');
+    document.body.style.minHeight='2000px';`);
+  await encloseInForm();
+  await type('#one input', '');
+  for (let i=0;i<41;i++) await key('ArrowDown');
+  assert.equal(await activeTitle(), 'Input 0');
+  await cdp.evaluate(`savedSearch.setSelectionRange(0,0);
+    window.hostScroll=[window.scrollX,window.scrollY];`);
+  for (const direction of ['in','all']) {
+    await chooseDirection(direction);
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      const list=document.querySelector('#one [role="listbox"]');
+      const active=document.getElementById(savedSearch.getAttribute('aria-activedescendant'));
+      const bounds=active.getBoundingClientRect(),top=list.getBoundingClientRect().top+list.clientTop;
+      return {title:active.querySelector('span').textContent,selected:active.getAttribute('aria-selected'),
+        visible:bounds.height>0&&bounds.top>=top&&bounds.bottom<=top+list.clientHeight,
+        focus:document.activeElement===savedDirection,sameSelect:savedDirection===document.querySelector('#one select'),
+        sameInput:savedSearch===document.querySelector('#one input'),
+        caret:[savedSearch.selectionStart,savedSearch.selectionEnd],query:savedSearch.value,
+        hostStill:[window.scrollX,window.scrollY].every((value,i)=>value===hostScroll[i]),submits:host.submits};
+    })()`), {title:'Input 0',selected:'true',visible:true,focus:true,sameSelect:true,sameInput:true,
+      caret:[0,0],query:'',hostStill:true,submits:0}, direction);
+  }
+  await click('#one input');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(item=>item.id),original:host.calls[0]===longDefinitions[40],
+    submits:host.submits})`), {ids:['input-0'],original:true,submits:0});
+});
+
+test('direction changes keep the visible portion of an oversized retained option', async () => {
+  await cdp.evaluate(`window.tallDefinition=deepFreeze({id:'channels',title:'Channels',ports:
+    Array.from({length:60},(_,i)=>({id:'channel-'+i,
+      label:'Text channel '+i+' with a detailed description of the accepted content',
+      direction:i%2?'out':'in'}))});
+    view.setState({definitions:[tallDefinition,{id:'notes',title:'Notes',ports:[]}],query:''})`);
+  await click('#one input');
+  await key('Home');
+  const geometry = () => cdp.evaluate(`(() => {
+    const input=document.querySelector('#one input'),list=document.querySelector('#one [role="listbox"]');
+    const active=document.getElementById(input.getAttribute('aria-activedescendant'));
+    const bounds=active.getBoundingClientRect(),top=list.getBoundingClientRect().top+list.clientTop;
+    return {scroll:list.scrollTop,top:bounds.top-top,bottom:bounds.bottom-top-list.clientHeight,
+      title:active.querySelector('span').textContent,selected:active.getAttribute('aria-selected'),page:window.scrollY};
+  })()`);
+  const point = await position('#one [role="listbox"]');
+  const navigated = await geometry();
+  await cdp.call('Input.dispatchMouseEvent', {type:'mouseMoved',...point});
+  await cdp.call('Input.dispatchMouseEvent', {type:'mouseWheel',...point,deltaX:0,deltaY:100});
+  await until(async () => (await geometry()).scroll>=navigated.scroll+100,
+    'Pointer wheel did not scroll inside the oversized direction result');
+  const before = await geometry();
+  assert.ok(before.top<0&&before.bottom>0, `The option must span the actual list viewport: ${JSON.stringify(before)}`);
+  assert.equal(before.title, 'Channels');
+  assert.equal(before.selected, 'true');
+  for (const direction of ['in','out','all']) {
+    await chooseDirection(direction);
+    assert.deepEqual(await geometry(), before, 'Changing direction must preserve the visible intra-option portion');
+    assert.equal(await cdp.evaluate(`document.activeElement===document.querySelector('#one select')`), true);
+  }
+});
+
+test('native direction select ANDs complete definitions with title or any-port-label text matches', async () => {
+  await directionFixture();
+  await encloseInForm();
+  assert.deepEqual(await cdp.evaluate(`({tag:savedDirection.tagName,
+    labels:[...savedDirection.labels].map(label=>label.firstChild.textContent.trim()),
+    choices:[...savedDirection.options].map(option=>option.textContent),value:savedDirection.value})`),
+  {tag:'SELECT',labels:['Port direction'],choices:['All directions','Has input','Has output'],value:'all'});
+  for (const [query, lists] of [
+    ['', [['notes','receive','emit','relay'],['receive','relay'],['emit','relay']]],
+    [' sHaReD ', [['receive','emit'],['receive'],['emit']]],
+    [' NeEdLe ', [['notes','relay'],['relay'],['relay']]],
+    ['Receive Ω', [['receive'],['receive'],[]]],
+    ['<img', [['notes'],[],[]]],
+  ]) {
+    await type('#one input', query);
+    await cdp.evaluate(`savedSearch.setSelectionRange(0,Math.min(3,savedSearch.value.length),'backward')`);
+    const selection = await cdp.evaluate('[savedSearch.selectionStart,savedSearch.selectionEnd,savedSearch.selectionDirection]');
+    for (const [index, value] of ['all','in','out'].entries()) {
+      await chooseDirection(value);
+      assert.deepEqual(await visibleDirectionIds(), lists[index], `${query}, ${value}`);
+      const state = await directionState();
+      assert.equal(state.query, query);
+      assert.deepEqual(state.selection.slice(0, 2), selection.slice(0, 2));
+      // Chromium may change collapsed selection direction when focus leaves.
+      if (selection[0] !== selection[1]) assert.equal(state.selection[2], selection[2]);
+      assert.equal(state.sameInput && state.sameSelect && state.focused, true);
+      assert.equal(await cdp.evaluate('host.submits'), 0);
+    }
+  }
+  assert.deepEqual(await cdp.evaluate(`({unchanged:JSON.stringify(directionDefinitions)===directionBytes,
+    images:document.querySelectorAll('#one img').length,pwned:Boolean(host.pwned),calls:host.calls.length})`),
+  {unchanged:true,images:0,pwned:false,calls:0});
+  await type('#one input', 'needle');
+  await chooseDirection('in');
+  await click('#one input');
+  await key('Enter');
+  assert.equal(await cdp.evaluate('host.calls[0]===directionDefinitions[3]'), true,
+    'An input definition can match text on its output port');
+  await type('#one input', 'shared');
+  await chooseDirection('out');
+  assert.deepEqual(await visibleDirectionIds(), ['emit']);
+  await click('#one [role="option"] > span');
+  assert.deepEqual(await cdp.evaluate(`({ids:host.calls.map(item=>item.id),original:host.calls[1]===directionDefinitions[2],submits:host.submits})`),
+    {ids:['relay','emit'],original:true,submits:0});
+});
+
+test('keyboard direction changes retain included active IDs, clear excluded IDs and preserve dismissal', async () => {
+  await directionFixture();
+  await encloseInForm();
+  await type('#one input', ' NeEdLe ');
+  await key('End');
+  await cdp.evaluate(`savedSearch.setSelectionRange(1,4,'backward')`);
+  await key('Tab');
+  assert.equal(await cdp.evaluate('document.activeElement===savedDirection'), true);
+  // A focused closed native select accepts ordinary navigation directly.
+  await key('ArrowDown');
+  assert.deepEqual(await visibleDirectionIds(), ['relay']);
+  assert.deepEqual(await directionState(), {query:' NeEdLe ',selection:[1,4,'backward'],sameInput:true,
+    sameSelect:true,direction:'in',focused:true,active:'Relay 🧩',hidden:false,expanded:'true',calls:0});
+  await key('ArrowDown');
+  assert.deepEqual(await visibleDirectionIds(), ['relay']);
+  assert.equal((await directionState()).active, 'Relay 🧩');
+  await click('#one input');
+  await key('Escape');
+  await chooseDirection('all');
+  assert.deepEqual(await visibleDirectionIds(), []);
+  assert.equal((await directionState()).hidden, true);
+  await cdp.evaluate(`view.setState({definitions:directionDefinitions,query:' NeEdLe '},{preserveNavigation:true})`);
+  assert.equal((await directionState()).hidden, true);
+  await click('#one input');
+  await key('Enter');
+  assert.equal(await cdp.evaluate('host.calls.length'), 0);
+  await key('Home');
+  assert.deepEqual(await visibleDirectionIds(), ['notes','relay']);
+  assert.equal(await activeTitle(), 'Needle 🗒️ <img src=x onerror="window.host.pwned=true">');
+  await chooseDirection('in');
+  assert.equal((await directionState()).active, null, 'Excluding the active portless ID clears it');
+  await chooseDirection('all');
+  assert.equal((await directionState()).active, null, 'Reappearing IDs do not become active');
+  await click('#one input');
+  await key('Escape');
+  await chooseDirection('out');
+  await type('#one input', 'shared');
+  assert.deepEqual(await visibleDirectionIds(), ['emit'], 'Deliberate typing reopens dismissed matches');
+  assert.equal(await cdp.evaluate('host.submits'), 0);
+  assert.equal(await cdp.evaluate('host.calls.length'), 0);
+});
+
+test('direction survives refresh modes with select focus and current replacement identity', async () => {
+  await directionFixture();
+  await chooseDirection('in');
+  await type('#one input', '');
+  await key('End');
+  await cdp.evaluate(`savedSearch.setSelectionRange(0,0); window.revisedRelay=deepFreeze({
+    id:'relay',title:'Revised relay',ports:[{id:'x',label:'Shared',direction:'in'}]});
+    window.reordered=deepFreeze([revisedRelay,directionDefinitions[2],directionDefinitions[0],directionDefinitions[1]]);
+    fixtureIds[revisedRelay.title]='relay';`);
+  await key('Tab');
+  await cdp.evaluate(`view.setState({definitions:reordered,query:''},{preserveNavigation:true})`);
+  assert.deepEqual(await visibleDirectionIds(), ['relay','receive']);
+  assert.equal((await directionState()).active, 'Revised relay');
+  assert.equal((await directionState()).focused, true);
+  assert.equal((await directionState()).sameSelect, true);
+  assert.equal(await cdp.evaluate(`(() => {const list=document.querySelector('#one [role="listbox"]');
+    const active=document.getElementById(savedSearch.getAttribute('aria-activedescendant'));
+    const a=active.getBoundingClientRect(),b=list.getBoundingClientRect();
+    return a.height>0&&a.top>=b.top&&a.bottom<=b.bottom&&window.scrollY===0;})()`), true);
+  await click('#one input');
+  await key('Enter');
+  assert.equal(await cdp.evaluate('host.calls[0]===revisedRelay'), true);
+  for (const options of ['', ',{preserveNavigation:false}', ',{preserveNavigation:true}']) {
+    await click('#one input');
+    await key('End');
+    await key('Escape');
+    await key('Tab');
+    await cdp.evaluate(`view.setState({definitions:reordered,query:'Shared'}${options})`);
+    const state = await directionState();
+    assert.equal(state.direction, 'in');
+    assert.equal(state.sameSelect && state.sameInput && state.focused, true);
+    assert.equal(state.active, null);
+    // Last iteration uses an unchanged query and preserves dismissal.
+    assert.equal(state.hidden, options.includes('true'));
+  }
+  await cdp.evaluate(`view.setState({definitions:[directionDefinitions[2]],query:'Shared'},{preserveNavigation:true})`);
+  assert.deepEqual(await visibleDirectionIds(), []);
+  await cdp.evaluate(`view.setState({definitions:reordered,query:'Shared'})`);
+  assert.deepEqual(await visibleDirectionIds(), ['relay','receive']);
+  await click('#one [role="option"] > span');
+  assert.equal(await cdp.evaluate('host.calls[1]===revisedRelay'), true);
+});
+
+test('direction empty/no-match recovery and rejected updates retain exact accepted navigation', async () => {
+  await directionFixture();
+  await chooseDirection('in');
+  for (const [definitions, query, message] of [
+    ['[]','','No node definitions are available.'],
+    ['[directionDefinitions[2]]','','No nodes match your search.'],
+    ['directionDefinitions','missing','No nodes match your search.'],
+  ]) {
+    await cdp.evaluate(`view.setState({definitions:${definitions},query:${JSON.stringify(query)}})`);
+    assert.deepEqual(await visibleDirectionIds(), []);
+    assert.equal(await cdp.evaluate(`document.querySelector('#one [role="status"]').textContent`), message);
+    await click('#one input');
+    await key('Enter');
+    assert.equal(await cdp.evaluate('host.calls.length'), 0);
+    await cdp.evaluate(`view.setState({definitions:directionDefinitions,query:''},{preserveNavigation:true})`);
+    assert.deepEqual(await visibleDirectionIds(), ['receive','relay']);
+  }
+  await click('#one input');
+  await key('End');
+  await cdp.evaluate(`savedSearch.setSelectionRange(0,0); window.savedOption=document.querySelector('#one [aria-selected="true"]')`);
+  await key('Tab');
+  const before = await directionState();
+  const html = await cdp.evaluate(`document.querySelector('#one').innerHTML`);
+  for (const [state, options] of [
+    ["{definitions:[directionDefinitions[0],,],query:'changed'}", '{}'],
+    ["{definitions:[{id:'bad',title:'Bad',ports:[,]}],query:'changed'}", '{preserveNavigation:true}'],
+    ["{definitions:[directionDefinitions[0],directionDefinitions[0]],query:'changed'}", '{}'],
+    ["{definitions:directionDefinitions,query:''}", '{preserveNavigation:1}'],
+    ["{definitions:directionDefinitions,query:''}", '{direction:"all"}'],
+  ]) {
+    assert.equal(await cdp.evaluate(`(() => {try {view.setState(${state},${options});}
+      catch(error){return error instanceof TypeError;} return false;})()`), true);
+    assert.deepEqual(await directionState(), before);
+    assert.equal(await cdp.evaluate(`document.querySelector('#one').innerHTML`), html);
+    assert.equal(await cdp.evaluate(`savedOption===document.querySelector('#one [aria-selected="true"]')`), true);
+  }
+  await click('#one input');
+  await key('Enter');
+  assert.equal(await cdp.evaluate('host.calls[0]===directionDefinitions[3]'), true);
+});
+
+test('direction filtering uses accepted snapshots despite later caller mutations', async () => {
+  await directionFixture();
+  await cdp.evaluate(`window.mutable=JSON.parse(directionBytes); view.setState({definitions:mutable,query:'needle'});
+    mutable[0].ports.push({id:'added',label:'Added',direction:'in'});
+    mutable[3].title='Changed externally'; mutable[3].ports[0].direction='out';
+    mutable[3].ports[1].label='Removed externally'; mutable.reverse();`);
+  await chooseDirection('in');
+  assert.deepEqual(await visibleDirectionIds(), ['relay']);
+  await chooseDirection('out');
+  assert.deepEqual(await visibleDirectionIds(), ['relay']);
+  await chooseDirection('all');
+  assert.deepEqual(await visibleDirectionIds(), ['notes','relay']);
+  await click('#one input');
+  await key('End');
+  await key('Enter');
+  assert.equal(await cdp.evaluate('host.calls[0]===mutable[0]'), true);
+  await cdp.evaluate(`view.setState({definitions:mutable,query:'needle'},{preserveNavigation:true})`);
+  await chooseDirection('in');
+  await type('#one input', 'needle');
+  assert.deepEqual(await visibleDirectionIds(), ['notes'], 'Only a new acceptance adopts caller edits');
+});
+
+test('two mounts own independent direction and destroyed reinserted controls stay inert', async () => {
+  await directionFixture();
+  await chooseDirection('in');
+  await chooseDirection('out', '#two select');
+  assert.deepEqual(await visibleDirectionIds(), ['receive','relay']);
+  assert.equal(await cdp.evaluate(`document.querySelectorAll('#two [role="option"]').length`), 1);
+  await chooseDirection('in', '#two select');
+  assert.equal(await cdp.evaluate(`document.querySelector('#two [role="status"]').hidden`), false);
+  assert.deepEqual(await visibleDirectionIds(), ['receive','relay']);
+  await cdp.evaluate(`window.retainedRoot=document.querySelector('#one .plaina-node-palette');
+    view.destroy(); document.querySelector('#one').append(retainedRoot);`);
+  const html = await cdp.evaluate(`document.querySelector('#one [role="listbox"]').innerHTML`);
+  await chooseDirection('out');
+  await type('#one input', 'missing');
+  await key('ArrowDown');
+  await key('Enter');
+  await click('#one [role="option"] > span');
+  assert.equal(await cdp.evaluate(`document.querySelector('#one [role="listbox"]').innerHTML`), html);
+  assert.equal(await cdp.evaluate('host.calls.length'), 0);
+  await chooseDirection('out', '#two select');
+  await click('#two [role="option"] > span');
+  assert.equal(await cdp.evaluate('host.otherCalls[0]===otherDefinitions[0]'), true);
 });
