@@ -1,0 +1,182 @@
+"""Bounded literal search over caller-selected retained capture observations."""
+
+from plaina.api import ApiError, detached, validate_record
+from plaina.serialization import (
+    Limits, SerializationError, decode_json, encode_json, encode_text,
+)
+
+
+_REQUEST_LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=8192)
+_OUTPUT_LIMITS = Limits(max_bytes=65536)
+_TEXT_LIMITS = Limits(max_bytes=1048576)
+_FIELDS = frozenset(("captures", "query", "context_chars", "max_matches"))
+
+
+def _refuse(code):
+    raise ApiError(code, "Passage search rejected: " + code)
+
+
+def _codec(function, value, limits):
+    try:
+        return function(value, limits=limits)
+    except SerializationError as error:
+        if error.code in ("invalid_unicode", "invalid_utf8"):
+            _refuse("invalid_utf8")
+        if error.code in ("byte_limit", "depth_limit", "value_limit", "number_limit"):
+            _refuse("size_limit")
+        _refuse("invalid_selection")
+
+
+def _request(value):
+    # The codec rejects subclasses, cycles and resource excess before detaching.
+    request = _codec(decode_json, _codec(encode_json, value, _REQUEST_LIMITS), _REQUEST_LIMITS)
+    if (type(request) is not dict or not {"captures", "query"} <= request.keys()
+            or request.keys() - _FIELDS):
+        _refuse("invalid_selection")
+    captures, query = request["captures"], request["query"]
+    if type(captures) is not list or type(query) is not str or not query:
+        _refuse("invalid_selection")
+    if len(captures) > 16:
+        _refuse("size_limit")
+    _codec(encode_text, query, Limits(max_bytes=1024))
+    identities = set()
+    for ref in captures:
+        try:
+            validate_record("Ref", ref, "invalid_selection")
+        except ApiError:
+            _refuse("invalid_selection")
+        identity = (ref["workspace"], ref["object"])
+        if identity in identities:
+            _refuse("invalid_selection")
+        identities.add(identity)
+    for field, default, lower, upper in (("context_chars", 40, 0, 256),
+                                          ("max_matches", 64, 1, 64)):
+        number = request.setdefault(field, default)
+        if type(number) is not int or number < lower:
+            _refuse("invalid_selection")
+        if number > upper:
+            _refuse("size_limit")
+    return request
+
+
+def _capture(runtime, ref):
+    observation = runtime.read({"kind": "capture", "capture": ref})
+    if type(observation) is dict and set(observation) == {"error"}:
+        # Preserve genuine public read refusals, including missing/corrupt storage.
+        validate_record("Failure", observation, "invalid_selection")
+        error = observation["error"]
+        failure = ApiError(error["code"], error["message"], error["refs"])
+        failure.error = detached(error)
+        raise failure
+    try:
+        validate_record("Observation", observation, "invalid_selection")
+        observation = detached(observation)
+    except ApiError as error:
+        _refuse(error.error["code"] if error.error["code"] in ("invalid_utf8", "size_limit")
+                else "invalid_selection")
+    if observation["value"]["kind"] != "text" or len(observation["sources"]) != 1:
+        _refuse("invalid_selection")
+    source = observation["sources"][0]
+    text = observation["value"]["value"]
+    if (source["kind"] != "capture" or source["ref"] != ref
+            or source.get("encoding") != "utf-8" or "sha256" not in source
+            or source["revision"] != source["sha256"]):
+        _refuse("invalid_selection")
+    if "selection" in source:
+        selection = source["selection"]
+        if selection["end"] - selection["start"] != len(text):
+            _refuse("invalid_selection")
+    return text, source
+
+
+def search_captures(runtime, captures, query, *, context_chars=40, max_matches=64):
+    """Return a detached Observation; offsets address each returned selected text.
+
+    Reads happen once per capture in caller order. Any refusal or excess raises
+    ApiError without a partial result; this operation never retains new bytes.
+    """
+    request = _request({"captures": captures, "query": query,
+                        "context_chars": context_chars, "max_matches": max_matches})
+    return _search(runtime, request)
+
+
+def _output_bytes(result, inherited):
+    # The leaf must budget the complete public Observation. Runtime propagates
+    # input and captured-definition evidence after the leaf returns, uniquely in
+    # first-seen order; include it here without using Runtime's private helpers.
+    sources = list(result["sources"])
+    for source in inherited:
+        if source not in sources:
+            sources.append(source)
+    return _codec(encode_json, {"value": result["value"], "sources": sources}, _OUTPUT_LIMITS)
+
+
+def _search(runtime, request, inherited=()):
+    matches, sources = [], []
+    result = {"value": {"kind": "json", "value": {"matches": matches}}, "sources": sources}
+    _output_bytes(result, inherited)
+    total_bytes = 0
+    query, context = request["query"], request["context_chars"]
+    for ref in request["captures"]:
+        text, source = _capture(runtime, ref)
+        total_bytes += len(_codec(encode_text, text, _TEXT_LIMITS))
+        if total_bytes > _TEXT_LIMITS.max_bytes:
+            _refuse("size_limit")
+        sources.append(source)
+        _output_bytes(result, inherited)
+        offset = 0
+        while (start := text.find(query, offset)) != -1:
+            if len(matches) == request["max_matches"]:
+                _refuse("size_limit")
+            end = start + len(query)
+            excerpt_start, excerpt_end = max(0, start - context), min(len(text), end + context)
+            matches.append({"source": source, "start": start, "end": end,
+                            "excerpt_start": excerpt_start, "excerpt_end": excerpt_end,
+                            "excerpt": text[excerpt_start:excerpt_end]})
+            _output_bytes(result, inherited)
+            offset = end
+    # Detach repeated source dictionaries as well as the caller-owned request.
+    return _codec(decode_json, _output_bytes(result, inherited), _OUTPUT_LIMITS)
+
+
+def passage_search_definition(code):
+    """Declare an empty-state read leaf without accessing or publishing sources."""
+    code = detached(code)
+    validate_record("Code", code, "invalid_declaration")
+    code["entrypoint"] = "execute_search"
+    tagged = {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
+              "properties": {"kind": {"const": "json"}, "value": {}}}
+    request = detached(tagged)
+    request["properties"]["value"] = {
+        "type": "object", "required": ["captures", "query"], "additionalProperties": False,
+        "properties": {field: {} for field in sorted(_FIELDS)}}
+    return {"ports": [
+        {"id": "run", "direction": "in", "mode": "action", "cardinality": "one",
+         "type": {"type": "null"}},
+        {"id": "request", "direction": "in", "mode": "value", "cardinality": "one",
+         "type": request},
+        {"id": "value", "direction": "out", "mode": "value", "cardinality": "one", "type": tagged}],
+        "defaults": {}, "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
+        "execution": {"behavior": "read", "effects": ["local_read"]},
+        "implementation": {"kind": "python", "code": code}}
+
+
+def execute_search(context, inputs):
+    """Retained Python leaf ABI; Runtime owns deliberate execution persistence."""
+    if type(inputs) is not dict or set(inputs) != {"request"}:
+        _refuse("invalid_selection")
+    observation = inputs["request"]
+    if type(observation) is not dict or set(observation) != {"value", "sources"}:
+        _refuse("invalid_selection")
+    tagged = observation["value"]
+    if (type(tagged) is not dict or set(tagged) != {"kind", "value"}
+            or type(tagged["kind"]) is not str or tagged["kind"] != "json"):
+        _refuse("invalid_selection")
+    request = _request(tagged["value"])
+    try:
+        validate_record("Observation", observation, "invalid_selection")
+    except ApiError as error:
+        _refuse(error.error["code"] if error.error["code"] in ("invalid_utf8", "size_limit")
+                else "invalid_selection")
+    inherited = detached(observation["sources"]) + [{"kind": "definition", **detached(context.definition)}]
+    return {"value": _search(context.runtime, request, inherited)}
