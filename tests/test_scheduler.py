@@ -7,6 +7,7 @@ from contextlib import closing
 from fractions import Fraction
 import os
 from pathlib import Path
+from queue import Queue
 import sqlite3
 import subprocess
 import sys
@@ -1385,6 +1386,159 @@ def test_real_recovery_refuses_during_admission_and_while_started(tmp_path, dura
             scheduler.stop()
         assert scheduler.inspect("report").value == {"receipt": "report.txt"}
     assert effect.read_bytes() == b"new report\n"
+
+
+def test_stale_scan_cannot_resurrect_forgotten_completion(tmp_path, durable_types):
+    DurableQueue, _, _, _ = durable_types
+    scanned, resume_scan, resume_selection, resume_empty = Event(), Event(), Event(), Event()
+    selections = Queue()
+    scan_lock = Lock()
+    stale_worker = None
+    calls = []
+    effect = tmp_path / "effects.bin"
+    effect.write_bytes(b"")
+
+    class DelayedScan(DurableQueueAdapter):
+        def ordered(self, **kwargs):
+            nonlocal stale_worker
+            with scan_lock:
+                first = stale_worker is None
+                if first:
+                    stale_worker = threading.current_thread()
+                result = super().ordered(**kwargs)
+            if first:
+                assert result == ("old",)
+                scanned.set()
+                assert resume_scan.wait(5)
+            elif not result:
+                assert resume_empty.wait(5)
+            return result
+
+    class ObservedSelection(Scheduler):
+        def _next_candidate(self):
+            candidate = super()._next_candidate()
+            if threading.current_thread() is stale_worker and not resume_selection.is_set():
+                selections.put(candidate)
+                assert resume_selection.wait(5)
+            return candidate
+
+    def callback(item):
+        calls.append(item["id"])
+        with effect.open("ab") as stream:
+            stream.write(item["payload"]["body"].encode("utf-8"))
+        return "saved"
+
+    with DurableQueue(tmp_path / "queue.db") as queue:
+        scheduler = ObservedSelection(DelayedScan(queue), callback, concurrency=2, max_history=1)
+        scheduler.admit("old", {"body": "original\n"})
+        scheduler.start()
+        try:
+            assert scanned.wait(5)
+            assert scheduler.wait("old", 5).status == "completed"
+            stored = _queue_sql_preimage(queue.path)
+            scheduler.forget("old")
+            assert scheduler.history() == ()
+            resume_scan.set()
+            assert selections.get(timeout=5) is None, "stale scan selected forgotten terminal work"
+            assert scheduler.history() == ()
+            assert _queue_sql_preimage(queue.path) == stored
+            assert effect.read_bytes() == b"original\n" and calls == ["old"]
+            assert scheduler.error is None and not scheduler.stopping
+            scheduler.admit("fresh", {"body": "fresh\n"})
+            resume_selection.set()
+            resume_empty.set()
+            result = scheduler.wait("fresh", 5)
+            assert result.status == "completed" and result.value == "saved"
+        finally:
+            resume_scan.set()
+            resume_selection.set()
+            resume_empty.set()
+            scheduler.stop()
+        assert scheduler.error is None
+        assert [item.id for item in scheduler.history()] == ["fresh"]
+    with DurableQueue(tmp_path / "queue.db") as reopened:
+        old, fresh = reopened.snapshot().items
+        assert [(row["id"], row["state"], len(row["attempts"])) for row in (old, fresh)] == [
+            ("old", "completed", 1), ("fresh", "completed", 1)]
+    assert calls == ["old", "fresh"] and effect.read_bytes() == b"original\nfresh\n"
+
+
+def test_completed_forgotten_scan_does_not_block_captured_drain(tmp_path, durable_types):
+    DurableQueue, _, _, _ = durable_types
+    scanned, resume_scan = Event(), Event()
+    empty_scan, resume_empty, stale_exited = Event(), Event(), Event()
+    scan_lock = Lock()
+    stale_worker = None
+    calls = []
+    effect = tmp_path / "effects.bin"
+    effect.write_bytes(b"")
+
+    class DelayedScan(DurableQueueAdapter):
+        def ordered(self, **kwargs):
+            nonlocal stale_worker
+            with scan_lock:
+                first = stale_worker is None
+                if first:
+                    stale_worker = threading.current_thread()
+                result = super().ordered(**kwargs)
+            if first:
+                assert result == ("old",)
+                scanned.set()
+                assert resume_scan.wait(10)
+            elif (not result and threading.current_thread() is not stale_worker
+                  and threading.current_thread().name.startswith("plaina-scheduler-")):
+                empty_scan.set()
+                assert resume_empty.wait(10)
+            return result
+
+    class ObservedExit(Scheduler):
+        def _run(self):
+            try:
+                super()._run()
+            finally:
+                if threading.current_thread() is stale_worker:
+                    stale_exited.set()
+
+    def callback(item):
+        calls.append(item["id"])
+        with effect.open("ab") as stream:
+            stream.write(item["payload"]["body"].encode("utf-8"))
+        return "saved"
+
+    path = tmp_path / "queue.db"
+    with DurableQueue(path) as queue:
+        scheduler = ObservedExit(DelayedScan(queue), callback, concurrency=2, max_history=1)
+        scheduler.admit("old", {"body": "old\n"})
+        scheduler.start()
+        try:
+            assert scanned.wait(10)
+            assert scheduler.wait("old", 10).status == "completed"
+            assert empty_scan.wait(10)
+            completed_rows = _queue_sql_preimage(path)
+            scheduler.forget("old")
+            assert scheduler.history() == ()
+            scheduler.admit("fresh", {"body": "fresh\n"})
+            scheduler.stop(wait=False)
+            resume_scan.set()
+            assert stale_exited.wait(10)
+        finally:
+            resume_scan.set()
+            resume_empty.set()
+            scheduler.stop()
+        error = scheduler.error
+        local = [(row.id, row.status) for row in scheduler.history()]
+
+    with DurableQueue(path) as reopened:
+        durable = [(row["id"], row["state"], len(row["attempts"]))
+                   for row in reopened.snapshot().items]
+    # Forgetting and the stale read must not rewrite the original completion.
+    reopened_rows = _queue_sql_preimage(path)
+    assert reopened_rows[1][0] == completed_rows[1][0]
+    assert len(reopened_rows[1]) == 2
+    assert error is None, "A completed, forgotten scan falsely blocked a valid graceful drain"
+    assert local == [("fresh", "completed")]
+    assert durable == [("old", "completed", 1), ("fresh", "completed", 1)]
+    assert calls == ["old", "fresh"] and effect.read_bytes() == b"old\nfresh\n"
 
 
 def test_persistent_reports_bound_callbacks_queue_and_history(tmp_path, durable_types):
