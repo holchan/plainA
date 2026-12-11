@@ -131,6 +131,25 @@ class JobExecutor:
             raise ValueError("job_ids must be unique")
         return self._wait(selected, timeout, "No selected job is terminal")
 
+    def wait_all(self, job_ids: list[str] | tuple[str, ...],
+                 timeout: int | float | None = None) -> tuple[JobResult, ...]:
+        """Observe every selected job as one ordered terminal batch.
+
+        The selection is frozen on entry and every selected record is checked
+        before returning, even when an earlier record is already terminal.
+        Observation does not consume, cancel, retry or forget any record.
+        """
+        if type(job_ids) not in (list, tuple):
+            raise ValueError("job_ids must be a nonempty list or tuple")
+        selected = tuple(job_ids)
+        if not 1 <= len(selected) <= self._max_jobs:
+            raise ValueError("job_ids must contain between 1 and max_jobs IDs")
+        if any(not isinstance(job_id, str) or not job_id for job_id in selected):
+            raise ValueError("job_ids must contain nonempty string IDs")
+        if len(set(selected)) != len(selected):
+            raise ValueError("job_ids must be unique")
+        return self._wait_all(selected, timeout)
+
     def _wait(self, selected: tuple[str, ...], timeout: int | float | None,
               timeout_message: str) -> JobResult:
         """Observe retained records under one validated monotonic budget."""
@@ -153,6 +172,33 @@ class JobExecutor:
                     elapsed = monotonic() - started
                     if elapsed >= timeout:
                         raise TimeoutError(timeout_message)
+                    # Respect the platform wait limit, even for very large ints.
+                    remaining = (TIMEOUT_MAX if timeout > elapsed + TIMEOUT_MAX
+                                 else timeout - elapsed)
+                self._condition.wait(remaining)
+
+    def _wait_all(self, selected: tuple[str, ...],
+                  timeout: int | float | None) -> tuple[JobResult, ...]:
+        """Observe all retained records under one validated monotonic budget."""
+        if timeout is not None and (
+                type(timeout) not in (int, float) or timeout < 0 or
+                (type(timeout) is float and not isfinite(timeout))):
+            raise ValueError("timeout must be None or a finite nonnegative number")
+        started = monotonic()
+        with self._condition:
+            while True:
+                # Resolve every ID before testing terminal state. A forgotten
+                # selected record must remain visible even when others settled.
+                results = tuple(self._jobs[job_id] for job_id in selected)
+                if all(result.status in _TERMINAL for result in results):
+                    return tuple(results)
+                if current_thread() in self._threads:
+                    raise RuntimeError("A callback cannot wait for its own executor")
+                remaining = None
+                if timeout is not None:
+                    elapsed = monotonic() - started
+                    if elapsed >= timeout:
+                        raise TimeoutError("Not all selected jobs are terminal")
                     # Respect the platform wait limit, even for very large ints.
                     remaining = (TIMEOUT_MAX if timeout > elapsed + TIMEOUT_MAX
                                  else timeout - elapsed)

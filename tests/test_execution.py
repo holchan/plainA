@@ -393,6 +393,8 @@ def test_callback_can_use_queue_apis_without_holding_the_queue_lock():
         with pytest.raises(RuntimeError, match="wait"):
             executor.wait_any([job_id, nested], 0)
         with pytest.raises(RuntimeError, match="wait"):
+            executor.wait_all([job_id, nested], 0)
+        with pytest.raises(RuntimeError, match="wait"):
             executor.wait(nested, 0)
         with pytest.raises(RuntimeError, match="wait"):
             executor.wait(job_id)
@@ -556,6 +558,176 @@ def test_wait_any_terminal_ties_follow_selection_order_and_retain_identity():
             assert executor.wait_any(list(selection), 0.0) is results[order[0]]
         assert all(result.value is value for result, value in zip(results, values))
         assert all(actual is original for actual, original in zip(executor.jobs(), results))
+
+
+def test_wait_all_returns_selected_terminal_outcomes_once_in_selection_order(tmp_path):
+    entered, release = Event(), Event()
+    effects = tmp_path / "effects.bin"
+
+    def append_effect(data):
+        with effects.open("ab") as stream:
+            stream.write(data)
+
+    def blocker():
+        entered.set()
+        assert release.wait(5)
+
+    def succeed():
+        append_effect(b"success\n")
+        return "value"
+
+    def fail():
+        append_effect(b"failed\n")
+        raise ValueError("expected failure")
+
+    def unknown():
+        append_effect(b"unknown\n")
+        raise OutcomeUnknown("reconcile")
+
+    with JobExecutor(concurrency=1, queue_limit=8) as executor:
+        blocker_id = executor.submit(blocker)
+        assert entered.wait(5)
+        success_id = executor.submit(succeed)
+        failed_id = executor.submit(fail)
+        unknown_id = executor.submit(unknown)
+        cancelled_id = executor.submit(lambda: append_effect(b"cancelled\n"))
+        assert executor.cancel(cancelled_id)
+        release.set()
+        observed = executor.wait_all(
+            [unknown_id, cancelled_id, success_id, failed_id], timeout=5)
+        assert tuple(result.id for result in observed) == (
+            unknown_id, cancelled_id, success_id, failed_id)
+        assert tuple(result.status for result in observed) == (
+            "unknown", "cancelled", "completed", "failed")
+        assert observed[0].error.args == ("reconcile",)
+        assert observed[1].error is None
+        assert observed[2].value == "value"
+        assert observed[3].error.args == ("expected failure",)
+        assert executor.wait(blocker_id, 5).status == "completed"
+        assert effects.read_bytes() == b"success\nfailed\nunknown\n"
+        assert executor.wait_all(tuple(result.id for result in observed), 0) == observed
+
+
+def test_wait_all_terminal_ties_follow_selection_order_and_retain_identity():
+    values = [object(), object(), object()]
+    with JobExecutor(concurrency=3) as executor:
+        ids = [executor.submit(lambda value: value, value) for value in values]
+        results = [executor.wait(job_id, 5) for job_id in ids]
+        selection = (ids[2], ids[0], ids[1])
+        observed = executor.wait_all(selection, 0)
+        assert observed == (results[2], results[0], results[1])
+        assert all(actual is expected for actual, expected in zip(
+            executor.wait_all(list(selection), 0.0), observed))
+        assert all(result.value is values[index] for index, result in enumerate(results))
+
+
+def test_wait_all_timeout_recovers_without_repeating_effects(tmp_path):
+    rendezvous = Barrier(3)
+    release = Event()
+    effects = {"first": tmp_path / "first.bin", "second": tmp_path / "second.bin"}
+
+    def callback(name, value):
+        rendezvous.wait(5)
+        assert release.wait(5)
+        with effects[name].open("ab") as stream:
+            stream.write(value)
+        return value
+
+    with JobExecutor(concurrency=2) as executor:
+        first = executor.submit(callback, "first", b"first\n")
+        second = executor.submit(callback, "second", b"second\n")
+        rendezvous.wait(5)
+        with pytest.raises(TimeoutError, match="Not all selected jobs are terminal"):
+            executor.wait_all([first, second], 0.01)
+        assert all(not path.exists() for path in effects.values())
+        release.set()
+        observed = executor.wait_all((second, first), 5)
+        assert [result.value for result in observed] == [b"second\n", b"first\n"]
+        assert effects["first"].read_bytes() == b"first\n"
+        assert effects["second"].read_bytes() == b"second\n"
+
+
+def test_wait_all_forget_race_reports_missing_selected_record():
+    entered, release, observing = Event(), Event(), Event()
+
+    def blocker():
+        entered.set()
+        assert release.wait(5)
+
+    with JobExecutor(concurrency=1) as executor, ThreadPoolExecutor(1) as observer:
+        blocker_id = executor.submit(blocker)
+        assert entered.wait(5)
+        first = executor.submit(lambda: "first")
+        second = executor.submit(lambda: "second")
+
+        def observe():
+            with executor._condition:
+                observing.set()
+                return executor.wait_all([first, second], 5)
+
+        future = observer.submit(observe)
+        assert observing.wait(5)
+        with executor._condition:
+            assert executor.cancel(first)
+            assert executor.cancel(second)
+            forgotten = executor.inspect(second)
+            assert executor.forget(second) is forgotten
+        with pytest.raises(KeyError) as caught:
+            future.result(5)
+        assert caught.value.args == (second,)
+        assert executor.wait_all([first], 0)[0].status == "cancelled"
+        release.set()
+        assert executor.wait(blocker_id, 5).status == "completed"
+
+
+@pytest.mark.parametrize("cancel_pending", [False, True])
+def test_wait_all_during_shutdown_observes_drain_or_cancellation(cancel_pending):
+    entered, release, observing = Event(), Event(), Event()
+    effects = []
+
+    def blocker():
+        entered.set()
+        assert release.wait(5)
+        effects.append("running")
+
+    with JobExecutor(concurrency=1) as executor, ThreadPoolExecutor(1) as observer:
+        running = executor.submit(blocker)
+        assert entered.wait(5)
+        pending = executor.submit(effects.append, "pending")
+
+        def observe():
+            with executor._condition:
+                observing.set()
+                return executor.wait_all([pending], 5)
+
+        future = observer.submit(observe)
+        assert observing.wait(5)
+        executor.shutdown(wait=False, cancel_pending=cancel_pending)
+        if cancel_pending:
+            assert future.result(5)[0].status == "cancelled"
+        release.set()
+        observed = future.result(5)
+        assert observed[0].status == ("cancelled" if cancel_pending else "completed")
+        assert executor.wait(running, 5).status == "completed"
+    assert effects == (["running"] if cancel_pending else ["running", "pending"])
+
+
+@pytest.mark.parametrize("timeout", [1e100, 10 ** 1000],
+                         ids=["large-float", "large-int"])
+def test_wait_all_accepts_large_finite_budgets_and_validates_before_ready_result(timeout):
+    with JobExecutor(max_jobs=3) as executor:
+        first = executor.submit(lambda: "first")
+        second = executor.submit(lambda: "second")
+        ready = executor.wait_all([first, second], timeout)
+        assert [result.value for result in ready] == ["first", "second"]
+        with pytest.raises(KeyError) as caught:
+            executor.wait_all([first, "forgotten"], timeout)
+        assert caught.value.args == ("forgotten",)
+        for invalid_timeout in (-1, True, float("inf"), float("nan"), "0"):
+            with pytest.raises(ValueError, match="timeout"):
+                executor.wait_all([first, second], invalid_timeout)
+        with pytest.raises(ValueError, match="job_ids"):
+            executor.wait_all([first, first], timeout)
 
 
 @pytest.mark.parametrize("timeout", [None, 5, 1e100, 10 ** 1000])
