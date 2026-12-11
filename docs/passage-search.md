@@ -92,6 +92,13 @@ or a malformed later Ref. Each selected capture is read once in order through
 `Runtime.read({"kind":"capture","capture":ref})`. Valid empty text and genuine
 no matches succeed with an empty matches list.
 
+For the ordinary node, the 65536-byte output budget includes inherited request
+Sources and the captured definition Source, as well as every match and searched
+capture Source. These Sources are kept in first-seen order without duplicates.
+The leaf checks that complete Observation as it searches, before Runtime can
+return or retain a successful output. A direct helper result can therefore fit
+while the same request through a node exceeds the budget because of provenance.
+
 Malformed requests fail with `invalid_selection`, invalid Unicode with
 `invalid_utf8`, and resource excess with `size_limit`. Search-owned error messages
 are fixed and contain no payload. Genuine public capture-read errors retain
@@ -143,6 +150,15 @@ occurrence. A succeeded Search retains its exact output, code identity, consumed
 request evidence and capture Sources. Select/Encode remain ordinary editable
 consumers; explicitly submit their own `run` if that derived observation should
 also be retained. A connected sink needs its own deliberate action.
+
+To retain the encoded excerpt as a separate artifact, deliberately call
+`file.create` with an owner, `relative_path: "excerpts/chosen.json"`, `content`
+equal to Encode JSON's exact text, `encoding: "utf-8"` and `immutable: true`.
+The receipt includes File and capture Refs. You can explicitly issue
+`source.capture` on that File and read the returned Ref with
+`runtime.read({"kind":"capture","capture":excerpt_capture_ref})`, including
+after workspace reopen. This separate capture's digest identifies the derived
+JSON bytes; the retained search occurrence preserves the original Source evidence.
 
 Change the query or selected Refs through the producer's `state.compare_set` for
 fresh preview/new work. Old execution output stays exact. After closing and

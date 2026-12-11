@@ -100,9 +100,21 @@ def search_captures(runtime, captures, query, *, context_chars=40, max_matches=6
     return _search(runtime, request)
 
 
-def _search(runtime, request):
+def _output_bytes(result, inherited):
+    # The leaf must budget the complete public Observation. Runtime propagates
+    # input and captured-definition evidence after the leaf returns, uniquely in
+    # first-seen order; include it here without using Runtime's private helpers.
+    sources = list(result["sources"])
+    for source in inherited:
+        if source not in sources:
+            sources.append(source)
+    return _codec(encode_json, {"value": result["value"], "sources": sources}, _OUTPUT_LIMITS)
+
+
+def _search(runtime, request, inherited=()):
     matches, sources = [], []
     result = {"value": {"kind": "json", "value": {"matches": matches}}, "sources": sources}
+    _output_bytes(result, inherited)
     total_bytes = 0
     query, context = request["query"], request["context_chars"]
     for ref in request["captures"]:
@@ -111,7 +123,7 @@ def _search(runtime, request):
         if total_bytes > _TEXT_LIMITS.max_bytes:
             _refuse("size_limit")
         sources.append(source)
-        _codec(encode_json, result, _OUTPUT_LIMITS)
+        _output_bytes(result, inherited)
         offset = 0
         while (start := text.find(query, offset)) != -1:
             if len(matches) == request["max_matches"]:
@@ -121,10 +133,10 @@ def _search(runtime, request):
             matches.append({"source": source, "start": start, "end": end,
                             "excerpt_start": excerpt_start, "excerpt_end": excerpt_end,
                             "excerpt": text[excerpt_start:excerpt_end]})
-            _codec(encode_json, result, _OUTPUT_LIMITS)
+            _output_bytes(result, inherited)
             offset = end
     # Detach repeated source dictionaries as well as the caller-owned request.
-    return _codec(decode_json, _codec(encode_json, result, _OUTPUT_LIMITS), _OUTPUT_LIMITS)
+    return _codec(decode_json, _output_bytes(result, inherited), _OUTPUT_LIMITS)
 
 
 def passage_search_definition(code):
@@ -166,4 +178,5 @@ def execute_search(context, inputs):
     except ApiError as error:
         _refuse(error.error["code"] if error.error["code"] in ("invalid_utf8", "size_limit")
                 else "invalid_selection")
-    return {"value": _search(context.runtime, request)}
+    inherited = detached(observation["sources"]) + [{"kind": "definition", **detached(context.definition)}]
+    return {"value": _search(context.runtime, request, inherited)}

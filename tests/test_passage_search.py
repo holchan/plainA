@@ -271,7 +271,8 @@ def test_direct_query_context_count_and_capture_limits(workspace, tmp_path, monk
 
 
 def execute_request(runtime, request):
-    return search.execute_search(SimpleNamespace(runtime=runtime),
+    definition = {'ref': runtime.workspace.ref('search-definition'), 'revision': 'test-revision'}
+    return search.execute_search(SimpleNamespace(runtime=runtime, definition=definition),
         {'request': {'value': json_value(request), 'sources': []}})
 
 
@@ -491,6 +492,130 @@ def execute(context, inputs):
 def set_request(runtime, producer, request):
     command(runtime, 'state.compare_set', {'instance': producer,
         'expected_revision': runtime.inspect(producer)['body']['state_revision'], 'value': {'request': request}})
+
+
+def test_node_output_budget_includes_request_and_definition_provenance(workspace, tmp_path, monkeypatch):
+    runtime, root = workspace
+    query = 'q' * 1024
+    ref, _ = captured(runtime, root, tmp_path / 'budget.txt', (query + ' ') * 16)
+    extra, _ = captured(runtime, root, tmp_path / 'budget-empty.txt', '')
+    sources = [runtime.read({'kind': 'capture', 'capture': item})['sources'][0]
+               for item in (ref, extra)]
+    request = {'captures': [ref, extra], 'query': query, 'context_chars': 0}
+    nodes, definition = make_graph(runtime, root, request, tmp_path / 'effect.txt')
+    # Initial-state and edited-state revisions have different public lengths.
+    set_request(runtime, nodes['request'], request)
+    # The oracle describes authored text positions and public provenance, without
+    # invoking search or duplicating its matching algorithm.
+    expected = {'value': json_value({'matches': [
+        {'source': sources[0], 'start': i * 1025, 'end': i * 1025 + 1024,
+         'excerpt_start': i * 1025, 'excerpt_end': i * 1025 + 1024, 'excerpt': query}
+        for i in range(16)]}), 'sources': sources + evaluate(runtime, nodes['request'])['sources']
+        + [{'kind': 'definition', **definition}]}
+    padding, remainder = divmod(65536 - len(encode_json(expected)), 17)
+    long_ref = {**ref, 'object': ref['object'] + 'p' * padding}
+    extra_long = {**extra, 'object': extra['object'] + 'e' * remainder}
+    over_ref = {**extra_long, 'object': extra_long['object'] + 'e'}
+    with closing(sqlite3.connect(runtime.workspace.database)) as db, db:
+        for old, new in ((ref, long_ref), (extra, extra_long), (extra, over_ref)):
+            db.execute('INSERT INTO source_captures SELECT ?,file_id,digest,selection,parent,derivation '
+                       'FROM source_captures WHERE id=?', (new['object'], old['object']))
+    for source, new in zip(sources, (long_ref, extra_long)):
+        source['ref'] = new
+    request['captures'] = [long_ref, extra_long]
+    set_request(runtime, nodes['request'], request)
+    expected['sources'] = sources + evaluate(runtime, nodes['request'])['sources'] + [
+        {'kind': 'definition', **definition}]
+    assert len(encode_json(expected)) == 65536
+    before = rows(runtime), files(tmp_path)
+    with measured(runtime, monkeypatch) as counts:
+        assert evaluate(runtime, nodes['search']) == expected
+    assert counts['retained'] == 2
+    assert execution_count(runtime) == 0
+    assert (rows(runtime), files(tmp_path)) == before
+    # Request evidence may already contain searched capture or own definition
+    # Sources. Repetition must not consume extra bytes or discard provenance.
+    with measured(runtime, monkeypatch) as counts:
+        duplicate_evidence = search.execute_search(SimpleNamespace(runtime=runtime, definition=definition),
+            {'request': {'value': json_value(request), 'sources': expected['sources'] * 2}})
+    assert duplicate_evidence == {'value': expected}
+    assert counts['retained'] == 2
+    assert (rows(runtime), files(tmp_path)) == before
+    succeeded = command(runtime, 'execution.submit', submission(runtime, nodes['search']), 'budget-exact')
+    assert runtime.inspect(succeeded['refs']['execution'])['body']['status'] == 'succeeded'
+    assert runtime.read(output_request(succeeded)) == expected
+    assert len(encode_json(runtime.read(output_request(succeeded)))) == 65536
+
+    request['captures'] = [long_ref, over_ref]
+    set_request(runtime, nodes['request'], request)
+    over_expected = deepcopy(expected)
+    over_expected['sources'][1]['ref'] = over_ref
+    over_expected['sources'][2:] = evaluate(runtime, nodes['request'])['sources'] + [
+        {'kind': 'definition', **definition}]
+    assert len(encode_json(over_expected)) == 65537
+    # The direct helper still fits: it does not inherit node provenance.
+    direct = search.search_captures(runtime, **request)
+    assert direct['value'] == expected['value']
+    assert len(encode_json(direct)) < 65536
+    before = rows(runtime), files(tmp_path)
+    with measured(runtime, monkeypatch) as counts:
+        refused = evaluate(runtime, nodes['search'])
+    assert counts['retained'] == 2
+    assert refused == {'error': {'code': 'size_limit', 'message': 'Passage search rejected: size_limit',
+                                'refs': [], 'evidence': []}}
+    assert (rows(runtime), files(tmp_path)) == before
+    original_command = {'id': 'budget-over', 'op': 'execution.submit',
+                        'args': submission(runtime, nodes['search'])}
+    failed = runtime.invoke(original_command)
+    assert failed['disposition'] == 'accepted'
+    terminal = runtime.inspect(failed['refs']['execution'])['body']
+    assert (terminal['status'], terminal['outputs'], terminal['error']) == ('failed', None, refused['error'])
+    assert runtime.read(output_request(failed))['error']['code'] == 'execution_unsuccessful'
+    before = rows(runtime), files(tmp_path)
+    with measured(runtime, monkeypatch) as counts:
+        assert runtime.invoke(original_command) == failed
+    assert counts['retained'] == 0
+    assert (rows(runtime), files(tmp_path)) == before
+    request['captures'] = [long_ref, extra_long]
+    set_request(runtime, nodes['request'], request)
+    corrected = command(runtime, 'execution.submit', submission(runtime, nodes['search']), 'budget-corrected')
+    corrected_expected = deepcopy(expected)
+    corrected_expected['sources'][2:] = evaluate(runtime, nodes['request'])['sources'] + [
+        {'kind': 'definition', **definition}]
+    assert len(encode_json(corrected_expected)) == 65536
+    assert runtime.read(output_request(corrected)) == corrected_expected
+    assert runtime.inspect(failed['refs']['execution'])['body'] == terminal
+    assert execution_count(runtime) == 3
+    assert files(tmp_path) == before[1]
+    runtime.close()
+    with open_workspace(tmp_path / 'workspace') as reopened:
+        assert reopened.read(output_request(succeeded)) == expected
+        assert reopened.read(output_request(corrected)) == corrected_expected
+        assert reopened.inspect(failed['refs']['execution'])['body'] == terminal
+        assert reopened.read(output_request(failed))['error']['code'] == 'execution_unsuccessful'
+        assert (tmp_path / 'effect.txt').read_bytes() == b'original effect sentinel\x00\r\n'
+
+
+def test_encoded_excerpt_explicit_capture_survives_reopen(workspace, passages, tmp_path):
+    runtime, root = workspace
+    nodes, _ = make_graph(runtime, root, {'captures': passages[0], 'query': 'beta', 'context_chars': 1},
+                          tmp_path / 'effect.txt')
+    encoded = evaluate(runtime, nodes['encode'])
+    assert encoded['value'] == text_value('"\\nbeta "')
+    assert execution_count(runtime) == 0
+    derived = command(runtime, 'file.create', {'owner': root, 'relative_path': 'excerpts/chosen.json',
+        'content': encoded['value']['value'], 'encoding': 'utf-8', 'immutable': True})['refs']
+    capture = command(runtime, 'source.capture', {'file': derived['file']})['refs']['capture']
+    observation = runtime.read({'kind': 'capture', 'capture': capture})
+    assert observation['value'] == text_value('"\\nbeta "')
+    assert observation['sources'][0]['ref'] == capture
+    assert capture not in passages[0]
+    (tmp_path / 'a.txt').unlink()
+    (tmp_path / 'b.txt').write_bytes(b'changed original')
+    runtime.close()
+    with open_workspace(tmp_path / 'workspace') as reopened:
+        assert reopened.read({'kind': 'capture', 'capture': capture}) == observation
+        assert execution_count(reopened) == 0
 
 
 def test_edit_preview_deliberate_retention_replay_and_reopen(workspace, passages, tmp_path, monkeypatch):
