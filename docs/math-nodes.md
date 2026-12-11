@@ -1,6 +1,7 @@
 # Arithmetic and comparison nodes
 
-Import `calculate`, `sum_values` and `math_definition` from `plaina.math_nodes`. These are
+Import `calculate`, `sum_values`, `minimum_values`, `maximum_values` and
+`math_definition` from `plaina.math_nodes`. These are
 ordinary local Python capabilities with no network, model, file access or mutable
 execution state. Runtime owns activation, input resolution, captured source,
 provenance and saved outputs; this module supplies pure calculations and declarations.
@@ -72,6 +73,32 @@ after acceptance leaves a failed execution with an error and no published output
 Inspect that execution, correct the inputs and submit a new occurrence. A saved
 output is an observation of the original calculation and does not recompute it.
 
+### Ordered minima and maxima
+
+`minimum_values(values)` and `maximum_values(values)` select the smallest and
+largest operand respectively. Each requires a **nonempty built-in list of at
+most 1024** finite built-in integers/floats. They validate every member, including
+members after an otherwise valid extremum, and leave the complete list unchanged.
+Empty/oversized lists, containers other than built-in lists, iterators, booleans,
+numeric subclasses, coercible values and nonfinite members raise sanitized
+`invalid_command` errors with no partial result or operand payloads.
+
+Selection uses Python numeric comparisons without converting integers to floats.
+Equal numeric values retain the **first operand's exact type and value**:
+both operations return integer `1` for `[1, 1.0]` and float `1.0` for `[1.0, 1]`.
+They preserve signed zero: `[-0.0, 0.0]` selects `-0.0`, while `[0.0, -0.0]`
+selects `0.0`. An integer zero selected first remains an integer.
+
+| Input | Minimum | Maximum |
+| --- | --- | --- |
+| `[-7, -12, -3]` | `-12` | `-3` |
+| `[2, -3.5, 1.25]` | `-3.5` | `2` (integer) |
+| `[2**53 + 1, float(2**53)]` | `9007199254740992.0` | `9007199254740993` (exact integer) |
+| `[7]` | `7` | `7` |
+
+Use these list functions directly, or the `minimum`/`maximum` definition adapters
+below. `calculate` retains its existing binary operations.
+
 ## Definition adapter
 
 `math_definition(code, operation)` returns a detached Definition body. `code` is
@@ -100,6 +127,13 @@ sorts by those values, independently of node placement or connection storage
 order. Repeated values and multiple bindings from the same producer are retained.
 An unconnected Sum totals the empty list to integer zero.
 
+`math_definition(code, "minimum")` and `math_definition(code, "maximum")` have
+the same ports as Sum: `run`, a `many` input `values` using the tagged number
+element schema, and one tagged numeric `value` output. They have no defaults,
+effects or state. Their retained `execute_minimum`/`execute_maximum` entrypoints
+unwrap the same envelope and delegate to the direct reductions. Existing binary
+and Sum declarations and persisted definitions keep their original interfaces.
+
 The existing many-input ABI passes one Observation to the leaf, for example:
 
 ```json
@@ -115,6 +149,18 @@ illustrates the shape only. Sum unwraps the tagged elements and calls
 `sum_values`, returning tagged `5`. Use graph bindings: explicit submission of a
 many input is unsupported by Runtime. Connect Sum's `value` to an ordinary Add,
 comparison or other numeric consumer; no custom executor is required.
+
+For a numeric range, connect each of three numeric producers with values
+`[2**60 + 1, -7, 3]` to **both** Minimum and Maximum `values`, assigning unique
+orders such as 10, 20 and 30. Connect Maximum `value` to Subtract `left`, Minimum
+`value` to Subtract `right`, then Subtract `value` to Equal `left`. Comparing
+against integer `1152921504606846984` at Equal `right` yields `true`. The extrema
+are `-7` and exact integer `1152921504606846977`. The same ordinary bindings and
+execution model handle the entire composition.
+
+An effectful sink can consume Subtract's range through an ordinary value binding.
+Leave its action unrouted to inspect or explicitly run either extremum without
+writing to the sink. Submit the sink's own action to write the current range.
 
 Numbers travel as `{"kind": "json", "value": 12.5}`; booleans as
 `{"kind": "json", "value": true}`. The closed port schemas validate these
@@ -134,6 +180,21 @@ leaves a failed occurrence with no outputs. Correct the producer value or reduce
 the number/magnitude of connected inputs, then submit a new explicit occurrence.
 Replaying the failed command does not retry it with edited values. The 1024-member
 fold bound does not enlarge Runtime's graph or retained-byte limits.
+
+Minimum and Maximum likewise preserve ordered consumed inputs and sources on an
+explicit run. Current evaluation creates no occurrence or downstream sink effect;
+an unrouted downstream action stays untouched when a reduction runs. State edits
+affect current evaluation and new explicit commands, while saved outputs survive
+reopening and original-command replay unchanged. Malformed producer outputs are
+real Runtime validation failures and publish no successful reduction output.
+
+An unconnected Minimum or Maximum has no value to select. Current evaluation
+returns an error; an explicit run retains a visible failed execution with
+`invalid_command` and no outputs, rather than fabricating zero. Connect a valid
+numeric producer and submit a **new command ID** to recover. Replaying the failed
+command preserves the original failure. For more than 1024 inputs, reduce the
+connected selection before submitting again. The reduction bound does not
+increase Runtime's graph, serialization or retained-byte limits.
 
 ## Composed calculation
 
@@ -261,7 +322,10 @@ a fresh process running the composition above. It reopens the workspace, reads
 the original saved result and verifies a later failed occurrence cannot replace
 it. Ordered Sum tests connect three numeric producers in a different storage
 order, capture the consumed list and propagated sources, compose a comparison,
-and exercise state edits, reopen/replay and explicit sink behavior. There are no
+and exercise state edits, reopen/replay and explicit sink behavior.
+Extrema tests additionally check first-equal types and signed-zero bytes, exact
+1024-member lists, full validation, range/comparator composition, empty-selection
+recovery and original saved evidence after state changes and reopen. There are no
 provider prerequisites or injected runtime implementations. With a shared Python
 dependency environment, build the candidate wheel into a task-owned temporary
 wheel directory, install it with `pip install --no-index --no-deps --target` into
