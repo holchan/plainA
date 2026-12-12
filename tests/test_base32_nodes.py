@@ -57,6 +57,10 @@ if __name__ == "__main__":
 
 
 import importlib
+import importlib.metadata
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+import zipfile
 
 import pytest
 
@@ -288,11 +292,17 @@ def captured_code(runtime, root, module):
     assert not path.is_relative_to(ROOT / "src")
     artifact = runtime.describe()["artifact_sha256"]
     assert artifact is not None, "Install the candidate wheel into a task-owned target"
-    provenance = json.loads((path.parents[2] / "provenance.json").read_text(encoding="utf-8"))
-    assert artifact == provenance["artifact_sha256"]
-    assert artifact == hashlib.sha256(Path(provenance["wheel"]).read_bytes()).hexdigest()
-    if module is codec:
-        assert hashlib.sha256(path.read_bytes()).hexdigest() == provenance["module_sha256"]
+    distribution = importlib.metadata.distribution("plaina")
+    receipt = json.loads(distribution.read_text("direct_url.json"))
+    assert artifact == receipt["archive_info"]["hashes"]["sha256"]
+    location = urlsplit(receipt["url"])
+    assert location.scheme == "file" and location.netloc in {"", "localhost"}
+    wheel = Path(url2pathname(location.path))
+    assert artifact == hashlib.sha256(wheel.read_bytes()).hexdigest()
+    member = "plaina/" + path.name
+    assert path == Path(distribution.locate_file(member)).resolve()
+    with zipfile.ZipFile(wheel) as archive:
+        assert archive.read(member) == path.read_bytes()
     file = command(runtime, "file.reference", {"owner": root, "path": str(path)})["refs"]["file"]
     capture = command(runtime, "source.capture", {"file": file})["refs"]["capture"]
     return {"source": capture, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),

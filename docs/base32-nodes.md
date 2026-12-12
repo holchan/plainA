@@ -136,7 +136,10 @@ $env:PYTHONPATH = 'C:/tmp/plaina-base32-candidate/target'
 ```
 
 Use a new scratch path on each build. `provenance.json` records wheel/module
-hashes and the installed target. Tests compare captured installed module bytes
-to the candidate, require the real artifact identity, and exercise public
-commands, FileStore, SQLite, effects and close/reopen without replacing validation
-or persistence.
+hashes and the installed target for inspection. Tests also support ordinary pip
+wheel installs: they read the installed distribution's `direct_url.json`, verify
+the retained wheel's SHA-256 against the Runtime artifact identity, and compare
+its module bytes with the installed capture and candidate source. Keep the wheel
+at its installation URL while running the tests; no adjacent `provenance.json`
+is required. The tests exercise public commands, FileStore, SQLite, effects and
+close/reopen without replacing validation or persistence.
