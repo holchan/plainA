@@ -212,6 +212,7 @@ async function key(value, modifiers = 0) {
 const tab = id => `#first [role="tab"][data-id="${id}"]`;
 const close = id => `#first [data-action="close"][data-id="${id}"]`;
 const reopen = '#first [data-action="reopen"]';
+const closeOthers = '#first [data-action="close-others"]';
 const selected = () => cdp.evaluate(`document.querySelector('#first [aria-selected="true"]')?.dataset.id ?? null`);
 const focused = () => cdp.evaluate(`[document.activeElement.dataset.action, document.activeElement.dataset.id]`);
 const latest = () => cdp.evaluate('changes.at(-1)');
@@ -549,6 +550,8 @@ test('composition recovers on focus departure, stays local to a mount and is ine
   assert.deepEqual(await latest(), expectedKeyState(['flow','archive','results'], 'results'));
   assert.equal(await cdp.evaluate('changes.length'), 1);
   await click('#after');
+  await key('Tab', 8);
+  assert.deepEqual(await focused(), ['close-others',null]);
   await key('Tab', 8); // Active close button of the second mount.
   await key('Tab', 8); // Its active header.
   assert.equal(await cdp.evaluate(`document.activeElement.closest('.plaina-tabs').parentElement.id`), 'second');
@@ -975,6 +978,22 @@ async function beginDrag(source = 'notes', target = 'archive', fraction = 0.9, m
   const end = await point(`${mount} [role="tab"][data-id="${target}"]`, fraction);
   await mouse('mouseMoved', end);
   return end;
+}
+
+async function beginRightEdgeDrag(source) {
+  await cdp.evaluate(`document.querySelector('#first [role="tablist"]').scrollLeft = 0`);
+  await press(tab(source));
+  const edge = await cdp.evaluate(`(() => {
+    const list = document.querySelector('#first [role="tablist"]');
+    const box = list.getBoundingClientRect();
+    return {x:box.left + list.clientWidth - 2,y:box.top + box.height / 2};
+  })()`);
+  await mouse('mouseMoved',edge);
+  await until(() => cdp.evaluate(`(() => {
+    const list = document.querySelector('#first [role="tablist"]');
+    return list.scrollLeft >= list.scrollWidth - list.clientWidth - 1;
+  })()`),'Real edge drag did not expose the end of the strip');
+  return edge;
 }
 const markerCount = () => cdp.evaluate(`document.querySelectorAll('#first .plaina-tabs-insertion').length`);
 async function assertNoGestureResources() {
@@ -1410,13 +1429,15 @@ for (const [action, ids, activeId, focus] of [
   ['Delete',['flow','results','archive'],'results','results'],
   ['keyboard reorder',['flow','notes','results','archive'],'results','notes'],
   ['mouse drop',['flow','results','archive','notes'],'results','notes'],
+  ['close other tabs',['results'],'results','results'],
 ]) {
   test(`a throwing ${action} report retains the exact usable proposal for pointer and keyboard Retry`, async () => {
     await prepareReporting();
     await cdp.evaluate('mutateArgument = true');
     if (action === 'activation') await click(tab('flow'));
+    else if (action === 'close other tabs') await click(closeOthers);
     else if (action === 'mouse drop') {
-      const end = await beginDrag();
+      const end = await beginRightEdgeDrag('notes');
       await mouse('mouseReleased', end);
       await assertNoGestureResources();
     } else {
@@ -1441,7 +1462,16 @@ for (const [action, ids, activeId, focus] of [
       && argumentsSeen[0].context !== argumentsSeen[1].context
       && argumentsSeen[1].context.flags !== argumentsSeen[2].context.flags`), true);
     assert.deepEqual(await cdp.evaluate('reportingInput'), reportingInput);
-    if (action === 'Delete') {
+    if (action === 'close other tabs') {
+      for (const [ids,id] of [
+        [['notes','results'],'notes'], [['notes','flow','results'],'flow'],
+        [['notes','flow','results','archive'],'archive'],
+      ]) {
+        await click(reopen);
+        assert.deepEqual(await latest(), expectedReport(ids,id));
+      }
+      assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(reopen)}).disabled`), true);
+    } else if (action === 'Delete') {
       await click(reopen);
       assert.deepEqual(await latest(), expectedReport(['notes','flow','results','archive'],'notes'));
       assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(reopen)}).disabled`), true);
@@ -1567,11 +1597,12 @@ test('invalid authoritative replacement preserves Retry; a valid replacement sup
   assert.deepEqual(await latest(), expectedReport(['archive','flow','notes'],'flow'));
 });
 
-for (const trigger of ['edit','retry']) {
+for (const trigger of ['edit','close other tabs','retry']) {
   for (const authority of ['echo','override','invalid']) {
     test(`${authority} setState inside a throwing ${trigger} callback has the correct precedence`, async () => {
       await prepareReporting();
-      const proposal = expectedReport(['notes','flow','results','archive'],'flow');
+      const proposal = trigger === 'close other tabs' ? expectedReport(['results'],'results')
+        : expectedReport(['notes','flow','results','archive'],'flow');
       if (trigger === 'retry') await click(tab('flow'));
       await cdp.evaluate(`hostHook = next => {
         ${authority === 'invalid' ? `try { view.setState({...next,activeId:'missing'}); }
@@ -1579,9 +1610,11 @@ for (const trigger of ['edit','retry']) {
           : `view.setState(${authority === 'echo' ? 'next' : 'reportingInput'});`}
       };`);
       if (trigger === 'retry') await click(retry);
+      else if (trigger === 'close other tabs') await click(closeOthers);
       else await click(tab('flow'));
       assert.deepEqual(await cdp.evaluate('changes'), trigger === 'retry' ? [proposal,proposal] : [proposal]);
-      const focus = trigger === 'edit' || authority === 'echo' ? ['activate','flow']
+      const focus = trigger === 'close other tabs' ? ['activate','results']
+        : trigger === 'edit' || authority === 'echo' ? ['activate','flow']
         : authority === 'override' ? ['activate','results'] : ['retry',null];
       await assertReportState(authority === 'override' ? reportingInput : proposal, focus);
       await assertReporting(authority === 'invalid');
@@ -1593,6 +1626,14 @@ for (const trigger of ['edit','retry']) {
         // A same-state echo still advances authority; no stale Retry can remain.
         await cdp.evaluate(`document.querySelector(${JSON.stringify(retry)}).click()`);
         assert.equal(await cdp.evaluate('changes.length'), trigger === 'retry' ? 2 : 1);
+      }
+      if (trigger === 'close other tabs') {
+        assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(reopen)}).disabled`),
+          authority === 'override');
+        if (authority !== 'override') {
+          await click(reopen);
+          assert.deepEqual(await latest(),expectedReport(['notes','results'],'notes'));
+        }
       }
     });
   }
@@ -1632,6 +1673,194 @@ async function listenersOn(expression) {
   }
 }
 
+// Literal complete records form the oracle; no expected state comes from a report.
+const a = {id:'a',title:'<img src=x onerror="throw 3"> 漢字 & A',
+  metadata:{draft:['café',null,{text:'🧭'}],saved:false}};
+const b = {id:'b',title:'B </script> Ω',resource:{path:'草稿/β.txt',lines:[0,'é']}};
+const c = {id:'c',title:'C <svg onload="throw 4">',metadata:{nested:{'漢字':['🗂',true]}}};
+const d = {id:'d',title:'D café 🧭',history:{revisions:[{label:'初',value:0}]}};
+const z = {id:'z',title:'Older Ω',metadata:{retained:[false,null,'終']}};
+const declutterState = (tabs, activeId) => ({tabs,activeId,
+  layout:{label:'作業 🗂',panes:[1,2]},context:{flags:[false,0,null],label:'</script> café'}});
+
+async function prepareDeclutter(activeId = 'c') {
+  await prepareReporting();
+  await cdp.evaluate(`hostThrows = false;
+    window.declutterInput = JSON.parse(${JSON.stringify(JSON.stringify(declutterState([a,b,c,d,z],activeId)))});
+    function freeze(value) {
+      if (value && typeof value === 'object') {Object.values(value).forEach(freeze);Object.freeze(value);}
+    }
+    freeze(declutterInput);
+    view.setState(declutterInput);
+    document.querySelector('#before').type = 'button';
+    document.querySelector('form').prepend(document.querySelector('#before'));
+    window.save = () => {effects.push('save');};
+    window.run = () => {effects.push('run');};`);
+  await click(close('z'));
+  assert.deepEqual(await latest(), declutterState([a,b,c,d],activeId));
+  await cdp.evaluate(`changes = []; argumentsSeen = [];
+    window.control = document.querySelector(${JSON.stringify(closeOthers)});`);
+}
+
+for (const active of [a,c,d]) {
+  for (const input of ['primary pointer','Tab/Enter']) {
+    test(`Close other tabs keeps the ${active.id} record via ${input} and reopens left to right before older history`, async () => {
+      await prepareDeclutter(active.id);
+      await cdp.evaluate(`document.querySelector('#first').style.width = '570px'`);
+      assert.equal(await cdp.evaluate(`document.querySelector('#first [role="tablist"]').scrollWidth
+        > document.querySelector('#first [role="tablist"]').clientWidth`),true);
+      assert.deepEqual(await cdp.evaluate(`({tag:control.tagName,type:control.type,
+        label:control.textContent,disabled:control.disabled})`),
+      {tag:'BUTTON',type:'button',label:'Close other tabs',disabled:false});
+      if (input === 'primary pointer') await click(closeOthers);
+      else {
+        await click('#before');
+        await key('Tab');
+        assert.equal(await cdp.evaluate('document.activeElement.id'),'unsent');
+        await key('Tab');
+        assert.deepEqual(await focused(),['activate',active.id]);
+        await key('Tab');
+        assert.deepEqual(await focused(),['close',active.id]);
+        await key('Tab');
+        assert.deepEqual(await focused(),['reopen',null]);
+        await key('Tab');
+        assert.deepEqual(await focused(),['close-others',null]);
+        await key('Enter');
+      }
+      const expected = [declutterState([active],active.id)];
+      await assertReportState(expected[0],['activate',active.id]);
+      assert.deepEqual(await cdp.evaluate('changes'),expected);
+      assert.equal(await cdp.evaluate('control.disabled'),true);
+      assert.equal(await cdp.evaluate(`document.querySelectorAll('#first img, #first svg').length`),0);
+      const sequence = active === a ? [[a,b],[a,b,c],[a,b,c,d]]
+        : active === c ? [[a,c],[a,b,c],[a,b,c,d]] : [[a,d],[a,b,d],[a,b,c,d]];
+      const reopened = active === a ? [b,c,d] : active === c ? [a,b,d] : [a,b,c];
+      for (let index = 0; index < sequence.length; index++) {
+        await click(reopen);
+        expected.push(declutterState(sequence[index],reopened[index].id));
+        await assertReportState(expected.at(-1),['activate',reopened[index].id]);
+        assert.deepEqual(await cdp.evaluate('changes'),expected);
+      }
+      await click(reopen);
+      expected.push(declutterState([a,b,c,d,z],'z'));
+      assert.deepEqual(await cdp.evaluate('changes'),expected);
+      assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(reopen)}).disabled`),true);
+      assert.deepEqual(await cdp.evaluate('declutterInput'),declutterState([a,b,c,d,z],active.id));
+      assert.equal(await cdp.evaluate(`Object.isFrozen(declutterInput.tabs[0].metadata.draft[2])`),true);
+      await assertReporting(false);
+    });
+  }
+}
+
+test('empty and one-tab Close other tabs are disabled no-ops that preserve an exact unconfirmed report', async () => {
+  await prepareDeclutter();
+  await cdp.evaluate('hostThrows = true; mutateArgument = true');
+  await click(closeOthers);
+  const one = declutterState([c],'c');
+  assert.deepEqual(await cdp.evaluate('changes'),[one]);
+  for (const expected of [one,declutterState([],null)]) {
+    if (!expected.tabs.length) await click(close('c'));
+    const before = await cdp.evaluate('changes');
+    assert.equal(await cdp.evaluate('control.disabled'),true);
+    await click(closeOthers);
+    await cdp.evaluate('control.click()');
+    assert.deepEqual(await cdp.evaluate('changes'),before);
+    await assertReporting();
+    await click(retry);
+    assert.deepEqual(await cdp.evaluate('changes'),[...before,expected]);
+    await assertReporting();
+  }
+  await cdp.evaluate('hostThrows = false; mutateArgument = false');
+  // No-op and Retry did not push/pop history: the last single close comes first.
+  for (const [tabs,id] of [[[c],'c'],[[a,c],'a'],[[a,b,c],'b'],[[a,b,c,d],'d'],[[a,b,c,d,z],'z']]) {
+    await click(reopen);
+    assert.deepEqual(await latest(),declutterState(tabs,id));
+  }
+  await assertReporting(false);
+});
+
+test('Close other tabs cancels an unfinished real drag before reporting accepted state; late release is inert', async () => {
+  await prepareDeclutter();
+  const end = await beginRightEdgeDrag('a');
+  assert.equal(await markerCount(),1);
+  assert.deepEqual(await order(),['a','b','c','d']);
+  await cdp.evaluate(`control.focus(); hostHook = () => {
+    window.cleanupAtReport = {frames:pendingFrames.size,
+      markers:document.querySelectorAll('#first .plaina-tabs-insertion').length,
+      captured:document.querySelector('#first [role="tablist"]').hasPointerCapture(pointerId)};
+  };`);
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate('cleanupAtReport'),{frames:0,markers:0,captured:false});
+  await assertNoGestureResources();
+  await mouse('mouseReleased',end);
+  await cdp.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+  assert.deepEqual(await cdp.evaluate('changes'),[declutterState([c],'c')]);
+  await assertReportState(declutterState([c],'c'),['activate','c']);
+  await click(reopen);
+  assert.deepEqual(await latest(),declutterState([a,c],'a'));
+  await assertReporting(false);
+});
+
+test('invalid authority preserves close-other history and Retry; corrected authority prunes duplicates and clamps original indices', async () => {
+  await prepareDeclutter();
+  await cdp.evaluate('hostThrows = true');
+  await click(closeOthers);
+  const proposal = declutterState([c],'c');
+  for (const invalid of [
+    declutterState([c],'missing'),declutterState([c,c],'c'),
+    {tabs:[],activeId:'c'},declutterState([{id:'x',title:4}],'x'),
+  ]) {
+    assert.equal(await cdp.evaluate(`(() => {
+      try {view.setState(${JSON.stringify(invalid)});return false;}
+      catch (error) {return error instanceof TypeError;}
+    })()`),true);
+    await assertReportState(proposal,['activate','c']);
+    await assertReporting();
+  }
+  await click(retry);
+  assert.deepEqual(await cdp.evaluate('changes'),[proposal,proposal]);
+  // A corrected authoritative copy of b removes its closed entry, without losing a/d/z.
+  const correctedB = {...b,resource:{path:'corrected/漢字',lines:[9]}};
+  await cdp.evaluate(`view.setState(${JSON.stringify(declutterState([correctedB],'b'))}); hostThrows = false`);
+  await assertReporting(false);
+  await click(reopen);
+  assert.deepEqual(await latest(),declutterState([a,correctedB],'a'));
+  await click(close('a'));
+  assert.deepEqual(await latest(),declutterState([correctedB],'b'));
+  await click(reopen);
+  assert.deepEqual(await latest(),declutterState([a,correctedB],'a'));
+  // d's pre-action index 3 and older z's index 4 clamp to the changed list length.
+  await click(reopen);
+  assert.deepEqual(await latest(),declutterState([a,correctedB,d],'d'));
+  await click(reopen);
+  assert.deepEqual(await latest(),declutterState([a,correctedB,d,z],'z'));
+  assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(reopen)}).disabled`),true);
+  await assertReporting(false);
+});
+
+test('two mounts isolate Close other tabs and retained controls work only until their owner is destroyed', async () => {
+  await prepareDeclutter();
+  await cdp.evaluate(`window.otherChanges = [];
+    window.other = mountTabs({container:document.querySelector('#second'),state:declutterInput,
+      onChange:next => otherChanges.push(next)});
+    control.remove();document.querySelector('#first .plaina-tabs').append(control);`);
+  await click(closeOthers);
+  assert.deepEqual(await cdp.evaluate('changes'),[declutterState([c],'c')]);
+  assert.deepEqual(await order('#second'),['a','b','c','d','z']);
+  await click('#second [data-action="close-others"]');
+  assert.deepEqual(await cdp.evaluate('otherChanges'),[declutterState([c],'c')]);
+  await cdp.evaluate(`window.retainedRoot = control.parentElement; view.destroy();
+    document.querySelector('#first').append(retainedRoot);
+    control.disabled = false; control.remove(); retainedRoot.append(control);`);
+  await click(closeOthers);
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate('changes'),[declutterState([c],'c')]);
+  await click('#second [data-action="reopen"]');
+  assert.deepEqual(await cdp.evaluate('otherChanges'),[declutterState([c],'c'),declutterState([a,c],'a')]);
+  await cdp.evaluate('other.destroy()');
+  assert.deepEqual(await cdp.evaluate('effects'),[]);
+});
+
 test('two unconfirmed mounts retain independent proposals and authoritative recovery', async () => {
   await prepareReporting();
   await cdp.evaluate(`window.otherChanges = [];
@@ -1652,7 +1881,7 @@ test('two unconfirmed mounts retain independent proposals and authoritative reco
   await cdp.evaluate('other.destroy()');
 });
 
-for (const trigger of ['edit','retry']) {
+for (const trigger of ['edit','close other tabs','retry']) {
   for (const throws of [false,true]) {
     test(`destroy inside a ${throws ? 'throwing' : 'normal'} ${trigger} callback leaves retained Retry inert`, async () => {
       await prepareReporting();
@@ -1668,27 +1897,32 @@ for (const trigger of ['edit','retry']) {
         hostHook = () => {
           window.retained = document.querySelector('#first .plaina-tabs');
           window.retainedRetry = retained.querySelector('[data-action="retry"]');
+          window.retainedCloseOthers = retained.querySelector('[data-action="close-others"]');
           view.destroy();
           window.postDestroyMutations = [];
           window.observer = new MutationObserver(records => postDestroyMutations.push(...records.map(r => r.type)));
           observer.observe(retained, {subtree:true,attributes:true,childList:true,characterData:true});
         };`);
       if (trigger === 'retry') await click(retry);
+      else if (trigger === 'close other tabs') await click(closeOthers);
       else await click(close('notes'));
-      const finalProposal = trigger === 'retry' ? flow : expectedReport(['flow','results','archive'],'flow');
+      const finalProposal = trigger === 'retry' ? flow : trigger === 'close other tabs'
+        ? expectedReport(['flow'],'flow') : expectedReport(['flow','results','archive'],'flow');
       assert.deepEqual(await cdp.evaluate('changes'), [flow,finalProposal]);
       assert.deepEqual(await cdp.evaluate('postDestroyMutations'), [], 'No status or DOM writes after callback teardown');
       assert.equal(await cdp.evaluate(`document.querySelector('#first .plaina-tabs')`), null);
       assert.deepEqual(await order('#second'), ['notes','flow','results','archive']);
       await cdp.evaluate(`view.destroy(); view.setState(reportingInput);
         document.querySelector('#first').append(retained);`);
-      for (const expression of ['retained','retained.querySelector(\'[role="tablist"]\')','retainedRetry','window']) {
+      for (const expression of ['retained','retained.querySelector(\'[role="tablist"]\')','retainedRetry','retainedCloseOthers','window']) {
         assert.equal(await listenersOn(expression),0, `No retained listeners on ${expression}`);
       }
       await click(retry);
       await key('Enter');
       await key(' ');
       await cdp.evaluate('retainedRetry.remove(); retainedRetry.click(); retained.append(retainedRetry)');
+      await cdp.evaluate('retainedCloseOthers.remove(); retainedCloseOthers.click(); retained.append(retainedCloseOthers)');
+      await click(closeOthers);
       await click(tab('flow'));
       await key('Delete');
       assert.deepEqual(await cdp.evaluate('changes'), [flow,finalProposal]);

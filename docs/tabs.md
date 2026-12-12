@@ -68,6 +68,11 @@ prove acceptance, saving or execution. Focus-only/no-op actions, composition
 recovery and cancelled gestures neither retry nor discard the report. There is
 no automatic retry, persistence or acknowledgement protocol.
 
+This recovery also applies to **Close other tabs**: Retry reports the final
+one-tab proposal without closing again or adding history entries. A synchronous
+valid `setState` or `destroy()` inside that report wins even if the callback then
+throws; an invalid replacement leaves the local proposal and history usable.
+
 A throwing host may already have acted. The host must reconcile its own effects
 before the user explicitly retries; an exception is not proof of refusal or
 rollback. The component only calls the existing synchronous `onChange` callback
@@ -131,6 +136,19 @@ that position and metadata through the existing history.
   the next tab to its right, otherwise the tab to its left. Closing the last tab
   produces `{tabs: [], activeId: null}`. Close moves focus to the active header,
   or to the reopen button when empty.
+- **Close other tabs** keeps the current active tab, its complete record and
+  active ID, and preserves all extra state fields. It focuses the surviving
+  header and reports exactly one detached final snapshot. It is disabled with
+  zero or one open tab; a no-op emits nothing and retains any unconfirmed report.
+  The action cancels an unfinished pointer reorder before using the accepted
+  order, releasing capture and stopping animation; a later release is inert.
+  Removed records retain their indices from that pre-action order and are stacked
+  in reverse order above older history, so Reopen restores them left to right.
+  For `[a,b,c,d]` with active `c`, successive Reopen produces `[a,c]`, `[a,b,c]`,
+  then `[a,b,c,d]`, before restoring any older closed tab. Each Reopen separately
+  activates its restored tab and reports one snapshot. Later closes or host
+  replacements still use the original-index clamping and duplicate-ID removal
+  rules below; restoring a tab does not recreate host-owned contents.
 - **Reopen closed tab** restores the most recently closed tab with its original
   ID, title and metadata, inserts it at its former index clamped to the current
   list length, and activates/focuses it. Repeated reopen uses reverse close order.
@@ -141,7 +159,8 @@ that position and metadata through the existing history.
   already selected; moving focus alone emits no `onChange`.
   Delete closes the focused header.
   Native Enter/Space activate focused buttons. Tab visits the active header,
-  its close button, then the enabled reopen button. Inactive headers and close
+  its close button, then enabled Reopen and Close other tabs controls. There is
+  no added keyboard shortcut. Inactive headers and close
   buttons are reached through arrow navigation or pointer input.
 - **Ctrl+Shift+ArrowLeft / Ctrl+Shift+ArrowRight** moves the focused header one
   position left/right without wrapping. At the corresponding end it does nothing
@@ -220,3 +239,9 @@ failed/retried snapshots, history, focus, authoritative replacements and callbac
 counts, including argument mutation, teardown, retained controls and enclosing
 forms. Expected callback faults are handled locally; uncaught browser errors
 still fail the suite.
+Close-other-tabs checks cover primary-pointer and Tab/Enter activation with the
+active tab first, middle and last, overflow, literal hostile titles, exact Unicode
+records and ordered recovery above older history. They also cover disabled no-ops,
+unfinished real drags, corrected authority, clamping, independent mounts and
+retained controls. Native button activation during IME retains browser behavior;
+these tests do not claim to suppress it.
