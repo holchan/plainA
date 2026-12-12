@@ -136,6 +136,90 @@ Directory observations are not atomic filesystem snapshots, watchers, OS-call
 latency guarantees or security sandboxes. Trusted Python and ordinary native
 path resolution retain their documented host boundaries.
 
+## Discover nested inputs
+
+Use `list_directory_tree` for a complete bounded hierarchy beneath one selected
+directory. The immediate-list API above remains nonrecursive.
+
+```python
+from plaina.directories import list_directory_tree
+
+tree = list_directory_tree(selected_absolute_path, max_entries=256, max_depth=16)
+```
+
+For a root containing `z.txt`, `a/deep/b.txt` and `empty/`, the ordered `parts`
+are exactly `[['a'], ['a', 'deep'], ['a', 'deep', 'b.txt'], ['empty'], ['z.txt']]`.
+The root itself is omitted; directories, including empty ones, are included.
+Each entry has exactly `name`, `path`, `parts` and `kind`. For example:
+
+```json
+{"name":"b.txt","path":"C:\\inputs\\a\\deep\\b.txt","parts":["a","deep","b.txt"],"kind":"file"}
+```
+
+`parts` contains literal basenames relative to the root. Sort order is the tuple
+of unmodified Unicode parts; a parent precedes its descendants. Paths use native
+separators and lexical joins beneath the normalized selected absolute path.
+There is no case folding, Unicode normalization or content revision.
+
+Depth is `len(parts)`. `max_depth` accepts only built-in integers from 1 through
+32 and defaults to 16. `max_entries` has the same 1..1024 range and default 256 as
+the immediate list, but counts all entries across the entire traversal. A child
+beyond either bound refuses the whole result with `size_limit`; an empty
+directory at the depth bound succeeds. At most `max_entries + 1` native children
+are yielded in total, and every acquired scan iterator closes on success or
+refusal. Both the complete tagged request and tagged result must fit
+`Limits(max_bytes=65536, max_depth=16, max_values=32768)`. These aggregate limits
+are separate from hierarchy depth and Runtime's unchanged independent budgets.
+
+Child metadata does not follow links. File, directory and dangling symlinks are
+`symlink`; Windows junctions and other nonsymlink reparse entries are `other`.
+Neither is traversed. The deliberately selected root follows ordinary native
+resolution, including a root link or junction, while retaining its lexical path.
+Before descending into an observed directory, a nonfollowing metadata check
+refuses an observed identity/type replacement with `conflict`. This does not
+provide an atomic filesystem snapshot or a sandbox against adversarial path
+replacement between native operations.
+
+Publish `directory_tree_definition(code)` using the same retained Code procedure
+as above. It selects `execute_tree` and declares empty state/defaults, `read`
+behavior with `local_read`, a required tagged request, a generic tagged JSON
+output and a single null `run` action. The strict request is:
+
+```json
+{"kind":"json","value":{"path":"C:\\inputs","max_entries":256,"max_depth":16}}
+```
+
+Only `path` is required. The entire request is validated before selected native
+access. Construction, publication, wiring, state editing and reopen do not scan.
+Compose the existing nodes to choose the exact nested path:
+
+```text
+editable request -> Directory tree -> Select -> Encode JSON
+                                     path = ['entries', 2, 'path']
+```
+
+For the fixture above, Select yields the native absolute path of `a/deep/b.txt`;
+Encode JSON yields that path's JSON string representation. Current evaluation
+deliberately scans but creates no execution or capture. A downstream effectful
+sink stays inert without its own action route. Registration with `file.reference`
+and content retention with `source.capture` remain separate deliberate steps as
+shown above; tree discovery performs neither and reads no file bodies.
+
+A deliberate Run retains the complete output, consumed request/state revisions
+and captured definition/code revisions. Saved output reads after reopen and
+replays of the same command identity do not scan. A fresh command identity
+observes the current hierarchy. Renaming a nested file or editing the request
+does not rewrite prior evidence.
+
+Missing selected roots report `missing_reference`, nondirectory roots
+`invalid_selection`, invalid Unicode `invalid_utf8`, and a nested disappearance,
+denied scan, metadata or iteration failure `conflict`. Public errors contain no
+selected/native path or native exception payload. A later descendant failure
+refuses the entire result; no successful prefix is cached. Failed Runs retain
+failed evidence with no output. Correct the limit or native problem and submit
+a new deliberate Run; there are no hidden scan retries, and prior failures stay
+available.
+
 ## Verification
 
 Build the exact candidate wheel into a task-owned temporary wheel directory,
@@ -150,16 +234,26 @@ From the checkout, using the assigned dependency interpreter:
 C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -B -m pytest tests/test_directories.py tests/test_file_catalog.py tests/test_file_watch.py tests/test_node_library.py tests/test_definitions.py -q -p no:cacheprovider
 ```
 
+For the nested hierarchy candidate, build with the assigned interpreter using
+`-m pip wheel --no-index --no-deps --no-build-isolation --wheel-dir <scratch-wheels> .`,
+install that wheel into a distinct scratch target using the flags above, and run
+with `PYTHONPATH` selecting that installed target:
+
+```powershell
+C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -B -m pytest tests/test_directory_tree.py tests/test_directories.py -q -p no:cacheprovider
+```
+
 Native link tests record platform coverage separately. Successful symlink creation
 requires real file, directory, dangling and selected-root symlink assertions. A
 Windows privilege refusal (`WinError 1314`) instead requires unchanged scratch
 bytes, no created link and a complete empty observation; it establishes no
 symlink classification conformance. Other creation failures fail the test.
 Windows also requires a real scratch junction, nonfollowing child metadata and
-lexical selected-root resolution. POSIX hosts require a real FIFO classified as
-`other`; Windows has no `os.mkfifo`, so junction coverage establishes neither
-FIFO nor `other` conformance there. These are explicit platform scenarios, with
-no skipped tests. JUnit properties `symlink_coverage` and
+lexical selected-root resolution. The immediate list classifies that junction
+as `directory`; the tree classifies it as `other` and never descends. POSIX hosts
+require a real FIFO classified as `other`; Windows has no `os.mkfifo`, so junction
+coverage does not establish FIFO conformance. These are explicit platform
+scenarios, with no skipped tests. JUnit properties `symlink_coverage` and
 `special_entry_coverage` retain the observed coverage. Delegating fault-injection
 tests preserve real enumeration and metadata operations while testing closure,
 failure and explicit recovery.
