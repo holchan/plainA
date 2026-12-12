@@ -552,6 +552,50 @@ class Scheduler:
                 self._condition.wait(
                     TIMEOUT_MAX if remaining is None else min(remaining, TIMEOUT_MAX))
 
+    def wait_any(
+        self, item_ids: list[str] | tuple[str, ...],
+        timeout: int | float | None = None,
+    ) -> Observation:
+        """Observe the first terminal item in a frozen local selection.
+
+        Selection order breaks ties. Every selected ID must remain retained,
+        even when another is terminal. Timeout semantics match :meth:`wait`;
+        this method neither reads the queue nor advances work.
+        """
+        timeout = _wait_timeout(timeout)
+        if type(item_ids) not in (list, tuple):
+            raise ValueError("item_ids must be a nonempty built-in list or tuple")
+        selected = tuple(item_ids)
+        if not 1 <= len(selected) <= self._max_history:
+            raise ValueError("item_ids must contain 1 to max_history IDs")
+        seen = set()
+        for item_id in selected:
+            _identifier(item_id, "item_ids member")
+            try:
+                item_id.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                raise ValueError("item_ids must contain strict-Unicode strings") from None
+            if item_id in seen:
+                raise ValueError("item_ids must contain unique IDs")
+            seen.add(item_id)
+
+        started = time.monotonic()
+        with self._condition:
+            while True:
+                # Resolve the entire selection before considering a terminal
+                # result so missing/forgotten IDs cannot be hidden by a tie.
+                observations = tuple(self._records[item_id] for item_id in selected)
+                for observation in observations:
+                    if observation.status in _TERMINAL:
+                        return self._detached(observation)
+                if current_thread() in self._threads:
+                    raise RuntimeError("A callback cannot wait for its own scheduler")
+                remaining = _wait_remaining(timeout, started)
+                if remaining == 0:
+                    raise TimeoutError("No selected scheduler item is terminal")
+                self._condition.wait(
+                    TIMEOUT_MAX if remaining is None else min(remaining, TIMEOUT_MAX))
+
     def history(self) -> tuple[Observation, ...]:
         """Return detached immutable observations in admission/observation order."""
         with self._condition:

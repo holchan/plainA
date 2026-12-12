@@ -88,6 +88,42 @@ Waiting itself performs no recovery or replay, including after malformed input
 or an expired observation budget. If another caller forgets a terminal item
 before the observer reacquires its lock, that observer receives `KeyError`.
 
+### Observe whichever selected item settles first
+
+Use `wait_any(item_ids, timeout=None)` to consume independent results without
+waiting for the first submitted callback to finish:
+
+```python
+pending = [first_id, second_id]  # IDs admitted to this scheduler
+while pending:
+    result = scheduler.wait_any(pending, timeout=30)
+    pending.remove(result.id)
+    # Handle result.status, result.value and result.error here.
+```
+
+`item_ids` must be a nonempty built-in list or tuple with at most `max_history`
+unique, nonempty built-in strings. IDs must encode as strict UTF-8; surrogate
+code points are rejected. The selection is copied once on entry, then its size
+and members are validated together. Later changes to the caller's list do not
+alter an active observation. Malformed selections and invalid timeouts raise
+`ValueError` before local observation or queue access.
+
+Every selected ID must be retained, including when an earlier selected item is
+already terminal. Missing or forgotten IDs raise `KeyError`, also after a wake.
+If several selected items are terminal when checked, caller selection order
+breaks the tie. An unselected completion can wake the observer but is never
+returned. The returned `Observation` has the same detached queue evidence and
+original callback value/error identities as `wait`.
+
+Timeout validation, the total monotonic budget, platform-capped native waits and
+zero polls follow `wait`. A callback can observe a selection containing a terminal
+item immediately, but cannot wait if all selected items are unfinished in its own
+scheduler. This method observes only retained local state: it does not scan queue
+history, recover, claim, cancel, forget, reconcile or replay work. After reopening
+a store, call `recover()` explicitly (or `start()`) to retain unknown items before
+observing them. Unknown is terminal for observation and still requires deliberate
+effect readback and reconciliation.
+
 ## State and evidence
 
 Each ID moves through `accepted`, `running`, then `completed`, `failed`,
