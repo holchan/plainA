@@ -1,4 +1,4 @@
-"""Bounded, detached graph edits and a pure retained selection leaf."""
+"""Bounded, detached graph edits and pure retained proposal leaves."""
 
 # Eager annotations let these dataclasses load before the retained leaf module
 # is registered, as required by the existing source-loading ABI.
@@ -268,6 +268,40 @@ def execute_selection(context, inputs):
         code = ("size_limit" if error.code in {"byte_limit", "depth_limit", "value_limit", "graph_limit"}
                 else "invalid_result")
         raise ApiError(code, "Graph selection rejected: " + error.code) from None
+
+
+def translation_definition(code: dict) -> dict:
+    """Declare a pure retained translation proposal, without publishing an edit."""
+    definition = selection_definition(code)
+    definition["implementation"]["code"]["entrypoint"] = "execute_translation"
+    return definition
+
+
+def execute_translation(context, inputs):
+    """Detach the complete tagged request, then propose a relative translation."""
+    if type(inputs) is not dict or set(inputs) != {"request"}:
+        raise ApiError("invalid_result", "Graph translation requires one request input")
+    observation = inputs["request"]
+    if type(observation) is not dict or "value" not in observation:
+        raise ApiError("invalid_result", "Graph translation requires a request observation")
+    try:
+        tagged = decode_json(encode_json(observation["value"], limits=GRAPH_LIMITS),
+                             limits=GRAPH_LIMITS)
+        validate_record("Observation", observation, "invalid_result")
+        validate_schema(_selection_value_type(), tagged, "invalid_result")
+        request = tagged["value"]
+        if set(request) != {"graph", "selected_node_ids", "offset"}:
+            raise ApiError("invalid_result",
+                           "Translation request requires exactly graph, selected_node_ids and offset")
+        graph = translate_selection(request["graph"], request["selected_node_ids"],
+                                    offset=request["offset"])
+        result = {"kind": "json", "value": graph}
+        encode_json(result, limits=GRAPH_LIMITS)
+        return {"value": result}
+    except (ClipboardError, SerializationError) as error:
+        code = ("size_limit" if error.code in {"byte_limit", "depth_limit", "value_limit", "graph_limit"}
+                else "invalid_result")
+        raise ApiError(code, "Graph translation rejected: " + error.code) from None
 
 
 def paste_selection(

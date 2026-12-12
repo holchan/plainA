@@ -124,6 +124,63 @@ complete graph is valid. The node supplies data only: browser selection, topolog
 adoption, ID allocation, system clipboard access, file publication and downstream
 activation remain separate host choices.
 
+## Compose and retain a translation proposal
+
+`translation_definition(code)` uses the same retained `graph_clipboard.py` code
+record and publication commands as extraction, setting its entrypoint to
+`execute_translation`. It declares empty state/defaults, pure behavior with
+`effects=[]`, a `one`/null `run` action, one required `request` value input and
+one `value` output. Both value ports use the tagged JSON object schema above.
+Existing selection definitions and direct helper contracts remain unchanged.
+
+The request payload contains exactly `graph`, `selected_node_ids` and `offset`:
+
+```python
+request = {"kind": "json", "value": {
+    "graph": graph, "selected_node_ids": ["preview", "notes"],
+    "offset": {"x": 3, "y": -2},
+}}
+```
+
+Here `graph` is an ordinary complete graph, such as the one in the Use example
+below. Supply the request through a matching connected producer or the instance's
+`request` setting. Translation delegates to public `translate_selection`; output
+is `{"kind": "json", "value": proposed_graph}`, containing the complete graph.
+It retains graph metadata, every edge and record order. Only selected nodes'
+top-level coordinates move by the explicit delta. For nodes `a=(1,2)`, `b=(10,20)`
+and `c=(30,40)`, selection `["b", "a"]` and delta `{x:3,y:-2}` produce
+`a=(4,0)`, `b=(13,18)` and `c=(30,40)`, in original graph order. Empty selection
+returns detached unchanged data. Zero deltas preserve each axis's integer/float
+representation and floating negative zero.
+
+Compose the output into the existing JSON Select node (for example, path `[]`
+to select the complete graph), then JSON Encode. As with extraction, narrow
+Select's input declaration to the matching tagged object schema; its retained
+implementation stays unchanged. An explicit publication sink remains a separate
+choice. Neither construction, wiring nor preview publishes a graph, allocates
+IDs, resolves file references, activates downstream effects or retains executions.
+Preview leaves workspace storage unchanged.
+
+Submit `run` with the ordinary `execution.submit` command to retain the exact
+consumed request, producer state/source revisions, translation definition and
+complete output. Edit an upstream request through `state.compare_set`; later
+preview and a fresh submission use the new request while original evidence stays
+immutable across close/reopen. Replay the original accepted command to retrieve
+its receipt without executing translation again. Changed arguments under that
+same ID return `command_conflict`.
+
+The complete tagged request is detached and validated under `GRAPH_LIMITS`
+before translation, including unselected records and opaque metadata. The full
+tagged output and unchanged Runtime observation/cumulative retention budgets
+also apply. Individually bounded arguments can exceed the combined request
+budget; coordinate growth can overflow the output budget. Nothing is truncated
+or returned as a partial graph. Unknown/duplicate selections, malformed offsets,
+invalid unselected data and late coordinate overflow use the same payload-free
+`invalid_result`/`size_limit` conventions as extraction, with stable helper/codec
+detail. A well-typed invalid request can be accepted and retain a failed
+occurrence with null outputs. Correct the producer via its public state contract
+and submit a fresh command; the original failure remains readable after reopen.
+
 ## Use
 
 ```python
@@ -407,6 +464,21 @@ It also runs the tagged JSON examples above through the retained leaf.
 Failure/recovery cases use a smaller producer-selection-sink composition and
 install invalid requests through `state.compare_set`. The full layout/encoder
 composition is exercised separately; real persistence and validation apply to both.
+
+For retained translation proposals, install the candidate wheel into its own
+temporary target, put it on `PYTHONPATH`, and run from the checkout:
+
+```text
+python -B -m pytest tests/test_graph_translation_node.py tests/test_graph_clipboard.py tests/test_graph_selection_node.py -q -p no:cacheprovider
+```
+
+The translation suite publishes actual installed candidate module bytes, composes
+an editable request producer with translation and existing JSON selection/encoding,
+compares complete SQLite snapshots around preview, guards ID/process/reference
+access, and checks independent graph coordinates and metadata. Success, failure,
+correction, source revisions and command replay cross a real close/reopen boundary.
+Boundary tests distinguish complete tagged request/output budgets from separately
+bounded helper arguments and exercise Runtime's unchanged cumulative byte budget.
 
 Tests use independent expected graph records for copy, JSON roundtrip, paste and
 recopy; partial/empty/complete node and edge deletion and group translation;
