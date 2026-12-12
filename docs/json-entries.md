@@ -1,9 +1,10 @@
-# Inspect and reconstruct JSON objects
+# Inspect JSON objects and retain array positions
 
 Use **Entries** to inspect an object whose member names were unknown when you
 authored the graph. Use **From entries** to turn an explicitly supplied, possibly
-edited entry list into an object. Both are ordinary pure nodes in
-`plaina.json_entries`; neither reads references nor activates another node.
+edited entry list into an object. Use **Array entries** to keep original positions
+while filtering or sorting array members. All three are ordinary pure nodes in
+`plaina.json_entries`; none reads references or activates another node.
 
 `object_entries(value)` accepts a built-in `dict` with at most 1024 members.
 It returns a built-in list of records containing exactly `key` and `value`, sorted
@@ -36,17 +37,57 @@ and floating-point zero signs survive. A value such as `{"$ref":"missing/source"
 stays ordinary JSON data. Inputs and results are detached: changing a caller's
 input, a returned value or a declaration cannot edit another observation.
 
+## Original array positions
+
+`array_entries(values)` accepts a built-in JSON `list` of at most 1024 members.
+It returns detached records containing exactly `index` and `value`, in source
+order. Indices are zero-based integers. Duplicates remain separate members:
+
+```json
+["b",null,"b"]
+```
+
+produces exactly:
+
+```json
+[{"index":0,"value":"b"},{"index":1,"value":null},{"index":2,"value":"b"}]
+```
+
+Empty input produces `[]`. Nested values, integer/float types and floating-point
+zero signs survive. These are positions in the supplied array, not persistent
+member identities: filtering or sorting the records preserves the recorded
+indices; editing the source array creates new positions in a later run.
+
+Publish `entries_definition(code, "array_entries")` from a retained capture of
+`json_entries.py`; its entrypoint is `execute_array_entries`. Compose editable
+Text → Decode JSON → Array entries → Filter → Projection, using Filter settings
+`{"path":{"kind":"json","value":["value"]},"equals":{"kind":"json","value":"b"}}`
+and Projection setting `{"path":{"kind":"json","value":["index"]}}`. The input
+above produces `[0,2]`. Edit Text to `["b","b"]` and explicitly run again with a
+fresh command ID to retain `[0,1]`. Earlier outputs, consumed revisions and captured
+code/topology stay inspectable after reopen. Running Array entries retains the
+complete index/value records; running Projection retains the selected positions.
+
+Array entries uses the same ports, empty state, pure ABI, complete-input and
+tagged-output limits, preview behavior and correction workflow described below.
+Its direct ABI accepts an Observation such as
+`{"input":{"value":{"kind":"json","value":["b",null,"b"]},"sources":[]}}`.
+A well-tagged object or scalar creates a failed direct occurrence with no output;
+correct the upstream Text and submit a fresh command ID. Replaying the earlier
+ID returns its original failure without reevaluation.
+
 ## Ports, publication and composition
 
 Create declarations with `entries_definition(code, "entries")` or
 `entries_definition(code, "from_entries")`. The supplied Code is detached and only
-its `entrypoint` changes to `execute_entries` or `execute_from_entries`. The factory
+its `entrypoint` changes to `execute_entries` or `execute_from_entries` (or
+`execute_array_entries` for the array operation). The factory
 does no registration, source reading or evaluation. Publish its returned body
 through `definition.put` using an actual retained capture of `json_entries.py`,
 its source SHA-256 and the installed artifact identity from `describe()`.
 The public Runtime verifies source integrity and artifact identity at publication.
 
-Both declarations have empty state, no defaults, pure behavior and `effects=[]`:
+All three declarations have empty state, no defaults, pure behavior and `effects=[]`:
 
 | Port | Direction/mode | Cardinality | Value |
 | --- | --- | --- | --- |
@@ -180,12 +221,13 @@ after reopen. A failure in upstream resolution can itself refuse admission.
 
 ## Limits and errors
 
-Both helpers validate and detach the complete input payload and the complete
+All three helpers validate and detach the complete input payload and the complete
 tagged result using public strict serialization with
 `Limits(max_bytes=65536, max_depth=16, max_values=16384)`. Counts include nested
 values and object keys. The result's tag, entry list and row wrappers consume
 budget too, so an admitted input can exceed a result budget. The 1024 member/row
-limit is inclusive. Runtime Observation and retention bounds remain unchanged.
+limit is inclusive, including array members. Runtime Observation and retention
+bounds remain unchanged.
 No failure returns a truncated or partially reconstructed result.
 
 Unsupported types, subclasses, cycles, nonfinite numbers, malformed shapes and
