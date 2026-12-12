@@ -96,8 +96,8 @@ class EditHistory:
     If it is omitted, the ``before`` value of the first :meth:`record` call is
     used as the initial state. ``max_edits`` and ``max_history_bytes`` limit
     retained transitions and their encoded payload; oldest undo steps are
-    discarded to satisfy both limits. Current/group snapshots are separately
-    bounded by ``SNAPSHOT_LIMITS``. These are not Python heap size limits.
+    discarded to satisfy both limits. Current/group and saved snapshots are
+    separately bounded by ``SNAPSHOT_LIMITS``. These are not Python heap size limits.
     """
 
     def __init__(
@@ -113,6 +113,7 @@ class EditHistory:
         self._edits: list[_Entry] = []
         self._cursor = 0
         self._current: JSONValue | _Unset = _UNSET
+        self._saved: JSONValue | _Unset = _UNSET
         self._group_start: JSONValue | _Unset = _UNSET
         self._group_label: str | None = None
         if initial is not _UNSET:
@@ -142,6 +143,16 @@ class EditHistory:
         if self._current is _UNSET:
             return None
         return _detach(self._current)
+
+    @property
+    def has_saved(self) -> bool:
+        """Whether a host has explicitly acknowledged a snapshot, including null."""
+        return self._saved is not _UNSET
+
+    @property
+    def is_dirty(self) -> bool:
+        """Whether current (including a group preview) lacks a matching acknowledgement."""
+        return not self.has_saved or not self.has_current or not _same(self._current, self._saved)
 
     @property
     def can_undo(self) -> bool:
@@ -175,8 +186,21 @@ class EditHistory:
         if self._group_start is not _UNSET:
             raise EditHistoryError("group_active")
 
+    def mark_saved(self, snapshot: object) -> JSONValue:
+        """Remember a separately accepted presentation without saving or navigating.
+
+        The host supplies the complete snapshot it independently established as
+        saved, which may differ from current after later edits. Only one detached
+        acknowledgement is retained, independently bounded by ``SNAPSHOT_LIMITS``.
+        """
+        self._require_not_grouped()
+        accepted = _detach(snapshot)
+        result = _detach(accepted)
+        self._saved = accepted
+        return result
+
     def reset(self, snapshot: object) -> JSONValue:
-        """Replace the current presentation and discard all undo/redo entries.
+        """Replace current and discard all undo/redo entries and the save marker.
 
         Hosts call this only after separately accepting or loading a document.
         It changes local edit history only; it does not save or execute anything.
@@ -185,6 +209,7 @@ class EditHistory:
         accepted = _detach(snapshot)
         result = _detach(accepted)
         self._current = accepted
+        self._saved = _UNSET
         self._edits = []
         self._cursor = 0
         return result
