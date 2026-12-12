@@ -393,6 +393,148 @@ test('search filters titles and port labels without changing state or selecting 
   });
 });
 
+async function visibleTitles(selector = '#one') {
+  return cdp.evaluate(`[...document.querySelectorAll(${JSON.stringify(`${selector} [role="option"]`)})]
+    .filter(option=>option.getBoundingClientRect().height>0)
+    .map(option=>option.querySelector('span').textContent)`);
+}
+
+test('identifier search matches literal definition and port IDs with local direction filtering', async () => {
+  await cdp.evaluate(`window.identifierDefinitions=deepFreeze([
+    {id:'http-request',title:'Send',ports:[{id:'authorization',label:'Credential',direction:'in'}]},
+    {id:'literal',title:'Literal',ports:[]},
+    {id:'urn:part.[x]+?🧩',title:'Utility',ports:[{id:'token/(🛰️).*',label:'Result',direction:'out'}]},
+  ]); view.setState({definitions:identifierDefinitions,query:''});
+  window.resourcesBefore=performance.getEntriesByType('resource').map(entry=>entry.name);`);
+  assert.deepEqual(await visibleTitles(), ['Send','Literal','Utility'], 'Keep supplied order');
+  for (const query of [' HTTP-REQ ', 'AUTHORIZ', 'Credential']) {
+    await type('#one input', query);
+    assert.deepEqual(await visibleTitles(), ['Send'], query);
+    await chooseDirection('out');
+    assert.deepEqual(await visibleTitles(), [], 'Direction and any search field combine with AND');
+    await chooseDirection('all');
+    assert.deepEqual(await visibleTitles(), ['Send']);
+  }
+  for (const query of ['[x]+?🧩', 'token/(🛰️).*']) {
+    await type('#one input', query);
+    assert.deepEqual(await visibleTitles(), ['Utility'], 'Punctuation and supplementary Unicode are literal');
+  }
+  await type('#one input', '^http.*');
+  assert.deepEqual(await visibleTitles(), [], 'IDs are never interpreted as patterns');
+  assert.deepEqual(await cdp.evaluate('[host.calls.length,host.otherCalls.length]'), [0,0]);
+  assert.equal(await cdp.evaluate(`JSON.stringify(resourcesBefore)===JSON.stringify(
+    performance.getEntriesByType('resource').map(entry=>entry.name))`), true,
+  'Search and direction changes make no network requests');
+  await type('#one input', 'AUTHORIZ');
+  await key('Enter');
+  assert.equal(await cdp.evaluate('host.calls.length===1 && host.calls[0]===identifierDefinitions[0]'), true);
+  await type('#one input', '[x]+?🧩');
+  await click('#one [role="option"] > span');
+  assert.equal(await cdp.evaluate('host.calls.length===2 && host.calls[1]===identifierDefinitions[2]'), true);
+});
+
+test('identifier search keeps accepted snapshots until a valid replacement is adopted', async () => {
+  await cdp.evaluate(`window.mutableDefinitions=[
+    {id:'http-request',title:'Send',ports:[{id:'authorization',label:'Credential',direction:'in'}]},
+    {id:'http-other',title:'Deliver',ports:[]},
+  ]; view.setState({definitions:mutableDefinitions,query:''});
+  mutableDefinitions[0].id='smtp-request'; mutableDefinitions[0].ports[0].id='bearer';
+  mutableDefinitions[1].id='smtp-other';`);
+  for (const [query, expected] of [
+    ['HTTP-REQ',['Send']], ['AUTHORIZ',['Send']], ['smtp',[]], ['bearer',[]],
+  ]) {
+    await type('#one input', query);
+    assert.deepEqual(await visibleTitles(), expected, 'Caller edits cannot change accepted searchable IDs');
+  }
+  await type('#one input', 'http-');
+  await key('End');
+  assert.equal(await activeTitle(), 'Deliver');
+  await cdp.evaluate(`document.querySelector('#one input').setSelectionRange(1,4,'backward');
+    window.acceptedOption=document.querySelector('#one [aria-selected="true"]');`);
+  const before = await cdp.evaluate(`({html:document.querySelector('#one').innerHTML,
+    query:document.querySelector('#one input').value,
+    caret:[document.querySelector('#one input').selectionStart,document.querySelector('#one input').selectionEnd]})`);
+  for (const invalid of [
+    "[{id:42,title:'Broken',ports:[]}]",
+    "[{id:'replacement',title:'Broken',ports:[{id:null,label:'Port',direction:'in'}]}]",
+  ]) {
+    assert.equal(await cdp.evaluate(`(() => {try {
+      view.setState({definitions:${invalid},query:'changed'},{preserveNavigation:true});
+    } catch(error) {return error instanceof TypeError;} return false;})()`), true);
+    assert.deepEqual(await cdp.evaluate(`({html:document.querySelector('#one').innerHTML,
+      query:document.querySelector('#one input').value,
+      caret:[document.querySelector('#one input').selectionStart,document.querySelector('#one input').selectionEnd]})`), before);
+    assert.equal(await cdp.evaluate('acceptedOption===document.querySelector(\'#one [aria-selected="true"]\')'), true);
+  }
+  assert.equal(await cdp.evaluate('host.calls.length'), 0);
+  await key('Enter');
+  assert.equal(await cdp.evaluate('host.calls.length===1 && host.calls[0]===mutableDefinitions[1]'), true);
+  await cdp.evaluate(`view.setState({definitions:mutableDefinitions,query:'http-'})`);
+  assert.deepEqual(await visibleTitles(), [], 'Accepted replacement IDs remove old matches');
+  await type('#one input', 'smtp-');
+  assert.deepEqual(await visibleTitles(), ['Send','Deliver']);
+  await type('#one input', 'AUTHORIZ');
+  assert.deepEqual(await visibleTitles(), []);
+  await type('#one input', 'bearer');
+  assert.deepEqual(await visibleTitles(), ['Send']);
+  await click('#one [role="option"] > span');
+  assert.equal(await cdp.evaluate('host.calls.length===2 && host.calls[1]===mutableDefinitions[0]'), true);
+});
+
+test('identifier search refresh preserves navigation by accepted ID and clears disappeared matches', async () => {
+  await cdp.evaluate(`window.first={id:'http-first',title:'Send',ports:[]};
+    window.second={id:'http-second',title:'Deliver',ports:[]};
+    view.setState({definitions:[first,second],query:''});`);
+  await type('#one input', ' HTTP- ');
+  await key('End');
+  await cdp.evaluate(`window.current={id:'http-second',title:'Updated',ports:[]};
+    document.querySelector('#one input').setSelectionRange(1,5,'backward');
+    view.setState({definitions:[current,first],query:' HTTP- '},{preserveNavigation:true});`);
+  assert.equal(await activeTitle(), 'Updated');
+  assert.deepEqual(await cdp.evaluate(`({value:document.querySelector('#one input').value,
+    caret:[document.querySelector('#one input').selectionStart,document.querySelector('#one input').selectionEnd]})`),
+  {value:' HTTP- ',caret:[1,5]});
+  await cdp.evaluate(`view.setState({definitions:[first],query:' HTTP- '},{preserveNavigation:true})`);
+  assert.equal(await activeTitle(), undefined);
+  await cdp.evaluate(`view.setState({definitions:[current,first],query:' HTTP- '},{preserveNavigation:true})`);
+  assert.equal(await activeTitle(), undefined, 'Reappearance must not resurrect an active choice');
+  await key('End');
+  await key('Escape');
+  await cdp.evaluate(`view.setState({definitions:[first,current],query:' HTTP- '},{preserveNavigation:true})`);
+  assert.deepEqual(await visibleTitles(), [], 'Refresh keeps dismissed results hidden');
+  await key('ArrowDown');
+  assert.equal(await activeTitle(), 'Send');
+  await key('End');
+  assert.equal(await cdp.evaluate('host.calls.length'), 0);
+  await key('Enter');
+  assert.equal(await cdp.evaluate('host.calls.length===1 && host.calls[0]===current'), true);
+});
+
+test('identifier search and replacement IDs stay independent across two mounts', async () => {
+  await cdp.evaluate(`window.shared={id:'http-request',title:'Send',ports:[
+    {id:'authorization',label:'Credential',direction:'in'}]};
+    view.setState({definitions:[shared],query:''});
+    other.setState({definitions:[shared],query:''});`);
+  await type('#one input', 'HTTP-REQ');
+  await type('#two input', 'AUTHORIZ');
+  assert.deepEqual(await visibleTitles(), ['Send']);
+  assert.deepEqual(await visibleTitles('#two'), ['Send']);
+  await chooseDirection('out');
+  assert.deepEqual(await visibleTitles(), []);
+  assert.deepEqual(await visibleTitles('#two'), ['Send']);
+  await cdp.evaluate(`window.replacement={id:'smtp-request',title:'Send',ports:[
+    {id:'bearer',label:'Credential',direction:'out'}]};
+    view.setState({definitions:[replacement],query:'smtp-'},{preserveNavigation:true});`);
+  assert.deepEqual(await visibleTitles(), ['Send']);
+  assert.deepEqual(await visibleTitles('#two'), ['Send']);
+  assert.equal(await cdp.evaluate('document.querySelector(\'#two input\').value'), 'AUTHORIZ');
+  assert.deepEqual(await cdp.evaluate('[host.calls.length,host.otherCalls.length]'), [0,0]);
+  await click('#two [role="option"] > span');
+  await click('#one [role="option"] > span');
+  assert.deepEqual(await cdp.evaluate(`({first:host.calls.length===1 && host.calls[0]===replacement,
+    second:host.otherCalls.length===1 && host.otherCalls[0]===shared})`), {first:true,second:true});
+});
+
 test('keyboard navigation, Enter selection and Escape dismissal use real focused input', async () => {
   await type('#one input[role="combobox"]', 'text');
   await key('ArrowDown');
