@@ -130,9 +130,13 @@ fresh command ID. Changing the arguments of an accepted ID returns
 `command_conflict`. Original successful inputs, outputs, source revisions and
 failures remain historical evidence after reopen.
 
-For focused verification, build a wheel, install it with `pip install --no-deps
---target <temporary-target> <wheel>` and set `PYTHONPATH` to that target. Keep
-the shared dependency environment unchanged. From the checkout run
-`python -m pytest tests/test_text_case.py -q`. The tests require matching installed
-source bytes and exercise the documented example as well as exact limits,
-retained provenance, edits, correction and replay.
+For focused verification, build a wheel and install it in a dedicated temporary
+virtual environment with the declared test dependencies. Alternatively, install
+with `pip install --no-deps --target <temporary-target> <wheel>` and set
+`PYTHONPATH` to that target. Keep the shared dependency environment unchanged.
+From the checkout run `python -m pytest tests/test_text_case.py -q` using the
+chosen interpreter. The tests require imports from the wheel distribution,
+matching installed source bytes and an installed artifact identity. Both a
+temporary target and a temporary virtual environment are supported. The tests
+exercise the documented example as well as exact limits, retained provenance,
+edits, correction and replay.

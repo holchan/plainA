@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 from copy import deepcopy
 import hashlib
 import importlib
+from importlib.metadata import distribution
 import json
 from pathlib import Path
 import sqlite3
@@ -47,11 +48,13 @@ def refused(function, code):
 @pytest.fixture(scope="module", autouse=True)
 def installed_candidate(tmp_path_factory):
     root = Path(__file__).resolve().parents[1]
+    installed = distribution("plaina")
+    assert installed.read_text("WHEEL") is not None
     for name in ("text_case", "text", "node_library", "text_affixes"):
         module = importlib.import_module("plaina." + name)
         location = Path(module.__file__).resolve()
         assert not location.is_relative_to(root / "src")
-        assert not location.is_relative_to(Path(sys.prefix).resolve())
+        assert location == Path(installed.locate_file("plaina/" + location.name)).resolve()
         assert location.read_bytes() == (root / "src/plaina" / location.name).read_bytes()
     with open_workspace(tmp_path_factory.mktemp("case-artifact")) as runtime:
         assert runtime.describe()["artifact_sha256"] is not None
