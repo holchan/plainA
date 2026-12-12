@@ -196,6 +196,34 @@ directly still observes current instance settings. For example, Join's adapter
 reads its raw separator through current inspection; arbitrary direct reads are
 not frozen by a closure.
 
+### Adopt revised defaults
+
+An `adopt` edit alone refreshes the existing placement's effective settings:
+the adopted definition's defaults are overlaid by the final authored
+`Child.settings` in the governing composition. No separate `settings` edit is
+required. For example, adopting a Join definition whose default separator changes
+from `""` to `" / "` changes a placement without a separator override; a sibling
+with an authored `"separator": " | "` keeps that separator. Settings are rebuilt,
+so removed defaults and removed authored overrides leave no stale effective keys.
+Explicit overrides, including null, false, zero, empty strings, lists and objects,
+take precedence over defaults.
+
+When adopting a composition, its child declarations govern existing descendants'
+overrides recursively, together with each adopted child's defaults. This also
+refreshes a descendant whose definition reference stays the same but whose
+authored overrides change. New descendants use ordinary instantiation. A fresh
+placement from the revised enclosing definition gets the same settings with
+independent identities. Adoption preserves existing identities, accepted names,
+ownership and state values/revisions; incompatible retained state or an invalid
+final graph rolls back the entire edit batch.
+
+Adoption creates no execution or file effect. Accepted closures keep their
+original settings and resolved literal inputs, including when a child consumes
+them after adoption. Saved outputs and consumed observations survive reopen.
+Later roots use the revised settings. Public `inspect` remains a current read:
+Join's adapter still reads its separator through live inspection, so a closure
+does not freeze arbitrary direct leaf inspection.
+
 ### State and definition revisions
 
 An exposed input can distribute to several children. Its destination cannot also
@@ -334,7 +362,7 @@ draft clearing are unsupported. Their absence does not prevent Text/output.
 With the complete wheel installed, run sequentially:
 
 ```powershell
-python -B -m pytest tests/test_graph_settings.py tests/test_graph_edits.py tests/test_runtime.py tests/test_definitions.py tests/test_workspace.py -q -p no:cacheprovider
+python -B -m pytest tests/test_graph_adoption_settings.py tests/test_graph_settings.py tests/test_graph_edits.py tests/test_runtime.py tests/test_definitions.py tests/test_workspace.py -q -p no:cacheprovider
 ```
 
 The tests exercise declarations, source validation, SQLite state conflicts,
