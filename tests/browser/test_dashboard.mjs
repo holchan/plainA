@@ -344,10 +344,10 @@ test('opens literal captured identity and execution errors with primary pointer 
     /private-|wrong_nested_error|receipt_child_error|receipt_root_error/.test(document.querySelector('main').textContent),
     ...Array.from(document.querySelectorAll('dd'), node => node.textContent),
   ]`), [0,true,false,'2','0','0','2','0']);
-  // Detail-only strings must never broaden the existing substring search.
+  // Supplied captured identity and error strings participate in literal search.
   for (const query of ['command-child','target-child','definition-child','parent-execution','invalid_result']) {
     await search(query);
-    assert.deepEqual(await visibleIds(), [], query);
+    assert.deepEqual(await visibleIds(), ['child-run'], query);
   }
   await click('button');
   assert.deepEqual(await visibleIds(), ['root-run','child-run']);

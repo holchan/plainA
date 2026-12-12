@@ -159,14 +159,36 @@ projection to flat numeric metrics.
 
 ## Filtering and refresh
 
-Search matches ID, label or status as a case-insensitive literal substring. It
-combines with the **Execution status** group selector, **Exact execution status**
-and **Exact dispatch observation** selectors using AND: a row must satisfy all
-four predicates.
-For example, exact `failed` excludes succeeded and interrupted executions even
-when their labels or IDs contain `failed`. Receipts and dispatch observations do
-not participate in either status predicate or search.
-Captured detail fields also do not participate in substring search.
+Search matches supplied nonempty strings in `id`, `label`, `status` and these
+captured execution fields:
+
+- `command_id`
+- `target.node.workspace`, `target.node.object`, `target.port`
+- `definition.ref.workspace`, `definition.ref.object`, `definition.revision`
+- `parent.execution.workspace`, `parent.execution.object`, `parent.edge`
+- top-level `error_code`
+
+The query is trimmed and matched as a case-insensitive literal substring against
+each field independently. Punctuation such as `[x].*` is literal; adjacent fields
+are never joined to manufacture a match. For example, a captured command ID can
+identify one occurrence among rows with the same label, while a shared definition
+revision substring can find several occurrences.
+
+Only supplied strings are indexed when a snapshot is successfully adopted.
+Missing or malformed fields, display placeholders (including **Unknown**,
+**Root execution** and **No error code recorded**) and field labels supply no
+search evidence. A string explicitly supplied with that text remains searchable.
+Parent iteration, receipts, dispatch observations, usage and arbitrary nested
+payloads are not indexed. Search uses detached values, including while disclosures
+are closed; caller mutation becomes searchable only after successful `setState`.
+A rejected refresh preserves the prior search results and query. This is local
+snapshot filtering; it adds no host request or runtime filtering.
+
+Search combines with the **Execution status** group selector, **Exact execution
+status** and **Exact dispatch observation** selectors using AND: a row must
+satisfy all four predicates. For example, exact `failed` excludes succeeded and
+interrupted executions even when their labels or captured identities contain
+`failed`. Captured identities do not change either status predicate.
 
 Exact execution status defaults to **All execution statuses**, which adds no
 restriction. Its options are the distinct observed execution statuses, trimmed
@@ -215,7 +237,7 @@ From the repository root, with Node.js 22+ (built-in `WebSocket`) and Chrome,
 Chromium or Edge installed:
 
 ```powershell
-node --test tests/browser/test_dashboard.mjs
+node --test tests/browser/test_dashboard_search.mjs tests/browser/test_dashboard.mjs
 ```
 
 Set `PLAINA_BROWSER` to an executable path if it is outside the known platform
@@ -225,7 +247,9 @@ without falling back to checkout files. The suite creates an ephemeral loopback
 static host and an isolated headless browser profile (under `C:/tmp` on Windows),
 uses real mouse/keyboard events and checks rendering, filtering, missing metrics,
 receipt/dispatch distinctions, clock updates, refresh stability, state ownership,
-captured identities/errors, native disclosure input, hostile strings and cleanup.
+captured identity/error search, excluded placeholders and payloads, native
+disclosure input, hostile strings and cleanup. Search scenarios also observe zero
+network requests and host submission callbacks.
 Test diagnostics identify Node/Chromium versions, asset paths and served JS/CSS
 SHA-256 hashes.
 Missing prerequisites fail visibly; no browser scenarios are silently skipped.

@@ -26,7 +26,7 @@ function record(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
 
-function capturedDetails(execution) {
+function capturedEvidence(execution) {
   const target = record(execution.target);
   const node = record(target.node);
   const definition = record(execution.definition);
@@ -34,24 +34,32 @@ function capturedDetails(execution) {
   const parent = record(execution.parent);
   const parentExecution = record(parent.execution);
   const root = execution.parent === null;
-  const parentValue = value => root ? 'Root execution' : observation(value);
-  // Adopt only recognized scalar evidence, never references to caller-owned data.
-  return [
-    ['Command ID', observation(execution.command_id)],
-    ['Target workspace', observation(node.workspace)],
-    ['Target node', observation(node.object)],
-    ['Action port', observation(target.port)],
-    ['Definition workspace', observation(ref.workspace)],
-    ['Definition ID', observation(ref.object)],
-    ['Definition revision', observation(definition.revision)],
-    ['Parent workspace', parentValue(parentExecution.workspace)],
-    ['Parent execution', parentValue(parentExecution.object)],
-    ['Parent edge', parentValue(parent.edge)],
+  const searchValues = [];
+  const field = (title, value, fallback = 'Unknown') => {
+    if (typeof value === 'string' && value.length > 0) {
+      searchValues.push(value);
+      return [title, value];
+    }
+    return [title, fallback];
+  };
+  const parentFallback = root ? 'Root execution' : 'Unknown';
+  // Display fallbacks never become search evidence. Retain supplied scalar values only.
+  const details = [
+    field('Command ID', execution.command_id),
+    field('Target workspace', node.workspace),
+    field('Target node', node.object),
+    field('Action port', target.port),
+    field('Definition workspace', ref.workspace),
+    field('Definition ID', ref.object),
+    field('Definition revision', definition.revision),
+    field('Parent workspace', parentExecution.workspace, parentFallback),
+    field('Parent execution', parentExecution.object, parentFallback),
+    field('Parent edge', parent.edge, parentFallback),
     ['Parent iteration', root ? 'Root execution'
       : Number.isInteger(parent.iteration) && parent.iteration >= 0 ? String(parent.iteration) : 'Unknown'],
-    ['Execution error code', typeof execution.error_code === 'string' && execution.error_code.length > 0
-      ? execution.error_code : 'No error code recorded'],
+    field('Execution error code', execution.error_code, 'No error code recorded'),
   ];
+  return { details, searchValues };
 }
 
 function snapshot(state) {
@@ -69,9 +77,13 @@ function snapshot(state) {
     const receipt = execution.receipt;
     const disposition = receipt && typeof receipt === 'object' && !Array.isArray(receipt)
       ? receipt.disposition : undefined;
+    const captured = capturedEvidence(execution);
     return {
       id: execution.id,
-      details: capturedDetails(execution),
+      details: captured.details,
+      searchValues: [execution.id, execution.label, execution.status, ...captured.searchValues]
+        .filter(value => typeof value === 'string' && value.length > 0)
+        .map(value => value.toLowerCase()),
       label: typeof execution.label === 'string' ? execution.label : execution.id,
       status, exactStatus: normalizeStatus(status), group: group(status),
       localReceipt: receipt === null ? 'No receipt recorded' : observation(disposition),
@@ -264,7 +276,7 @@ export function mountDashboard({ container, state, now = Date.now }) {
       row.node.hidden = (filter.value !== 'all' && filter.value !== execution.group)
         || (exact.value !== '' && exact.value !== `status:${execution.exactStatus}`)
         || (dispatch.value !== '' && dispatch.value !== `dispatch:${execution.exactDispatch}`)
-        || ![execution.id, execution.label, execution.status].some(value => value.toLowerCase().includes(query));
+        || !execution.searchValues.some(value => value.includes(query));
       if (!row.node.hidden) shown++;
       // Leave already ordered rows in place so refresh does not detach DOM/focus.
       if (row.node !== cursor) body.insertBefore(row.node, cursor);
