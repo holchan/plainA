@@ -76,6 +76,10 @@ export function mountTabs({ container, state, onChange }) {
   reopen.className = 'plaina-tabs-reopen';
   reopen.textContent = 'Reopen closed tab';
   reopen.dataset.action = 'reopen';
+  const closeOthers = document.createElement('button');
+  closeOthers.type = 'button';
+  closeOthers.textContent = 'Close other tabs';
+  closeOthers.dataset.action = 'close-others';
   const reporting = document.createElement('div');
   reporting.setAttribute('role', 'alert');
   reporting.hidden = true;
@@ -86,7 +90,7 @@ export function mountTabs({ container, state, onChange }) {
   retry.textContent = 'Retry tab edit';
   retry.dataset.action = 'retry';
   reporting.append(reportingMessage, retry);
-  root.append(list, reopen, reporting);
+  root.append(list, reopen, closeOthers, reporting);
   const events = new document.defaultView.AbortController();
 
   function focusedControl() {
@@ -127,11 +131,13 @@ export function mountTabs({ container, state, onChange }) {
       list.append(item);
     }
     reopen.disabled = closed.length === 0;
+    closeOthers.disabled = current.tabs.length <= 1;
     if (focus) {
       const target = [...list.querySelectorAll('button')].find(element =>
         element.dataset.id === focus.id && element.dataset.action === focus.action);
       const control = focus.action === 'retry' && unconfirmed ? retry
         : focus.action === 'reopen' && !reopen.disabled ? reopen
+        : focus.action === 'close-others' && !closeOthers.disabled ? closeOthers
         : target || list.querySelector('[aria-selected="true"]') || reopen;
       control.focus();
       control.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -322,6 +328,18 @@ export function mountTabs({ container, state, onChange }) {
     publish({ ...current, tabs, activeId: entry.tab.id }, { action: 'activate', id: entry.tab.id });
   }
 
+  function closeOtherTabs() {
+    cancelGesture();
+    if (current.tabs.length <= 1) return;
+    // Stack the original positions so Reopen visits removed tabs left to right.
+    for (let index = current.tabs.length - 1; index >= 0; index--) {
+      const tab = current.tabs[index];
+      if (tab.id !== current.activeId) closed.push({ tab: structuredClone(tab), index });
+    }
+    const tabs = current.tabs.filter(tab => tab.id === current.activeId);
+    publish({ ...current, tabs }, { action: 'activate', id: current.activeId });
+  }
+
   root.addEventListener('click', event => {
     if (suppressClick && event.detail > 0) {
       suppressClick = false;
@@ -334,6 +352,7 @@ export function mountTabs({ container, state, onChange }) {
     if (button.dataset.action === 'activate') activate(button.dataset.id);
     else if (button.dataset.action === 'close') closeTab(button.dataset.id);
     else if (button === reopen) reopenTab();
+    else if (button === closeOthers) closeOtherTabs();
     else if (button === retry && unconfirmed) {
       cancelGesture();
       report(unconfirmed);
