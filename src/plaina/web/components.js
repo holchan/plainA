@@ -379,36 +379,134 @@ export function createOutputView({ document = globalThis.document, label = 'Outp
   const text = content.appendChild(document.createTextNode(''));
   const notice = node(document, 'p', '');
   notice.setAttribute('role', 'status');
+  const findLabel = node(document, 'label', 'Find in output');
+  const find = node(document, 'input');
+  find.type = 'text';
+  findLabel.append(find);
+  const previous = button(document, 'Previous match');
+  const next = button(document, 'Next match');
+  const matchStatus = node(document, 'p', '');
+  matchStatus.setAttribute('role', 'status');
+  matchStatus.setAttribute('aria-label', 'Find matches');
+  const search = node(document, 'div');
+  search.append(findLabel, previous, next, matchStatus);
   toolbar.append(plain, raw);
-  root.append(toolbar, content, notice);
+  root.append(toolbar, search, content, notice);
+  const events = new (document.defaultView.AbortController)();
+  const listen = (element, name, handler) =>
+    element.addEventListener(name, handler, { signal: events.signal });
   let values = { plain: '', raw: '' };
   let truncated = { plain: false, raw: false };
   let mode = 'plain';
   let disposed = false;
-  function render() {
-    if (text.data !== values[mode]) text.data = values[mode];
+  let matches = [];
+  let current = -1;
+
+  function clearOutputSelection() {
+    const selection = document.getSelection();
+    if (selection?.anchorNode === text || selection?.focusNode === text) selection.removeAllRanges();
+  }
+
+  function renderMatches() {
+    previous.disabled = next.disabled = matches.length === 0;
+    matchStatus.textContent = `${current + 1} / ${matches.length} matches`;
+  }
+
+  function findMatches() {
+    clearOutputSelection();
+    matches = [];
+    const query = find.value;
+    if (query) {
+      // indexOf and DOM Range both use UTF-16 offsets. Advance past the whole
+      // literal to enumerate non-overlapping matches in the retained prefix only.
+      let offset = values[mode].indexOf(query);
+      while (offset !== -1) {
+        matches.push(offset);
+        offset = values[mode].indexOf(query, offset + query.length);
+      }
+    }
+    current = matches.length ? 0 : -1;
+    renderMatches();
+  }
+
+  function selectMatch(step) {
+    if (!matches.length) return;
+    current = (current + step + matches.length) % matches.length;
+    const range = document.createRange();
+    range.setStart(text, matches[current]);
+    range.setEnd(text, matches[current] + find.value.length);
+    const selection = document.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    // Reveal the range itself, from the output scrollport through its ancestors.
+    // Scrolling the whole pre cannot reveal a match when it exceeds the viewport.
+    for (let container = content; container; container = container.parentElement) {
+      const viewport = container === document.scrollingElement;
+      const box = container.getBoundingClientRect();
+      const top = viewport ? 0 : box.top + container.clientTop;
+      const left = viewport ? 0 : box.left + container.clientLeft;
+      const match = range.getBoundingClientRect();
+      const bottom = top + container.clientHeight;
+      const right = left + container.clientWidth;
+      container.scrollBy({
+        // Round outward because browsers can quantize scroll offsets to pixels.
+        top: match.top < top ? Math.floor(match.top - top) : Math.max(0, Math.ceil(match.bottom - bottom)),
+        left: match.left < left ? Math.floor(match.left - left) : Math.max(0, Math.ceil(match.right - right)),
+        behavior: 'instant',
+      });
+      if (viewport) break;
+    }
+    renderMatches();
+  }
+
+  function render(resetMatches = false) {
+    const changed = text.data !== values[mode];
+    if (changed) {
+      clearOutputSelection();
+      text.data = values[mode];
+    }
+    if (changed || resetMatches) findMatches();
     plain.setAttribute('aria-pressed', String(mode === 'plain'));
     raw.setAttribute('aria-pressed', String(mode === 'raw'));
     notice.textContent = truncated[mode] ? `Showing the first ${maxLength} characters. Full output remains at the source.` : '';
   }
-  plain.onclick = () => { mode = 'plain'; render(); };
-  raw.onclick = () => { mode = 'raw'; render(); };
+  for (const [control, name] of [[plain, 'plain'], [raw, 'raw']]) {
+    listen(control, 'click', () => {
+      if (mode === name) return;
+      mode = name;
+      render(true);
+    });
+  }
+  listen(find, 'input', findMatches);
+  listen(find, 'keydown', event => {
+    // A local Find must not implicitly submit an embedding host's form.
+    if (event.key === 'Enter') event.preventDefault();
+  });
+  listen(previous, 'click', () => selectMatch(-1));
+  listen(next, 'click', () => selectMatch(1));
+  renderMatches();
   render();
   return Object.freeze({
     element: root,
     setOutput(value) {
       if (disposed) return;
-      if (!value || typeof value.plain !== 'string' || typeof value.raw !== 'string') {
+      const plainValue = value?.plain;
+      const rawValue = value?.raw;
+      if (typeof plainValue !== 'string' || typeof rawValue !== 'string') {
         throw new TypeError('Output needs plain and raw strings.');
       }
-      values = { plain: value.plain.slice(0, maxLength), raw: value.raw.slice(0, maxLength) };
-      truncated = { plain: value.plain.length > maxLength, raw: value.raw.length > maxLength };
+      values = { plain: plainValue.slice(0, maxLength), raw: rawValue.slice(0, maxLength) };
+      truncated = { plain: plainValue.length > maxLength, raw: rawValue.length > maxLength };
       render();
     },
     destroy() {
       disposed = true;
-      plain.onclick = raw.onclick = null;
+      events.abort();
+      clearOutputSelection();
+      for (const control of [plain, raw, find, previous, next]) control.disabled = true;
       values = { plain: '', raw: '' };
+      matches = [];
+      current = -1;
       root.remove();
     },
   });

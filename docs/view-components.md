@@ -216,6 +216,34 @@ before calling `setOutput`. Limits bound rendered text, not a measured heap or
 latency guarantee. `output.destroy()` removes the view and handlers; later output
 updates have no effect. Styles do not affect elements outside component roots.
 
+Use **Find in output** to locate exact, case-sensitive literal text in the active
+Plain or Raw string. The visible current/total count includes non-overlapping
+matches in source order: `ana` in `banana ana` has matches at UTF-16 offsets 1 and
+7. Markup and regex punctuation are ordinary text; Unicode is neither normalized
+nor case folded. Search covers only the retained prefix, including when the
+truncation explanation is visible. It never fetches full output, reads a producer,
+edits a draft or submits work.
+
+Each mount owns its query and current position; neither is host workspace state.
+A query change selects the first position in the count without moving focus or
+creating an output selection. **Next match** and **Previous match** move from
+that position, wrap at either end, select the complete literal in the stable
+output Text node and scroll it through the output scroller, enclosing scrollports
+and page viewport. Both support pointer and native Tab/Enter activation. Empty or
+unmatched queries show `0 / 0 matches`, disable navigation and create no output
+selection. Enter in Find stays local and cannot implicitly submit an enclosing
+form; other input editing and keyboard behavior remains native.
+
+Switching Plain/Raw keeps the query and recomputes from the first position.
+An update that changes the active retained string also resets the position;
+identical active text, including an update to only the inactive string, preserves
+it. Invalid updates preserve text, query and position. Recomputing clears any
+previous output selection. Match offsets and scans are bounded by the capped
+string, with fixed controls and no DOM element per match. Destroy removes all
+search listeners and disables controls even if the detached DOM is reattached;
+later updates cannot reactivate it. A newly constructed view starts with an empty
+query.
+
 ## Browser checks
 
 Run from this checkout with Node.js 22+ and an installed Chromium browser:
@@ -264,6 +292,11 @@ null-target blur, independent views and pending or unknown receipts; these are n
 native OS IME conformance tests. The suite also checks explicit Play, held options,
 keyboard focus, revision-checked clearing and
 literal output.
+Output Find checks cover exact DOM Selection/Range offsets, hostile literal
+markup, Unicode, non-overlapping matches, native pointer and Tab/Enter navigation,
+short viewports, enclosing scrollports and forms, capped-prefix limits, update
+recovery, independent mounts and inert reattached controls after destruction,
+with unchanged producer operation counts.
 These callbacks do not establish an installed backend's support for draft
 clearing, terminal delivery or recipient admission. Persistence, real recipient
 acceptance, native steering/stop, mobile gestures, IME behavior, assistive
