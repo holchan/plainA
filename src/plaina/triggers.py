@@ -554,6 +554,48 @@ def trigger_claim_definition(code):
     return body
 
 
+def trigger_state_definition(code):
+    """Declare a pure scoped cancellation/resume checkpoint proposal."""
+    body = trigger_definition(code)
+    body["implementation"]["code"]["entrypoint"] = "execute_state"
+    return body
+
+
+def execute_state(context, inputs):
+    """Transform a supplied checkpoint without adopting state or emitting work."""
+    try:
+        if type(inputs) is not dict or inputs.keys() != {"request"}:
+            raise ValueError("invalid state inputs")
+        observation = decode_json(encode_json(inputs["request"]))
+        validate_record("Observation", observation, "invalid_selection")
+        envelope = observation["value"]
+        validate_schema(_TRIGGER_REQUEST_SCHEMA, envelope, "invalid_selection")
+        request = envelope["value"]
+        if request.keys() != {"state", "trigger", "operation"}:
+            raise ValueError("invalid state request fields")
+        state = decode_state(encode_json(request["state"], limits=_STATE_LIMITS))
+        trigger = request["trigger"]
+        if type(trigger) is not dict or trigger.keys() != {"id", "scope"}:
+            raise ValueError("invalid trigger identity")
+        identity = Manual(trigger["id"], trigger["scope"])
+        operation = request["operation"]
+        if type(operation) is not str or operation not in {"cancel", "resume"}:
+            raise ValueError("invalid state operation")
+        proposed = state.cancel(identity) if operation == "cancel" else state.resume(identity)
+        result = decode_json(encode_state(proposed), limits=_STATE_LIMITS)
+        encode_json(result)
+    except SerializationError as error:
+        category = "size_limit" if error.code in {
+            "byte_limit", "depth_limit", "value_limit", "number_limit"} else "invalid_selection"
+        raise ApiError(category, "Trigger state rejected: " + error.code) from None
+    except ApiError as error:
+        category = "size_limit" if error.error["code"] == "size_limit" else "invalid_selection"
+        raise ApiError(category, "Trigger state request is invalid") from None
+    except ValueError:
+        raise ApiError("invalid_selection", "Trigger state request is invalid") from None
+    return {"value": {"kind": "json", "value": result}}
+
+
 def _wire_occurrence(item):
     scheduled = item.scheduled_at
     return {
@@ -654,7 +696,7 @@ def execute_claim(context, inputs):
         observation = decode_json(encode_json(inputs["request"]))
         validate_record("Observation", observation, "invalid_selection")
         envelope = observation["value"]
-        validate_schema(_CLAIM_REQUEST_SCHEMA, envelope, "invalid_selection")
+        validate_schema(_TRIGGER_REQUEST_SCHEMA, envelope, "invalid_selection")
         request = envelope["value"]
         if request.keys() != {"plan", "state", "occurrence_ids"}:
             raise ValueError("invalid claim request fields")
@@ -689,11 +731,12 @@ def execute_claim(context, inputs):
     return {"value": {"kind": "json", "value": result}}
 
 
-_CLAIM_REQUEST_SCHEMA = {
+_TRIGGER_REQUEST_SCHEMA = {
     "type": "object", "required": ["kind", "value"], "additionalProperties": False,
     "properties": {"kind": {"const": "json"}, "value": {"type": "object"}}}
 
 
 __all__ = ["Interval", "Manual", "Occurrence", "Plan", "SelectedEvent", "State",
            "claim", "decode_state", "due", "encode_state", "execute_plan", "interval", "manual",
-           "selected_event", "trigger_definition", "trigger_claim_definition", "execute_claim"]
+           "selected_event", "trigger_definition", "trigger_claim_definition", "execute_claim",
+           "trigger_state_definition", "execute_state"]
