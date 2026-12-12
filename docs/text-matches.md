@@ -27,6 +27,85 @@ references or retained captures, search an index, return excerpts/provenance
 records or calculate a digest. Passage search over explicitly selected captures
 is a separate operation.
 
+## Traverse frequent matches in explicit pages
+
+Use `find_match_page(value, needle, *, offset=0, limit=64)` when the supplied Text
+has more matches than you want in one result. It returns exactly `matches`,
+`offset` and `next_offset`. The offset counts nonoverlapping matches from the
+start of this Text, while each range still uses half-open code-point positions:
+
+```python
+from plaina.text_matches import find_match_page
+
+assert find_match_page("aaaaa", "aa", limit=1) == {
+    "matches": [{"start": 0, "end": 2}], "offset": 0, "next_offset": 1}
+assert find_match_page("aaaaa", "aa", offset=1, limit=1) == {
+    "matches": [{"start": 2, "end": 4}], "offset": 1, "next_offset": None}
+assert find_match_page("aaaaa", "aa", offset=2, limit=1) == {
+    "matches": [], "offset": 2, "next_offset": None}
+
+text = "x" * 1025
+first = find_match_page(text, "x", limit=1024)
+assert len(first["matches"]) == 1024 and first["next_offset"] == 1024
+assert find_match_page(text, "x", offset=first["next_offset"], limit=1024) == {
+    "matches": [{"start": 1024, "end": 1025}], "offset": 1024, "next_offset": None}
+```
+
+`offset` must be a built-in integer from 0 through 65,536; `limit` must be a
+built-in integer from 1 through 1,024. Booleans and subclasses are rejected.
+Both Text operands follow the same strict Unicode and literal matching rules
+as `find_matches`. All operands and selectors are validated even for an empty
+Text or an offset beyond the final match. The complete combined request
+`{"input":value,"needle":needle,"offset":offset,"limit":limit}` is validated
+and detached through public serialization with
+`Limits(max_bytes=65536, max_depth=16, max_values=16384)` before searching.
+The complete tagged page `{"kind":"json","value":page}` is validated and
+detached with the same limits. Runtime's cumulative limits still apply.
+
+Paging skips earlier matches without retaining their ranges and stops after
+one lookahead match establishes `next_offset`. It never collects all later
+matches. Following `next_offset` is an explicit caller action. A null value
+means this search has no later matches; an offset beyond the end gives an empty
+page and null continuation. An input edit defines a fresh search: an offset is
+an ordinal in the current Text, not a durable snapshot cursor.
+
+This differs from `find_matches`, which continues to refuse the entire result
+when actual matches exceed `max_matches`. Both functions operate on supplied
+Text, independently of captured-passage search over selected File captures.
+Paging uses the same fixed, payload-free `invalid_command`, `invalid_utf8` and
+`size_limit` errors described below, with no partial page on refusal.
+
+`match_page_definition(code)` declares detached retained Code with entrypoint
+`execute_page`. It performs no source reads, registration or execution. The
+ordinary pure leaf has empty object state, no defaults, `effects: []`, required
+single Text inputs `input` and `needle`, required single generic tagged-JSON
+inputs `offset` and `limit`, a generic tagged-JSON output `value`, and one null
+`run` action. Python helper defaults do not supply missing node inputs.
+`execute_page(context, inputs)` consumes resolved Observations; Runtime owns
+their provenance and retention. Selector envelopes are generic JSON, so a
+well-tagged but semantically invalid selector can produce a retained failed Run.
+
+Compose Text outputs into the page's `input` and `needle`, and give the page
+settings `{"offset":{"kind":"json","value":1},"limit":{"kind":"json","value":1}}`.
+For the Text `"A\U0001f9ed beta\r\nbeta"` and needle `"beta"`, the page is
+`{"matches":[{"start":9,"end":13}],"offset":1,"next_offset":null}`.
+Connect page `value` to existing Select with path
+`{"kind":"json","value":["matches",0,"start"]}`, then Select to Encode JSON:
+the previews are tagged integer `9` and tagged text `"9"`.
+Use Select path `["next_offset"]` to inspect continuation; explicitly choose
+the next offset and Run again to retain another page.
+
+Retain the actual installed source and publish this factory through
+`definition.put` as described for Matches below. Preview, wiring and Text edits
+create zero executions. Submit `execution.submit` to the page's `run` action
+using a fresh command ID to retain its exact page, consumed Text observations,
+source/code identity and topology. Inspect execution status before claiming
+success. Missing inputs and wrong envelope tags fail before admission; semantic
+selector errors, an empty needle or an oversized combined request can fail after
+admission with null outputs. Correct the producer or selector and use a fresh
+command ID. Original success/failure evidence survives edits and reopen; exact
+accepted command replay evaluates no leaves and preserves its original result.
+
 ## Bounds and failures
 
 Before searching, the operation validates both raw texts and the complete compact
@@ -136,3 +215,5 @@ See [Runtime](runtime.md), [Files](files.md) and [serialization](serialization.m
 it tests real FileStore publication, SQLite rows, file effects and close/reopen,
 and builds an additional wheel in a task-owned temporary directory to compare
 installed bytes independently.
+`tests/test_text_match_pages.py` uses the same installed-wheel requirement and
+exercises page traversal, real retained inputs, edits, failures and reopen.
