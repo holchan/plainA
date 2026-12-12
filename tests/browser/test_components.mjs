@@ -282,8 +282,13 @@ beforeEach(async () => {
       }, actions, ...settings,
     });
     window.view = makeView();
+    window.makeOutput = settings => createOutputView(settings);
     window.output = createOutputView({maxLength: 100});
     document.querySelector('main').append(view.element, output.element);
+    window.outputPre = output.element.querySelector('pre');
+    window.outputText = outputPre.firstChild;
+    window.findNode = output.element.querySelector('input');
+    window.findStatus = output.element.querySelector('[aria-label="Find matches"]');
     window.editorNode = view.element.querySelector('textarea');
     window.previewNode = view.element.querySelector('pre');
     window.playNode = view.element.querySelector('button');
@@ -305,6 +310,45 @@ async function click(selector) {
   const point = await position(selector);
   await cdp.call('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
   await cdp.call('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
+}
+
+async function clickOutputButton(label) {
+  const point = await cdp.evaluate(`(() => {
+    const control = [...output.element.querySelectorAll('button')].find(item => item.textContent === ${JSON.stringify(label)});
+    const box = control.getBoundingClientRect();
+    return {x:box.x + box.width / 2, y:box.y + box.height / 2};
+  })()`);
+  await cdp.call('Input.dispatchMouseEvent', {type:'mousePressed', ...point, button:'left', clickCount:1});
+  await cdp.call('Input.dispatchMouseEvent', {type:'mouseReleased', ...point, button:'left', clickCount:1});
+}
+
+async function findOutput(query) {
+  await click('.plaina-output-view input');
+  await key('a', process.platform === 'darwin' ? 4 : 2);
+  if (query) await cdp.call('Input.insertText', {text:query});
+  else await key('Backspace');
+}
+
+async function assertOutputRange(start, end, literal) {
+  assert.deepEqual(await cdp.evaluate(`(() => {
+    const selection = document.getSelection();
+    const range = selection.getRangeAt(0);
+    return [selection.rangeCount, range.startContainer === outputText, range.endContainer === outputText,
+      range.startOffset, range.endOffset, selection.toString(),
+      outputPre === output.element.querySelector('pre'), outputText === outputPre.firstChild];
+  })()`), [1, true, true, start, end, literal, true, true]);
+}
+
+async function assertNoOutputSelection() {
+  assert.equal(await cdp.evaluate(`(() => {
+    const selection = document.getSelection();
+    return selection.rangeCount > 0 && !selection.isCollapsed
+      && (selection.anchorNode === outputText || selection.focusNode === outputText);
+  })()`), false);
+}
+
+async function assertNoProducerOperations() {
+  assert.deepEqual(await cdp.evaluate('[host.edits.length, host.clears.length, host.calls.length]'), [0, 0, 0]);
 }
 
 async function key(key, modifiers = 0) {
@@ -870,6 +914,277 @@ test('external changes require review before Play and do not replace DOM or stea
   assert.equal(await cdp.evaluate('host.calls[0].draft.text'), 'Changed again before sending');
 });
 
+test('output find navigates exact Plain and Raw ranges with pointer and native Tab/Enter', async () => {
+  await cdp.evaluate(`output.setOutput({plain:'alpha 🧭 alpha', raw:'{"alpha":"alpha"}'});`);
+  assert.equal(await cdp.evaluate('findNode.labels[0].textContent'), 'Find in output');
+  await findOutput('alpha');
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '1 / 2 matches');
+  await assertNoOutputSelection();
+  await key('Tab');
+  assert.equal(await cdp.evaluate('document.activeElement.textContent'), 'Previous match');
+  await key('Enter');
+  await assertOutputRange(9, 14, 'alpha');
+  await key('Tab');
+  assert.equal(await cdp.evaluate('document.activeElement.textContent'), 'Next match');
+  await key('Enter');
+  await assertOutputRange(0, 5, 'alpha');
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '1 / 2 matches');
+  await clickOutputButton('Next match');
+  await assertOutputRange(9, 14, 'alpha');
+  await clickOutputButton('Previous match');
+  await assertOutputRange(0, 5, 'alpha');
+  await clickOutputButton('Raw');
+  assert.deepEqual(await cdp.evaluate('[findNode.value, findStatus.textContent, outputPre.textContent]'),
+    ['alpha', '1 / 2 matches', '{"alpha":"alpha"}']);
+  await assertNoOutputSelection();
+  await clickOutputButton('Next match');
+  await assertOutputRange(10, 15, 'alpha');
+  await clickOutputButton('Next match');
+  await assertOutputRange(2, 7, 'alpha');
+  await clickOutputButton('Plain');
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '1 / 2 matches');
+  await assertNoProducerOperations();
+});
+
+test('output find is literal, case sensitive and uses UTF-16 offsets without normalization or overlap', async () => {
+  await cdp.evaluate(`output.setOutput({plain:'banana ana', raw:''});`);
+  await findOutput('ana');
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '1 / 2 matches');
+  await clickOutputButton('Next match');
+  await assertOutputRange(7, 10, 'ana');
+  await clickOutputButton('Next match');
+  await assertOutputRange(1, 4, 'ana');
+  await cdp.evaluate(`output.setOutput({plain:'🧭 e\u0301 é 🧭 e\u0301', raw:''});`);
+  await findOutput('e\u0301');
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '1 / 2 matches');
+  await clickOutputButton('Next match');
+  await assertOutputRange(11, 13, 'e\u0301');
+  await clickOutputButton('Next match');
+  await assertOutputRange(3, 5, 'e\u0301');
+  await findOutput('🧭');
+  await clickOutputButton('Next match');
+  await assertOutputRange(8, 10, '🧭');
+  await clickOutputButton('Next match');
+  await assertOutputRange(0, 2, '🧭');
+  await findOutput('é');
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '1 / 1 matches');
+  await clickOutputButton('Next match');
+  await assertOutputRange(6, 7, 'é');
+  const hostile = '<img src=x onerror="window.executed=true">.*[x]<script>bad()</script>';
+  await cdp.evaluate(`output.setOutput({plain:${JSON.stringify(hostile)}, raw:''});`);
+  await findOutput('<img src=x onerror="window.executed=true">');
+  await clickOutputButton('Next match');
+  await assertOutputRange(0, 42, '<img src=x onerror="window.executed=true">');
+  await findOutput('.*[x]');
+  await clickOutputButton('Next match');
+  await assertOutputRange(42, 47, '.*[x]');
+  assert.deepEqual(await cdp.evaluate('[outputPre.childNodes.length, document.querySelectorAll("img,script").length, Boolean(window.executed)]'),
+    [1, 0, false]);
+  await findOutput('.*[X]');
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '0 / 0 matches');
+  await assertNoProducerOperations();
+});
+
+test('empty and missing output queries disable navigation and leave the search entry editable', async () => {
+  await cdp.evaluate(`output.setOutput({plain:'alpha alpha', raw:''});`);
+  for (const query of ['', 'ALPHA', '[', 'alpha alpha alpha']) {
+    await findOutput(query);
+    assert.deepEqual(await cdp.evaluate(`[findNode.value, findStatus.textContent,
+      [...output.element.querySelectorAll('button')].filter(item => item.textContent.endsWith('match')).map(item => item.disabled)]`),
+    [query, '0 / 0 matches', [true, true]]);
+    await clickOutputButton('Next match');
+    await clickOutputButton('Previous match');
+    await assertNoOutputSelection();
+  }
+  await findOutput('alpha');
+  await clickOutputButton('Next match');
+  await assertOutputRange(6, 11, 'alpha');
+  await findOutput('');
+  await assertNoOutputSelection();
+  await key('Enter');
+  assert.equal(await cdp.evaluate('document.activeElement === findNode'), true);
+  await cdp.call('Input.insertText', {text:'alpha'});
+  assert.deepEqual(await cdp.evaluate('[findNode.value, findStatus.textContent]'), ['alpha', '1 / 2 matches']);
+  await assertNoProducerOperations();
+});
+
+test('output updates preserve or reset local position at the active retained text boundary', async () => {
+  await cdp.evaluate(`output.setOutput({plain:'a a a', raw:'a a'});`);
+  await findOutput('a');
+  await clickOutputButton('Next match');
+  await assertOutputRange(2, 3, 'a');
+  await cdp.evaluate(`output.setOutput({plain:'a a a', raw:'a a a a'});`);
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '2 / 3 matches');
+  await assertOutputRange(2, 3, 'a');
+  await clickOutputButton('Plain');
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '2 / 3 matches');
+  await assert.rejects(cdp.evaluate(`output.setOutput({plain:'replace', raw:null})`), /plain and raw strings/);
+  assert.deepEqual(await cdp.evaluate('[outputPre.textContent, findNode.value, findStatus.textContent]'), ['a a a', 'a', '2 / 3 matches']);
+  await assertOutputRange(2, 3, 'a');
+  await cdp.evaluate(`output.setOutput({plain:'a changed a', raw:'a a a a'});`);
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '1 / 3 matches');
+  await assertNoOutputSelection();
+  await clickOutputButton('Raw');
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '1 / 4 matches');
+  await clickOutputButton('Next match');
+  await assertOutputRange(2, 3, 'a');
+  await cdp.evaluate(`output.setOutput({plain:'inactive', raw:'a a a a'});`);
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '2 / 4 matches');
+  await assertOutputRange(2, 3, 'a');
+  await cdp.evaluate(`output.setOutput({plain:'inactive', raw:'a a'});`);
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '1 / 2 matches');
+  await clickOutputButton('Next match');
+  await assertOutputRange(2, 3, 'a');
+  await cdp.evaluate(`output.setOutput({plain:'a a', raw:'a a'});`);
+  await clickOutputButton('Plain');
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '1 / 2 matches', 'Even identical mode text recomputes on a mode change.');
+  await assertNoProducerOperations();
+});
+
+test('find scans only the capped prefix, keeps fixed DOM and scrolls the selected match into view', async () => {
+  await cdp.evaluate(`output.setOutput({plain:'a'.repeat(100) + 'beyond', raw:'x'.repeat(98) + 'edge'});`);
+  await findOutput('beyond');
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '0 / 0 matches');
+  await clickOutputButton('Raw');
+  await findOutput('edge');
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '0 / 0 matches', 'A partial match cut by the cap is absent.');
+  await findOutput('ed');
+  await clickOutputButton('Next match');
+  await assertOutputRange(98, 100, 'ed');
+  assert.deepEqual(await cdp.evaluate(`(() => {
+    const notice = output.element.querySelector(':scope > [role="status"]');
+    return [notice.textContent.includes('first 100 characters'), notice.getBoundingClientRect().height > 0,
+      findStatus.getBoundingClientRect().height > 0];
+  })()`), [true, true, true]);
+  await clickOutputButton('Plain');
+  await findOutput('a');
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '1 / 100 matches');
+  assert.deepEqual(await cdp.evaluate(`(() => {
+    const size = output.element.querySelectorAll('*').length;
+    for (let i = 0; i < 200; i++) output.setOutput({plain:'a'.repeat(i + 1), raw:''});
+    return [output.element.querySelectorAll('*').length === size, outputPre.childNodes.length,
+      outputPre.firstChild === outputText, outputPre.textContent.length];
+  })()`), [true, 1, true, 100]);
+  // Make the real output scroll, then verify both ends are visible after wrapping.
+  await cdp.evaluate(`outputPre.style.maxHeight = '40px'; output.setOutput({plain:'a\\n'.repeat(49), raw:''});`);
+  await clickOutputButton('Previous match');
+  await assertOutputRange(96, 97, 'a');
+  assert.equal(await cdp.evaluate(`(() => {
+    const box = outputPre.getBoundingClientRect();
+    const match = document.getSelection().getRangeAt(0).getBoundingClientRect();
+    return outputPre.scrollTop > 0 && match.top >= box.top && match.bottom <= box.bottom
+      && match.top >= 0 && match.bottom <= innerHeight;
+  })()`), true);
+  await clickOutputButton('Next match');
+  await assertOutputRange(0, 1, 'a');
+  assert.equal(await cdp.evaluate('outputPre.scrollTop'), 0);
+  await assertNoProducerOperations();
+});
+
+test('output find reveals the selected range through a short viewport and a clipping ancestor', async () => {
+  await cdp.call('Emulation.setDeviceMetricsOverride', {width:600, height:240, deviceScaleFactor:1, mobile:false});
+  try {
+    await cdp.evaluate(`view.destroy(); output.setOutput({plain:'a\\n'.repeat(49), raw:''});`);
+    await findOutput('a');
+    await key('Tab');
+    assert.equal(await cdp.evaluate('document.activeElement.textContent'), 'Previous match');
+    await key('Enter');
+    await assertOutputRange(96, 97, 'a');
+    const viewportBounds = await cdp.evaluate(`(() => {
+      const match = document.getSelection().getRangeAt(0).getBoundingClientRect();
+      const box = outputPre.getBoundingClientRect();
+      return {top:match.top, bottom:match.bottom, preTop:box.top, preBottom:box.bottom, height:innerHeight};
+    })()`);
+    assert.ok(viewportBounds.top >= 0 && viewportBounds.bottom <= viewportBounds.height
+      && viewportBounds.top >= viewportBounds.preTop && viewportBounds.bottom <= viewportBounds.preBottom,
+    `The range must be visible even when the output region is taller than the viewport: ${JSON.stringify(viewportBounds)}`);
+
+    await cdp.evaluate(`window.scrollTo(0, 0);
+      const main = document.querySelector('main');
+      main.style.height = '180px'; main.style.overflow = 'auto'; main.style.border = '3px solid';
+      main.scrollTop = 0;`);
+    await findOutput('a');
+    await key('Tab');
+    await key('Enter');
+    await assertOutputRange(96, 97, 'a');
+    assert.equal(await cdp.evaluate(`(() => {
+      const main = document.querySelector('main');
+      const box = main.getBoundingClientRect();
+      const top = box.top + main.clientTop;
+      const match = document.getSelection().getRangeAt(0).getBoundingClientRect();
+      return main.scrollTop > 0 && match.top >= top && match.bottom <= top + main.clientHeight
+        && match.top >= 0 && match.bottom <= innerHeight;
+    })()`), true, 'The range must also pass through the enclosing scrollport.');
+    await key('Tab');
+    assert.equal(await cdp.evaluate('document.activeElement.textContent'), 'Next match');
+    await key('Enter');
+    await assertOutputRange(0, 1, 'a');
+    await assertNoProducerOperations();
+  } finally {
+    await cdp.call('Emulation.setDeviceMetricsOverride', {width:1000, height:1000, deviceScaleFactor:1, mobile:false});
+  }
+});
+
+test('Enter in output Find stays local inside a form and leaves native editing and match buttons usable', async () => {
+  await cdp.evaluate(`window.formSubmits = 0;
+    const form = document.createElement('form');
+    form.addEventListener('submit', event => {event.preventDefault(); formSubmits++;});
+    const submit = document.createElement('button');
+    submit.textContent = 'Host submit'; submit.id = 'host-submit'; submit.type = 'submit';
+    document.querySelector('main').append(form); form.append(output.element, submit);
+    output.setOutput({plain:'alpha alpha', raw:''});`);
+  await findOutput('alpha');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate('[formSubmits, document.activeElement === findNode, findNode.value, findStatus.textContent]'),
+    [0, true, 'alpha', '1 / 2 matches']);
+  await assertNoOutputSelection();
+  await cdp.call('Input.insertText', {text:'x'});
+  assert.equal(await cdp.evaluate('findStatus.textContent'), '0 / 0 matches');
+  await key('Backspace');
+  await key('Tab');
+  await key('Enter');
+  await assertOutputRange(6, 11, 'alpha');
+  assert.equal(await cdp.evaluate('formSubmits'), 0);
+  await assertNoProducerOperations();
+  await click('#host-submit');
+  assert.equal(await cdp.evaluate('formSubmits'), 1, 'The enclosing form still supports explicit native submission.');
+  await assertNoProducerOperations();
+});
+
+test('output mounts own independent queries and positions and remain inert after destroy and reattachment', async () => {
+  await cdp.evaluate(`output.setOutput({plain:'a b a b', raw:'raw'});
+    window.otherOutput = makeOutput(); otherOutput.element.id = 'other-output';
+    otherOutput.setOutput({plain:'a b a b', raw:'raw'});
+    document.querySelector('main').append(otherOutput.element);`);
+  await findOutput('a');
+  await clickOutputButton('Next match');
+  await assertOutputRange(4, 5, 'a');
+  await click('#other-output input');
+  await cdp.call('Input.insertText', {text:'b'});
+  assert.deepEqual(await cdp.evaluate(`[findNode.value, findStatus.textContent,
+    otherOutput.element.querySelector('input').value,
+    otherOutput.element.querySelector('[aria-label="Find matches"]').textContent]`),
+    ['a', '2 / 2 matches', 'b', '1 / 2 matches']);
+  await cdp.evaluate(`window.retainedOutput = output.element; output.destroy();
+    document.querySelector('main').append(retainedOutput); window.disposedDOM = retainedOutput.innerHTML;
+    output.setOutput({plain:'replacement', raw:'replacement'}); output.setOutput(null);
+    for (const control of retainedOutput.querySelectorAll('button')) control.click();
+    findNode.dispatchEvent(new Event('input', {bubbles:true}));
+    window.disposedKey = new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true});
+    findNode.dispatchEvent(disposedKey);`);
+  assert.deepEqual(await cdp.evaluate(`[retainedOutput.innerHTML === disposedDOM, outputPre.textContent,
+    findNode.value, findStatus.textContent, outputText === outputPre.firstChild,
+    [...retainedOutput.querySelectorAll('button,input')].every(item => item.disabled), disposedKey.defaultPrevented]`),
+    [true, 'a b a b', 'a', '2 / 2 matches', true, true, false]);
+  await assertNoOutputSelection();
+  await cdp.evaluate('output.destroy()');
+  await click('#other-output input');
+  await key('a', process.platform === 'darwin' ? 4 : 2);
+  await cdp.call('Input.insertText', {text:'a'});
+  assert.equal(await cdp.evaluate(`otherOutput.element.querySelector('[aria-label="Find matches"]').textContent`), '1 / 2 matches');
+  await assertNoProducerOperations();
+});
+
 test('plain/raw output and preview treat hostile markup literally, bound retained output and preserve stable elements', async () => {
   const hostile = '<img src=x onerror="window.executed=true">\n<script>window.executed=true</script>';
   await replaceDraft(hostile);
@@ -878,14 +1193,14 @@ test('plain/raw output and preview treat hostile markup literally, bound retaine
   assert.deepEqual(await cdp.evaluate(`[previewNode.textContent, outputPre.textContent, document.querySelectorAll('img,script').length, Boolean(window.executed), host.calls.length]`), [
     hostile, hostile, 0, false, 0,
   ]);
-  await click('.plaina-output-view button:last-child');
+  await clickOutputButton('Raw');
   assert.equal(await cdp.evaluate('outputPre.textContent'), '{"status":"partial"}');
   await cdp.evaluate(`output.setOutput({plain:'Done', raw:'x'.repeat(1000)});`);
   assert.deepEqual(await cdp.evaluate(`[outputPre === output.element.querySelector('pre'), outputPre.textContent.length,
-    output.element.querySelector('[role="status"]').textContent.includes('first 100 characters')]`), [true, 100, true]);
+    output.element.querySelector(':scope > [role="status"]').textContent.includes('first 100 characters')]`), [true, 100, true]);
   await assert.rejects(cdp.evaluate(`output.setOutput({plain:'invalid', raw:{}})`), /plain and raw strings/);
   assert.equal(await cdp.evaluate('outputPre.textContent.length'), 100, 'Invalid update does not destroy previous output.');
-  await click('.plaina-output-view button:first-child');
+  await clickOutputButton('Plain');
   assert.equal(await cdp.evaluate('outputPre.textContent'), 'Done');
   assert.deepEqual(await cdp.evaluate(`(() => {
     const count = output.element.querySelectorAll('*').length;
