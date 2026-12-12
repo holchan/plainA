@@ -27,8 +27,9 @@ explicit trigger and rechecks current inputs at its own consequence boundary.
 
 ## API and state ownership
 
-`poll(paths, previous=(), *, max_paths=64, max_bytes=1_048_576)` returns a frozen
-`PollResult` with `observations` and `state` tuples. Paths accept text strings or
+`poll(paths, previous=(), *, max_paths=64, max_bytes=1_048_576,
+max_total_bytes=None)` returns a frozen `PollResult` with `observations` and
+`state` tuples. Paths accept text strings or
 text `os.PathLike` objects in an iterable. A bare string/path, byte paths, empty
 paths, embedded NULs and paths longer than 4096 characters are refused. Paths
 become absolute, lexically normalized names, with platform case normalization.
@@ -74,24 +75,39 @@ deduplication of consumer effects and durable baseline storage belong to callers
 | Error | Recovery |
 | --- | --- |
 | `uncertain` | The file changed, disappeared or was replaced during observation. Poll again explicitly; no partial digest became current. |
-| `size_limit` | The file exceeded the byte bound before or during reading. Select a smaller source or explicitly raise the bound. |
+| `size_limit` | The file exceeded its per-file byte bound before or during reading. Select a smaller source or explicitly raise the bound. |
+| `total_size_limit` | This poll exhausted its aggregate read budget before confirming this file. Keep its prior baseline, or omit a new one, then explicitly poll again with a larger budget. |
 | `not_regular` | Select a regular file rather than a directory or device. |
 | `unreadable` | An OS read/stat/open error occurred. Check the selected name, access and storage, then poll again explicitly. |
 
 `max_paths` accepts integers within 1..256, and `max_bytes` accepts integers within
-0..16,777,216; booleans are refused. The byte bound is **per file**. Each of the
+0..16,777,216; booleans are refused. `max_bytes` bounds each file. The optional
+`max_total_bytes` accepts `None` or an integer within 0..4,294,967,552; booleans
+are refused. `None` preserves the per-file-only behavior. A supplied aggregate
+budget counts bytes actually returned by `os.read` across the whole poll, including
+bytes consumed by a read that later proves uncertain or exceeds the per-file bound.
+Every read request is capped by the remaining aggregate allowance. If the budget
+ends before a file is confirmed, that observation reports `total_size_limit` and
+does not publish a partial digest. Later selected files are still observed in
+caller order; empty files can be confirmed from stable identity and size metadata
+without consuming bytes. The budget is fresh for each explicit call. Each of the
 selection and previous-state iterables is consumed at most `max_paths + 1` times,
 so infinite inputs are refused without unbounded consumption. Empty selections
 are valid. There is no recursive traversal or glob expansion.
 
 Every successful file is hashed on every poll, detecting same-length edits even
-if its modification timestamp is restored between polls. Reads use chunks of at
-most 65,536 bytes and consume at most `max_bytes + 1` bytes per selected file;
-the extra byte detects growth. Before/after handle metadata and final path
-identity/size/time checks reject detected changes. Open descriptors close even
-on failed reads. Total file bytes read are bounded by
-`max_paths * (max_bytes + 1)` per poll, with O(max_paths) result storage and bounded
-chunk memory. Results contain digests, not retained source bytes.
+if its modification timestamp is restored between polls. Without an aggregate
+budget, reads use chunks of at most 65,536 bytes and consume at most
+`max_bytes + 1` bytes per selected file; the extra byte detects growth. With an
+aggregate budget, no read exceeds its remaining allowance. If a stable file ends
+exactly at that boundary, final handle and path metadata plus the used-size check
+can confirm it without another read. If identity or size changes during a read,
+the observation remains uncertain and retains its prior baseline. Before/after
+handle metadata and final path identity/size/time checks reject detected changes.
+Open descriptors close even on failed reads. With no aggregate budget, total file
+bytes read are bounded by `max_paths * (max_bytes + 1)` per poll; with one, they
+are additionally bounded by `max_total_bytes`. Result storage is O(max_paths),
+with bounded chunk memory. Results contain digests, not retained source bytes.
 
 Polling is sequential and synchronous. OS calls, especially on remote filesystems,
 have no enforced wall-clock timeout. Nonblocking open is requested where available,
@@ -110,6 +126,9 @@ supply its capture reference, SHA-256 and host artifact identity in the ordinary
 Code record. The helper returns a detached definition and sets its entrypoint to
 `execute`. Runtime validates and retains the source; the captured module runs
 its own `poll`, without delegating to a separately installed observer revision.
+The default definition keeps its existing input ports. Pass
+`include_max_total_bytes=True` to add a required `max_total_bytes` JSON input for
+compositions that explicitly choose the aggregate bound.
 See [runtime](runtime.md) for source and artifact admission.
 
 The node declares empty instance state and defaults, `behavior="explicit"`,
@@ -122,6 +141,7 @@ All value ports use the generic envelope `{"kind": "json", "value": payload}`.
 | `previous` | Array of complete `{"path": normalized_absolute_path, "revision": digest_or_null}` records; use `[]` deliberately for a first observation. |
 | `max_paths` | Integer within 1..256, bounding both selection and baseline counts. |
 | `max_bytes` | Integer within 0..16,777,216, bounding each file's raw bytes. |
+| `max_total_bytes` | In the extended factory variant only: integer within 0..4,294,967,552, bounding all raw bytes consumed by one poll. |
 
 Supply every input through ordinary resolved value bindings, instance settings
 or submitted inputs. There are no implicit input defaults. In particular,
@@ -165,12 +185,13 @@ if artifact is None:
 body = file_watch.file_watch_definition({
     "source": capture, "sha256": sha256(source).hexdigest(),
     "artifact_sha256": artifact, "entrypoint": "execute",
-})
+}, include_max_total_bytes=True)
 definition = accepted("definition.put", body=body)["definition"]
 pinned = {"ref": definition, "revision": runtime.inspect(definition)["revision"]}
 settings = {name: {"kind": "json", "value": value} for name, value in {
     "paths": [str(Path("inputs/notes.txt").absolute())],
     "previous": [], "max_paths": 16, "max_bytes": 1_048_576,
+    "max_total_bytes": 4_194_304,
 }.items()}
 node = accepted("graph.edit", composition=owner,
     expected_revision=runtime.inspect(owner)["body"]["graph_revision"], edits=[{
