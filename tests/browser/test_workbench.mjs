@@ -80,6 +80,11 @@ async function until(check, message) {
   throw new Error(message);
 }
 
+function hasExited(child) {
+  // Node reports signal termination separately and leaves exitCode null.
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
 async function executable() {
   if (process.env.PLAINA_BROWSER) {
     await access(process.env.PLAINA_BROWSER);
@@ -214,16 +219,81 @@ before(async () => {
 });
 
 after(async () => {
+  let shutdownError;
   try {
-    if(cdp) await cdp.call('Browser.close').catch(error=>{if(!/connection closed/i.test(error.message))throw error;});
-    else if(browser && browser.exitCode===null)browser.kill();
-    if(browser) {await until(()=>browser.exitCode!==null,'Browser did not exit'); await browserExited;}
-  } finally {
-    if(server)await new Promise(resolve=>server.close(resolve));
-    if(profile)await rm(profile,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+    if (cdp) {
+      // Closing the browser may close the socket before its acknowledgement.
+      await cdp.call('Browser.close').catch(error => {
+        if (!/connection closed/i.test(error.message)) throw error;
+      });
+    } else if (browser && !hasExited(browser)) {
+      browser.kill();
+    }
+    if (browser?.pid) {
+      await until(() => hasExited(browser), 'Headless browser did not exit.');
+      await browserExited;
+    }
+  } catch (error) {
+    shutdownError = error;
   }
+  try {
+    try {
+      // Even failed graceful shutdown must release this owned child before its
+      // private profile is removed. Never target a process name or another PID.
+      if (browser?.pid) {
+        if (!hasExited(browser)) {
+          browser.kill('SIGKILL');
+          await until(() => hasExited(browser), 'Owned headless browser did not stop.');
+        }
+        await browserExited;
+      }
+    } finally {
+      if (server) await new Promise(resolve => server.close(resolve));
+    }
+    if (profile) await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (error) {
+    if (shutdownError) {
+      throw new AggregateError([shutdownError, error], 'Browser shutdown and owned cleanup failed.');
+    }
+    throw error;
+  }
+  if (shutdownError) throw shutdownError;
   assert.deepEqual(browserErrors,[],'No uncaught browser exceptions');
 });
+
+for (const termination of ['normal', 'signal']) {
+  test(`shutdown recognizes a real child exiting by ${termination}`, async t => {
+    const child = spawn(process.execPath, ['-e',
+      "process.stdin.resume(); process.stdin.on('end', () => process.exit(0));"], {
+      windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    const exited = once(child, 'exit');
+    try {
+      await once(child, 'spawn');
+      assert.equal(hasExited(child), false, 'A live child must not satisfy shutdown');
+      if (termination === 'signal') {
+        assert.equal(child.kill('SIGTERM'), true);
+      } else {
+        child.stdin.end();
+      }
+      await until(() => hasExited(child), 'Owned Node child did not exit.');
+      await exited;
+      assert.equal(child.exitCode, termination === 'normal' ? 0 : null);
+      assert.equal(child.signalCode, termination === 'signal' ? 'SIGTERM' : null);
+      assert.equal(child.exitCode !== null, termination === 'normal',
+        'The old exitCode-only condition rejects a real signal exit');
+      assert.equal(hasExited(child), true, 'Both observed exit forms satisfy shutdown');
+      t.diagnostic(`Observed exit: exitCode=${child.exitCode}, signalCode=${child.signalCode}`);
+    } finally {
+      if (!hasExited(child)) {
+        child.kill('SIGKILL');
+        await until(() => hasExited(child), 'Owned Node child did not stop.');
+      }
+      await exited;
+    }
+  });
+}
+
 
 async function navigate(path) {
   await cdp.call('Page.navigate',{url:origin+path});
