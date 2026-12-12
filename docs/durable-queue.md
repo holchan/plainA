@@ -115,6 +115,90 @@ an empty successful observation. Resolve the storage problem and explicitly
 retry the read. Successful, missing and failed reads publish no queue or external
 effect changes and grant no retry authority.
 
+## Browse retained work by stored state
+
+`query(*, state=None, offset=0, limit=50)` returns a frozen
+`QueuePage(revision, items, total, offset, limit)`:
+
+| Field | Meaning |
+| --- | --- |
+| `revision` | Queue revision shared by this page's count and items |
+| `items` | Tuple of complete detached item dictionaries, matching snapshot entries |
+| `total` | Number of all retained items matching the state, before pagination |
+| `offset` | Requested number of matching items to skip |
+| `limit` | Requested maximum number of returned items |
+
+`state=None` selects all stored states. Otherwise supply exactly one built-in
+string: `queued`, `leased`, `completed`, `failed`, `unknown` or `cancelled`.
+State equality is applied before pagination; rows always follow ascending
+insertion sequence, independent of priority or claim order. For stored items
+`a` queued, `b` failed, `c` unknown and `d` queued, a queued page with `limit=1`
+returns `a`; `offset=1` returns `d`. Retry-queued work may retain earlier attempts.
+
+Offsets must be built-in nonnegative integers; limits must be built-in integers
+from 1 through 100. Booleans and subclasses are refused. Invalid selectors raise
+the fixed, payload-free `QueueError("invalid_selection")` before transaction
+access. A valid state with no matches returns `total=0` and `items=()`; an offset
+at or beyond the matching total returns an empty tuple, including arbitrarily
+large valid Python integer offsets.
+
+Each call reads revision, matching count and selected rows in one existing read
+transaction. Only returned work and attempt envelopes are decoded; counting can
+still scan stored metadata. Browsing samples no clock, executes no callback,
+changes no state and grants no retry permission or external completion claim.
+Expired stored leases remain `leased`. Nested payloads, attempts and reconciliation
+evidence are mutable local copies; editing them cannot change storage or old pages.
+Native contention/storage failures raise `busy`/`storage_error` with their causes,
+and closed handles raise `closed`. Resolve the fault or explicitly reopen before
+reading again; these failures are never presented as successful empty pages.
+
+Offset pages are live observations, not a retained historical traversal. A later
+page can observe another revision, changing membership, total and positions. If
+the host needs one consistent revision, compare **every** page and discard/restart
+the traversal when it changes:
+
+```python
+first = page = queue.query(state="failed", limit=20)
+while True:
+    for item in page.items:
+        print(item["id"], item["attempts"])
+    next_offset = page.offset + len(page.items)
+    if next_offset >= page.total:
+        break
+    page = queue.query(state="failed", offset=next_offset, limit=first.limit)
+    if page.revision != first.revision:
+        raise RuntimeError("Queue changed; discard these pages and restart browsing")
+```
+
+Discover unknown IDs without decoding the whole queue, then inspect a chosen
+item's current complete evidence:
+
+```python
+unknown = queue.query(state="unknown", limit=10)
+if unknown.items:
+    item_id = unknown.items[0]["id"]
+    observed = queue.inspect(item_id)
+    print(observed.item["state"], observed.item["attempts"])
+```
+
+Closing and reopening retains the same identity and evidence. Discovery and
+inspection do not reconcile anything; the stored state may have changed since
+the page was read. As a separate host action, after independently verifying the
+actual effect and worker quiescence, the host can explicitly reconcile the
+inspected item, for example when the effect is absent:
+
+```python
+revision = queue.reconcile(item_id, expected_revision=observed.revision,
+    resolution="retry", now=100,
+    evidence={"readback": "effect absent", "prior_worker": "stopped"})
+# A fresh query observes the new revision and queued state; old pages stay detached.
+# Only a later explicit claim can start a new attempt.
+```
+
+Those evidence values represent findings the host must actually establish.
+Using an old page or inspection revision after any queue mutation still raises
+`stale_revision`; read again and reassess rather than repeating a consequence.
+
 ## Correct priority before the first claim
 
 `reprioritize(item_id, *, priority, expected_revision)` corrects the priority of
@@ -340,7 +424,7 @@ wake, automatic retry, workspace autosave hook or callback execution.
 
 `QueueError.code` identifies failures without including record contents. Important
 codes include `invalid_record`, `invalid_identity`, `invalid_revision`,
-`invalid_number`,
+`invalid_number`, `invalid_selection`,
 `duplicate_identity`, `record_too_large`, `item_budget`, `payload_budget`,
 `missing_item`, `item_not_editable`, `stale_revision`, `lease_conflict`,
 `lease_expired`, `lease_active`,
@@ -353,7 +437,7 @@ From the checkout with Python 3.13+ and pytest:
 
 ```powershell
 $env:PYTHONPATH = (Join-Path (Get-Location) 'src')
-python -B -m pytest tests/test_durable_queue.py -q -p no:cacheprovider
+python -B -m pytest tests/test_queue_query.py tests/test_durable_queue.py -q -p no:cacheprovider
 ```
 
 Also run `tests/test_queue_policy.py` and `tests/test_scheduler.py` as consumer
@@ -382,3 +466,14 @@ replacing real reads or validation. Event synchronization forces a writer commit
 between revision and item reads in WAL mode. Native read denial and lock contention,
 complete row/sentinel comparisons and detached-result edits check visible errors,
 no effects and explicit read recovery.
+State-query tests create a closed interleaved seed through public mutations, then
+use SQLite backup to give each case its own temporary queue. Complete meta/item
+comparisons check each backup before use; mutations never target the shared seed.
+This avoids repeating durable setup for every selector while retaining real
+transactions, validation and per-test isolation. Tests compare literal page
+membership and complete committed SQL records, including exact rationals and
+retry evidence. Read-only selector matrices reuse a handle and check the complete
+store/effect preimage after every selection. They observe delegated real SQL/decoding over
+substantial unrelated bodies, synchronize a writer commit after the revision
+read, and verify detached pages, unchanged meta/items/effect preimages, native
+read failures, reopen discovery and a separate host-evidenced reconciliation.
