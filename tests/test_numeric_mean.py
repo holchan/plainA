@@ -333,8 +333,9 @@ def test_retained_decoded_measurements_compare_edit_replay_and_reopen(tmp_path):
         assert mean_code["sha256"] == hashlib.sha256(Path(mean.__file__).read_bytes()).hexdigest()
         assert mean_code["artifact_sha256"] == runtime.describe()["artifact_sha256"]
         assert mean_code["entrypoint"] == "execute_mean"
+        # Decode bytes directly: text-mode reads normalize captured CRLF endings.
         assert runtime.read({"kind": "capture", "capture": mean_code["source"]})["value"] == {
-            "kind": "text", "value": Path(mean.__file__).read_text(encoding="utf-8")}
+            "kind": "text", "value": Path(mean.__file__).read_bytes().decode("utf-8")}
         bindings = captured[root["object"]]["definition"]["implementation"]["bindings"]
         assert bindings == [connect("text", "decode")["binding"],
                             connect("decode", "mean")["binding"],
