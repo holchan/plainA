@@ -174,7 +174,17 @@ export function mountDashboard({ container, state, now = Date.now }) {
   dispatchLabel.append(dispatch);
   const clear = element('button', 'Clear filters');
   clear.type = 'button';
-  controls.append(searchLabel, filterLabel, exactLabel, dispatchLabel, clear);
+  const orderLabel = element('label', 'Execution order');
+  const order = element('select');
+  for (const [value, text] of Object.entries({
+    supplied: 'Supplied order', oldest: 'Started oldest first', newest: 'Started newest first',
+  })) {
+    const option = element('option', text);
+    option.value = value;
+    order.append(option);
+  }
+  orderLabel.append(order);
+  controls.append(searchLabel, filterLabel, exactLabel, dispatchLabel, clear, orderLabel);
   const result = element('p');
   result.setAttribute('role', 'status');
   const scroll = element('div', undefined, 'plaina-dashboard-table');
@@ -232,7 +242,13 @@ export function mountDashboard({ container, state, now = Date.now }) {
     const focused = document.activeElement;
     let shown = 0;
     let cursor = body.firstChild;
-    for (const execution of executions) {
+    const ordered = order.value === 'supplied' ? executions : [...executions].sort((a, b) => {
+      // Unknown starts stay last; stable sorting preserves supplied ties in both directions.
+      if (a.startedAt === null) return b.startedAt === null ? 0 : 1;
+      if (b.startedAt === null) return -1;
+      return order.value === 'oldest' ? a.startedAt - b.startedAt : b.startedAt - a.startedAt;
+    });
+    for (const execution of ordered) {
       totals[execution.group]++;
       retained.add(execution.id);
       let row = rows.get(execution.id);
@@ -305,6 +321,7 @@ export function mountDashboard({ container, state, now = Date.now }) {
   filter.addEventListener('change', render, { signal: events.signal });
   exact.addEventListener('change', render, { signal: events.signal });
   dispatch.addEventListener('change', render, { signal: events.signal });
+  order.addEventListener('change', render, { signal: events.signal });
   clear.addEventListener('click', () => {
     search.value = '';
     filter.value = 'all';
