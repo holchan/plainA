@@ -71,6 +71,78 @@ retained bytes, with the original saved selection when present. An excerpt is a
 derived string. Search does not replace that digest with an excerpt digest or
 pretend that relative offsets describe a new original source.
 
+## Read an explicit page
+
+For frequent matches, request a bounded page instead of a complete result:
+
+```python
+from plaina.passage_search import search_capture_page
+
+observation = search_capture_page(
+    runtime, [first_capture, second_capture], "a",
+    offset=0, limit=2, context_chars=0,
+)
+payload = observation["value"]["value"]
+```
+
+The tagged JSON payload has exactly `matches`, `offset` and `next_offset`.
+Matches have the same fields, original Sources and selection-relative code-point
+positions as complete search. `offset` counts matches across the caller's ordered
+capture list, rather than bytes or characters. With captures `a a a` and `a a`,
+the explicit requests return:
+
+| Requested offset | `(capture, start)` pairs | `next_offset` |
+| --- | --- | --- |
+| 0 | `(first, 0)`, `(first, 2)` | 2 |
+| 2 | `(first, 4)`, `(second, 0)` | 4 |
+| 4 | `(second, 2)` | `null` |
+
+`next_offset` is `offset + len(matches)` only when another match exists. A final
+page can be full and still have `next_offset: null`. An offset at or beyond the
+end returns an empty page with `next_offset: null`; its `offset` remains the
+requested value. No matches and an empty capture list also succeed.
+
+The request requires `captures` and `query`. Its only optional fields are
+`offset` (default 0), `limit` (default 32) and `context_chars` (default 40).
+`offset` is a nonnegative built-in integer of at most 256 bits, and `limit` is a
+built-in integer from 1 through 64. Boolean, float and integer-subclass selectors
+are refused. `max_matches` belongs only to complete search. That API and
+`passage_search_definition` still refuse more than `max_matches` matches with
+`size_limit`; a 65-match capture is traversable through pages.
+
+Publish `passage_page_definition(code)` with the exact retained
+`plaina.passage_search` module bytes and the installed artifact identity. It sets
+the retained entrypoint to `execute_page`. The ordinary node has the same ports,
+empty state and read behavior as complete search, with the page request fields
+above. Connect Page `value` to Select `input`, use path `["matches",0,"excerpt"]`,
+then connect Select `value` to Encode JSON `input`. For the first page in the
+table, Encode JSON returns the exact text `"a"`, including the quotes.
+
+Each page is a fresh stateless read over the explicitly selected immutable capture
+identities. Keep their order, query and context when requesting the next offset.
+Changing the request changes later pages; it does not rewrite earlier retained
+occurrences. The caller explicitly edits the request and previews or submits Run
+for each page. Reading `next_offset` does not schedule work.
+
+Every selected capture is read and validated once per successful page, including
+captures after the requested matches and lookahead have been found. Every original
+capture Source stays in the Observation, including captures without returned
+matches, followed by inherited request/definition evidence for the node. A later
+missing/corrupt capture or cumulative selected-text excess refuses the whole page.
+The operation holds only the selected match page and a lookahead fact; it does not
+build a complete match list, index, live-file cache or continuation store. Later
+pages reread retained captures, so paging bounds match output rather than total
+capture reads.
+
+The request, query, context, aggregate text and complete output/provenance budgets
+below also apply to pages. Output overflow returns `size_limit` without partial
+success. Explicitly reduce `limit` or context, or correct the selected scope;
+there is no automatic page-size reduction. Preview creates no occurrence or
+capture. Explicit Run retains the consumed request, original Sources and exact
+page output. After reopen, reading that execution output or replaying its command
+returns the original evidence without rereading captures or creating work, as in
+the retention example below.
+
 ## Bounds and correction
 
 Inputs must use built-in types, excluding booleans for integers and excluding
@@ -82,6 +154,8 @@ subclasses. Limits are inclusive:
 | Nonempty strict-Unicode query | 1024 UTF-8 bytes |
 | Context on each side | 0–256 code points |
 | Match limit (`max_matches`) | 1–64; actual count may be zero |
+| Page size (`limit`) | 1–64; default 32; actual count may be zero |
+| Match-page offset (`offset`) | 0 through `2**256 - 1` |
 | Detached request payload | 65536 compact strict-JSON bytes, 16 nested containers, 8192 value/key occurrences |
 | Cumulative selected text | 1048576 UTF-8 bytes |
 | Complete returned Observation, including Sources | 65536 compact strict-JSON bytes |
@@ -95,8 +169,8 @@ no matches succeed with an empty matches list.
 For the ordinary node, the 65536-byte output budget includes inherited request
 Sources and the captured definition Source, as well as every match and searched
 capture Source. These Sources are kept in first-seen order without duplicates.
-The leaf checks that complete Observation as it searches, before Runtime can
-return or retain a successful output. A direct helper result can therefore fit
+The leaf checks that complete Observation before Runtime can return or retain a
+successful output. A direct helper result can therefore fit
 while the same request through a node exceeds the budget because of provenance.
 
 Malformed requests fail with `invalid_selection`, invalid Unicode with
@@ -173,4 +247,12 @@ from plaina.runtime import open_workspace
 runtime.close()
 with open_workspace(workspace_path) as reopened:
     assert reopened.read(saved_request) == saved_observation
+```
+
+The page and complete-result contracts are exercised with real FileStore/Runtime
+persistence and retained candidate code. From this checkout, use an
+[isolated installed wheel](development.md#install-and-run-locally) and run:
+
+```powershell
+python -m pytest tests/test_passage_search_pages.py tests/test_passage_search.py -q
 ```

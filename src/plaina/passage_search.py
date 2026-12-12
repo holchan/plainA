@@ -10,6 +10,7 @@ _REQUEST_LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=8192)
 _OUTPUT_LIMITS = Limits(max_bytes=65536)
 _TEXT_LIMITS = Limits(max_bytes=1048576)
 _FIELDS = frozenset(("captures", "query", "context_chars", "max_matches"))
+_PAGE_FIELDS = frozenset(("captures", "query", "context_chars", "offset", "limit"))
 
 
 def _refuse(code):
@@ -27,11 +28,11 @@ def _codec(function, value, limits):
         _refuse("invalid_selection")
 
 
-def _request(value):
+def _request(value, *, page=False):
     # The codec rejects subclasses, cycles and resource excess before detaching.
     request = _codec(decode_json, _codec(encode_json, value, _REQUEST_LIMITS), _REQUEST_LIMITS)
     if (type(request) is not dict or not {"captures", "query"} <= request.keys()
-            or request.keys() - _FIELDS):
+            or request.keys() - (_PAGE_FIELDS if page else _FIELDS)):
         _refuse("invalid_selection")
     captures, query = request["captures"], request["query"]
     if type(captures) is not list or type(query) is not str or not query:
@@ -49,8 +50,10 @@ def _request(value):
         if identity in identities:
             _refuse("invalid_selection")
         identities.add(identity)
-    for field, default, lower, upper in (("context_chars", 40, 0, 256),
-                                          ("max_matches", 64, 1, 64)):
+    bounds = (("context_chars", 40, 0, 256),)
+    bounds += (("offset", 0, 0, (1 << 256) - 1), ("limit", 32, 1, 64)) if page else (
+        ("max_matches", 64, 1, 64),)
+    for field, default, lower, upper in bounds:
         number = request.setdefault(field, default)
         if type(number) is not int or number < lower:
             _refuse("invalid_selection")
@@ -100,6 +103,17 @@ def search_captures(runtime, captures, query, *, context_chars=40, max_matches=6
     return _search(runtime, request)
 
 
+def search_capture_page(runtime, captures, query, *, offset=0, limit=32, context_chars=40):
+    """Read one match page, validating every selected capture without retaining it.
+
+    The match offset is global across captures in caller order. A next_offset
+    exists only after observing another match; callers request each page explicitly.
+    """
+    request = _request({"captures": captures, "query": query, "offset": offset,
+                        "limit": limit, "context_chars": context_chars}, page=True)
+    return _search_page(runtime, request)
+
+
 def _output_bytes(result, inherited):
     # The leaf must budget the complete public Observation. Runtime propagates
     # input and captured-definition evidence after the leaf returns, uniquely in
@@ -139,17 +153,60 @@ def _search(runtime, request, inherited=()):
     return _codec(decode_json, _output_bytes(result, inherited), _OUTPUT_LIMITS)
 
 
+def _search_page(runtime, request, inherited=()):
+    matches, sources = [], []
+    payload = {"matches": matches, "offset": request["offset"], "next_offset": None}
+    result = {"value": {"kind": "json", "value": payload}, "sources": sources}
+    total_bytes, remaining = 0, request["offset"]
+    query, context = request["query"], request["context_chars"]
+    for ref in request["captures"]:
+        text, source = _capture(runtime, ref)
+        total_bytes += len(_codec(encode_text, text, _TEXT_LIMITS))
+        if total_bytes > _TEXT_LIMITS.max_bytes:
+            _refuse("size_limit")
+        sources.append(source)
+        # Lookahead stops matching, but later storage and text budgets still apply.
+        if payload["next_offset"] is not None:
+            continue
+        position = 0
+        while (start := text.find(query, position)) != -1:
+            end = start + len(query)
+            position = end
+            if remaining:
+                remaining -= 1
+                continue
+            if len(matches) == request["limit"]:
+                payload["next_offset"] = request["offset"] + len(matches)
+                break
+            excerpt_start, excerpt_end = max(0, start - context), min(len(text), end + context)
+            matches.append({"source": source, "start": start, "end": end,
+                            "excerpt_start": excerpt_start, "excerpt_end": excerpt_end,
+                            "excerpt": text[excerpt_start:excerpt_end]})
+    # Budget the completed bounded page: replacing null with a next offset can
+    # shrink its encoding, and inherited capture Sources may already be present.
+    return _codec(decode_json, _output_bytes(result, inherited), _OUTPUT_LIMITS)
+
+
 def passage_search_definition(code):
     """Declare an empty-state read leaf without accessing or publishing sources."""
+    return _definition(code, _FIELDS, "execute_search")
+
+
+def passage_page_definition(code):
+    """Declare the stateless page read leaf with an explicit Run action."""
+    return _definition(code, _PAGE_FIELDS, "execute_page")
+
+
+def _definition(code, fields, entrypoint):
     code = detached(code)
     validate_record("Code", code, "invalid_declaration")
-    code["entrypoint"] = "execute_search"
+    code["entrypoint"] = entrypoint
     tagged = {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
               "properties": {"kind": {"const": "json"}, "value": {}}}
     request = detached(tagged)
     request["properties"]["value"] = {
         "type": "object", "required": ["captures", "query"], "additionalProperties": False,
-        "properties": {field: {} for field in sorted(_FIELDS)}}
+        "properties": {field: {} for field in sorted(fields)}}
     return {"ports": [
         {"id": "run", "direction": "in", "mode": "action", "cardinality": "one",
          "type": {"type": "null"}},
@@ -163,6 +220,15 @@ def passage_search_definition(code):
 
 def execute_search(context, inputs):
     """Retained Python leaf ABI; Runtime owns deliberate execution persistence."""
+    return _execute(context, inputs)
+
+
+def execute_page(context, inputs):
+    """Retained page leaf ABI; each preview or Run reads one explicit page."""
+    return _execute(context, inputs, page=True)
+
+
+def _execute(context, inputs, *, page=False):
     if type(inputs) is not dict or set(inputs) != {"request"}:
         _refuse("invalid_selection")
     observation = inputs["request"]
@@ -172,11 +238,12 @@ def execute_search(context, inputs):
     if (type(tagged) is not dict or set(tagged) != {"kind", "value"}
             or type(tagged["kind"]) is not str or tagged["kind"] != "json"):
         _refuse("invalid_selection")
-    request = _request(tagged["value"])
+    request = _request(tagged["value"], page=page)
     try:
         validate_record("Observation", observation, "invalid_selection")
     except ApiError as error:
         _refuse(error.error["code"] if error.error["code"] in ("invalid_utf8", "size_limit")
                 else "invalid_selection")
     inherited = detached(observation["sources"]) + [{"kind": "definition", **detached(context.definition)}]
-    return {"value": _search(context.runtime, request, inherited)}
+    operation = _search_page if page else _search
+    return {"value": operation(context.runtime, request, inherited)}
