@@ -64,7 +64,20 @@ class _ReadError(Exception):
         self.code = code
 
 
-def _revision(path, max_bytes):
+class _ReadBudget:
+    """Invocation-local allowance charged only for bytes returned by os.read."""
+
+    def __init__(self, limit):
+        self.remaining = limit
+
+    def read(self, descriptor, requested):
+        size = min(requested, self.remaining)
+        chunk = os.read(descriptor, size)
+        self.remaining -= len(chunk)
+        return chunk
+
+
+def _revision(path, max_bytes, budget):
     try:
         initial = path.stat()
     except FileNotFoundError:
@@ -85,7 +98,16 @@ def _revision(path, max_bytes):
             digest = sha256()
             used = 0
             while True:
-                chunk = os.read(descriptor, min(65536, max_bytes - used + 1))
+                if (budget is not None and used >= before.st_size
+                        and budget.remaining == 0):
+                    break
+                requested = min(65536, max_bytes - used + 1)
+                if budget is not None:
+                    if budget.remaining == 0:
+                        break
+                    chunk = budget.read(descriptor, requested)
+                else:
+                    chunk = os.read(descriptor, requested)
                 used += len(chunk)
                 if used > max_bytes:
                     raise _ReadError("size_limit")
@@ -101,13 +123,17 @@ def _revision(path, max_bytes):
     # Windows stat's ctime is creation time; fstat's ctime is change time.
     if (_signature(before) != _signature(after)
             or before.st_ctime_ns != after.st_ctime_ns
-            or _signature(after) != _signature(current)
-            or used != after.st_size):
+            or _signature(after) != _signature(current)):
+        raise _ReadError("uncertain")
+    if used != after.st_size:
+        if budget is not None and budget.remaining == 0:
+            raise _ReadError("total_size_limit")
         raise _ReadError("uncertain")
     return digest.hexdigest()
 
 
-def poll(paths, previous=(), *, max_paths=64, max_bytes=1_048_576) -> PollResult:
+def poll(paths, previous=(), *, max_paths=64, max_bytes=1_048_576,
+         max_total_bytes=None) -> PollResult:
     """Read selected regular files once; return observations and a new baseline.
 
     No baseline is mutated or stored. Pass result.state as previous on the next
@@ -118,6 +144,10 @@ def poll(paths, previous=(), *, max_paths=64, max_bytes=1_048_576) -> PollResult
         raise ValueError("max_paths must be an integer within 1..256")
     if type(max_bytes) is not int or not 0 <= max_bytes <= 16_777_216:
         raise ValueError("max_bytes must be an integer within 0..16777216")
+    if (max_total_bytes is not None
+            and (type(max_total_bytes) is not int
+                 or not 0 <= max_total_bytes <= 4_294_967_552)):
+        raise ValueError("max_total_bytes must be None or an integer within 0..4294967552")
     selected = tuple(_path(path) for path in _bounded(paths, max_paths))
     if len(set(selected)) != len(selected):
         raise ValueError("Selected file paths must be unique after normalization")
@@ -133,10 +163,11 @@ def poll(paths, previous=(), *, max_paths=64, max_bytes=1_048_576) -> PollResult
         prior[entry.path] = entry.revision
     observations = []
     state = []
+    budget = _ReadBudget(max_total_bytes) if max_total_bytes is not None else None
     for path in selected:
         old = prior.get(path)
         try:
-            revision = _revision(Path(path), max_bytes)
+            revision = _revision(Path(path), max_bytes, budget)
         except (OSError, _ReadError) as error:
             code = error.code if isinstance(error, _ReadError) else "unreadable"
             observations.append(Observation(path, "error", old, None, code))
@@ -164,7 +195,10 @@ def execute(context, inputs):
         raise ApiError("activation_required", "File observation requires an explicit occurrence")
     try:
         arguments = {}
-        for name in ("paths", "previous", "max_paths", "max_bytes"):
+        names = ("paths", "previous", "max_paths", "max_bytes")
+        if "max_total_bytes" in inputs:
+            names += ("max_total_bytes",)
+        for name in names:
             tagged = inputs[name]["value"]
             if (type(tagged) is not dict or set(tagged) != {"kind", "value"}
                     or tagged["kind"] != "json"):
@@ -186,7 +220,8 @@ def execute(context, inputs):
         # poll validates every bound, normalized selection and baseline before
         # its first stat/read. Never substitute an empty baseline on failure.
         result = poll(paths, baseline, max_paths=arguments["max_paths"],
-                      max_bytes=arguments["max_bytes"])
+                      max_bytes=arguments["max_bytes"],
+                      max_total_bytes=arguments.get("max_total_bytes"))
     except (KeyError, TypeError, ValueError):
         raise ApiError("invalid_selection", "File observation requires absolute text paths, "
                        "complete normalized SHA-256 baseline records and valid count/byte bounds") from None
@@ -196,7 +231,7 @@ def execute(context, inputs):
     }}}
 
 
-def file_watch_definition(code: dict) -> dict:
+def file_watch_definition(code: dict, *, include_max_total_bytes=False) -> dict:
     """Declare an explicit stateless observer from a retained copy of this module.
 
     Runtime validates the caller's source capture, source digest and artifact
@@ -204,6 +239,8 @@ def file_watch_definition(code: dict) -> dict:
     """
     from plaina.api import detached
 
+    if type(include_max_total_bytes) is not bool:
+        raise ValueError("include_max_total_bytes must be a boolean")
     code = detached(code)
     code["entrypoint"] = "execute"
     json_type = {"type": "object", "required": ["kind", "value"],
@@ -214,7 +251,8 @@ def file_watch_definition(code: dict) -> dict:
                    "cardinality": "one", "type": {"type": "null"}}]
                  + [{"id": name, "direction": "in", "mode": "value",
                      "cardinality": "one", "type": detached(json_type)}
-                    for name in ("paths", "previous", "max_paths", "max_bytes")]
+                    for name in (("paths", "previous", "max_paths", "max_bytes")
+                                 + (("max_total_bytes",) if include_max_total_bytes else ()))]
                  + [{"id": "result", "direction": "out", "mode": "value",
                      "cardinality": "one", "type": detached(json_type)}],
         "defaults": {},
