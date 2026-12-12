@@ -1,4 +1,5 @@
 .plaina-tabs {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 0.5rem;
@@ -77,4 +78,29 @@
 .plaina-tabs button:disabled {
   color: #666;
   cursor: default;
+}
+
+.plaina-tabs .plaina-tabs-chooser {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  z-index: 1;
+  background: #fff;
+  flex: 0 0 auto;
+  max-width: min(24rem, 80vw);
+  padding: 0.5rem;
+  border: 1px solid #777;
+  border-radius: 0.25rem;
+}
+
+.plaina-tabs .plaina-tabs-chooser label {
+  display: block;
+}
+
+.plaina-tabs .plaina-tabs-chooser select {
+  display: block;
+  width: 100%;
+  max-width: 24rem;
+  margin: 0.25rem 0;
+  font: inherit;
 }
