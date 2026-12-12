@@ -22,7 +22,8 @@ import pytest
 
 from plaina.api import ApiError
 from plaina.definitions import text_definition
-from plaina.json_projection import project_values, projection_definition
+from plaina.json_projection import (project_values, projection_definition,
+                                    project_values_or, projection_or_definition)
 import plaina.json_projection as projection
 import plaina.node_library as library
 from plaina.runtime import open_workspace
@@ -173,17 +174,19 @@ def state(runtime, node, text):
     return runtime.inspect(node)["body"]["state_revision"]
 
 
-def setup_graph(runtime, sink, document=PROFILES, path='["profile","name"]'):
+def setup_graph(runtime, sink, document=PROFILES, path='["profile","name"]',
+                optional=False, fallback='"(missing)"'):
     root = command(runtime, "composition.create", {"name": "Record projection"})["refs"]["composition"]
     captured = {"projection": publish_code(runtime, root, projection),
                 "library": publish_code(runtime, root, library),
                 "text": publish_code(runtime, root, importlib.import_module("plaina.text"))}
-    definitions = {"project": put(runtime, projection_definition(captured["projection"])),
+    project = projection_or_definition if optional else projection_definition
+    definitions = {"project": put(runtime, project(captured["projection"])),
                    "text": put(runtime, text_definition(captured["text"]))}
     for operation in ("decode_json", "encode_json"):
         definitions[operation] = put(runtime, library.node_definition(captured["library"], operation))
     path_decoder = library.node_definition(captured["library"], "decode_json")
-    path_decoder["ports"][-1]["type"] = projection_definition(captured["projection"])["ports"][1]["type"]
+    path_decoder["ports"][-1]["type"] = project(captured["projection"])["ports"][1]["type"]
     definitions["decode_path"] = put(runtime, path_decoder)
     # An ordinary explicit, value-connected sink. An append reveals duplicate effects.
     sink_source = '''from pathlib import Path
@@ -213,6 +216,10 @@ def execute(context, inputs):
     edit(runtime, root, [wire("source", "decode"), wire("path", "decode_path"),
         wire("decode", "project"), wire("decode_path", "project", "path"),
         wire("project", "encode"), wire("encode", "sink")])
+    if optional:
+        nodes.update(edit(runtime, root, [add("fallback", definitions["text"], text=fallback),
+            add("decode_fallback", definitions["decode_json"]),
+            wire("fallback", "decode_fallback"), wire("decode_fallback", "project", "fallback")]))
     assert occurrences(runtime) == [] and sink.read_bytes() == b"sentinel\n"
     return nodes, definitions, captured
 
@@ -567,20 +574,22 @@ def test_failed_occurrence_and_public_producer_path_correction_survive_reopen(tm
 
 
 @pytest.mark.parametrize("field,error", [("sha256", "integrity_error"), ("artifact_sha256", "invalid_version")])
-def test_real_source_digest_and_artifact_refusal(tmp_path, field, error):
+@pytest.mark.parametrize("declare", [projection_definition, projection_or_definition])
+def test_real_source_digest_and_artifact_refusal(tmp_path, field, error, declare):
     with open_workspace(tmp_path / "workspace") as runtime:
         root = command(runtime, "composition.create", {"name": "Source validation"})["refs"]["composition"]
         code = publish_code(runtime, root, projection)
         code[field] = "0" * 64
         snapshot = sql_rows(runtime)
-        invalid_request = {"id": "invalid-source", "op": "definition.put", "args": {"body": projection_definition(code)}}
+        invalid_request = {"id": "invalid-source", "op": "definition.put", "args": {"body": declare(code)}}
         receipt = runtime.invoke(invalid_request)
         assert receipt["disposition"] == "rejected" and receipt["error"]["code"] == error
         assert_only_receipt_added(snapshot, sql_rows(runtime), invalid_request, receipt)
         assert occurrences(runtime) == []
 
 
-def test_inherited_runtime_output_budget_refuses_without_partial_projection(tmp_path):
+@pytest.mark.parametrize("optional", [False, True])
+def test_inherited_runtime_output_budget_refuses_without_partial_projection(tmp_path, optional):
     """A real configured parent budget admits input but refuses retained output."""
     workspace = tmp_path / "workspace"
     sentinel = tmp_path / "effect.bin"
@@ -588,7 +597,10 @@ def test_inherited_runtime_output_budget_refuses_without_partial_projection(tmp_
     with open_workspace(workspace) as runtime:
         root = command(runtime, "composition.create", {"name": "Bounded capture"})["refs"]["composition"]
         code = publish_code(runtime, root, projection)
-        projected = put(runtime, projection_definition(code))
+        projected = put(runtime, (projection_or_definition if optional else projection_definition)(code))
+        settings = {"input": j([{"v": "x" * 400}]), "path": j(["v"])}
+        if optional:
+            settings["fallback"] = j(None)
         json_schema = projection_definition(code)["ports"][0]["type"]
         def value_port(key, direction):
             return {"id": key, "direction": direction, "mode": "value",
@@ -609,7 +621,7 @@ def test_inherited_runtime_output_budget_refuses_without_partial_projection(tmp_
             "defaults": {}, "state": empty, "execution": {"behavior": "explicit", "effects": []},
             "implementation": {"kind": "composition", "children": [
                 {"key": "project", "definition": projected,
-                 "settings": {"input": j([{"v": "x" * 400}]), "path": j(["v"])}},
+                 "settings": settings},
                 {"key": "finish", "definition": finish, "settings": {}}],
                 "bindings": [{"source": {"child": "project", "port": "value"},
                     "target": {"child": "finish", "port": "input"}, "order": 0, "read": "result"}],
@@ -638,8 +650,8 @@ def test_inherited_runtime_output_budget_refuses_without_partial_projection(tmp_
             retained_bytes, = db.execute("SELECT retained_bytes FROM executions WHERE id=?",
                 (next(row for row in occurrences(runtime) if json.loads(row[-1])["target"]["node"] == project_node)[0],)).fetchone()
         assert len(executions) == 3
-        assert projected_execution["inputs"] == {"input": {"value": j([{"v": "x" * 400}]), "sources": []},
-                                                 "path": {"value": j(["v"]), "sources": []}}
+        assert projected_execution["inputs"] == {key: {"value": value, "sources": []}
+                                                 for key, value in settings.items()}
         assert projected_execution["status"] == "failed" and projected_execution["outputs"] is None
         assert projected_execution["error"] == {"code": "size_limit",
             "message": "Retained output exceeds cumulative byte budget", "refs": [], "evidence": []}
@@ -654,6 +666,321 @@ def test_inherited_runtime_output_budget_refuses_without_partial_projection(tmp_
         assert evidence(runtime, receipt) == failed
         assert saved(runtime, receipt)["error"]["code"] == "execution_unsuccessful"
         assert sql_rows(runtime) == snapshot and sentinel.read_bytes() == b"unchanged"
+
+
+def test_optional_column_preserves_presence_order_and_literal_paths():
+    rows = [{"profile": {"name": "Ada"}}, {"profile": {"name": None}}, {},
+            {"profile": {"name": False}}, {"profile": {"name": "Ada"}}]
+    assert project_values_or(rows, ["profile", "name"], "(missing)") == [
+        "Ada", None, "(missing)", False, "Ada"]
+    present = [None, False, 0, 0.0, -0.0, "", [], {}, {"$ref": "opaque"}]
+    result = project_values_or([{"v": v} for v in present], ["v"], "absent")
+    assert result == present
+    assert [type(v) for v in result] == [type(v) for v in present]
+    assert math.copysign(1, result[3]) == 1 and math.copysign(1, result[4]) == -1
+    assert project_values_or([{"v": ["first", None]}, {"v": []}, {}, {"v": {}},
+                              {"v": None}], ["v", 1], "absent") == [
+        None, "absent", "absent", "absent", "absent"]
+    assert project_values_or([{"": {"0": {"__proto__": {"a/b": {"a.b": "literal"}}}}}],
+                             ["", "0", "__proto__", "a/b", "a.b"], None) == ["literal"]
+    assert project_values_or([{"0": "object"}, ["array"]], ["0"], "absent") == ["object", "absent"]
+    assert project_values_or([{"0": "object"}, ["array"]], [0], "absent") == ["absent", "array"]
+    assert project_values_or([{"$ref": "opaque"}], ["profile"], "absent") == ["absent"]
+    assert project_values_or([], ["missing", 999], {}) == []
+
+
+def test_optional_selections_and_repeated_fallbacks_share_no_containers():
+    member, fallback = {"v": [{"x": 0}]}, {"nested": [False]}
+    rows = [member, member, {}, {}]
+    original = deepcopy(rows)
+    result = project_values_or(rows, ["v"], fallback)
+    whole = project_values_or(rows, [], fallback)
+    assert result == [[{"x": 0}], [{"x": 0}], {"nested": [False]}, {"nested": [False]}]
+    result[0][0]["x"] = 1
+    result[2]["nested"].append(1)
+    whole[0]["v"].clear()
+    assert rows == original and fallback == {"nested": [False]}
+    assert result[1] == [{"x": 0}] and result[3] == {"nested": [False]}
+    assert whole[1] == member
+    member["v"].clear()
+    fallback["nested"].clear()
+    assert result[1] == [{"x": 0}] and result[3] == {"nested": [False]}
+
+
+@pytest.mark.parametrize("values,path,fallback,code", [
+    ((), [], None, "invalid_command"), (ListSubclass(), [], None, "invalid_command"),
+    ([], ListSubclass(), None, "invalid_command"), ([], [True], None, "invalid_command"),
+    ([], [-1], None, "invalid_command"), ([], [1.0], None, "invalid_command"),
+    ([], [StringSubclass("private")], None, "invalid_command"),
+    ([], [IntSubclass(0)], None, "invalid_command"),
+    ([{"v": 1}, {"unused": object()}], ["v"], None, "invalid_command"),
+    ([{"v": 1}, {"unused": float("nan")}], ["v"], None, "invalid_command"),
+    ([{"v": 1}, DictSubclass(v=2)], ["v"], None, "invalid_command"),
+    ([{"v": 1}], ["v"], {"unused": ("private",)}, "invalid_command"),
+    ([{"v": 1}], ["v"], FloatSubclass(1.0), "invalid_command"),
+    ([], [], float("inf"), "invalid_command"),
+    ([{"v": 1}, {"unused": "private\ud800"}], ["v"], None, "invalid_utf8"),
+    ([], ["private\udfff"], None, "invalid_utf8"),
+    ([{"v": 1}], ["v"], {"private\ud800": 0}, "invalid_utf8"),
+    ([10 ** 5000], [], None, "size_limit"),
+    ([], [10 ** 5000], None, "size_limit"),
+    pytest.param([], [], 10 ** 5000, "size_limit", id="unused-fallback-numeric-conversion-limit"),
+])
+def test_optional_full_request_refusals_are_sanitized(values, path, fallback, code):
+    with pytest.raises(ApiError) as caught:
+        project_values_or(values, path, fallback)
+    assert caught.value.error == {"code": code, "message": MESSAGES[code], "refs": [], "evidence": []}
+    assert "private" not in str(caught.value)
+
+
+def test_optional_cycles_in_later_rows_and_unused_fallback_are_refused():
+    cycle = {"private": []}
+    cycle["private"].append(cycle)
+    for rows, fallback in (([{"v": 1}, {"unused": cycle}], None), ([{"v": 1}], cycle)):
+        with pytest.raises(ApiError) as caught:
+            project_values_or(rows, ["v"], fallback)
+        assert caught.value.error == {"code": "invalid_command", "message": MESSAGES["invalid_command"],
+                                      "refs": [], "evidence": []}
+        assert cycle["private"][0] is cycle and rows[0] == {"v": 1}
+
+
+def test_optional_inclusive_request_limits_and_one_over():
+    assert project_values_or([None] * 1024, [], None) == [None] * 1024
+    assert project_values_or([], ["x"] * 32, None) == []
+    # Independent compact JSON overhead includes the unused fallback.
+    overhead = len(json.dumps({"values": [""], "path": [], "fallback": None},
+                              separators=(",", ":")).encode())
+    payload = "x" * (65536 - overhead)
+    assert project_values_or([payload], [], None) == [payload]
+    nested = 0
+    for _ in range(14):
+        nested = [nested]
+    assert project_values_or([nested], [], None) == [nested]
+    # Seven wrapper/key/operand occurrences, plus the row list and its members.
+    many = [0] * 16376
+    assert project_values_or([many], [], None) == [many]
+    for rows, path, fallback in (([None] * 1025, [], None), ([], ["x"] * 33, None),
+        ([payload + "x"], [], None), ([[nested]], [], None),
+        ([[0] * 16377], [], None), ([{"v": 1}, {"unused": "x" * 65536}], ["v"], None),
+        ([], [], "x" * 65536)):
+        with pytest.raises(ApiError) as caught:
+            project_values_or(rows, path, fallback)
+        assert caught.value.error == {"code": "size_limit", "message": MESSAGES["size_limit"],
+                                      "refs": [], "evidence": []}
+
+
+def test_optional_complete_tagged_output_byte_and_value_expansion_limits():
+    # Two absent rows repeat the fallback; the third row selects an empty string.
+    rows = [{}, {}, {"v": ""}]
+    overhead = len(json.dumps(j(["", "", ""]), separators=(",", ":")).encode())
+    assert (65536 - overhead) % 2 == 0
+    fallback = "x" * ((65536 - overhead) // 2)
+    assert len(encode_json({"values": rows, "path": ["v"], "fallback": fallback}, limits=BUDGET)) < 65536
+    assert project_values_or(rows, ["v"], fallback) == [fallback, fallback, ""]
+    # Five tagged-wrapper occurrences + two fallback arrays + their members + 0.
+    counted_rows = [{}, {}, {"v": 0}]
+    counted_fallback = [0] * 8188
+    result = project_values_or(counted_rows, ["v"], counted_fallback)
+    assert result == [[0] * 8188, [0] * 8188, 0] and len(result) == 3
+    # One additional byte or one additional value occurrence is refused.
+    for values, replacement in (([{}, {}, {"v": "y"}], fallback),
+                                ([*counted_rows, {"v": 0}], counted_fallback)):
+        before = deepcopy(values)
+        with pytest.raises(ApiError) as caught:
+            project_values_or(values, ["v"], replacement)
+        assert caught.value.error == {"code": "size_limit", "message": MESSAGES["size_limit"],
+                                      "refs": [], "evidence": []}
+        assert values == before
+    assert result == [[0] * 8188, [0] * 8188, 0]
+    nested = 0
+    for _ in range(14):
+        nested = [nested]
+    assert project_values_or([{}], ["v"], nested) == [nested]
+    # This fallback fits the request but the output adds another container level.
+    with pytest.raises(ApiError) as caught:
+        project_values_or([{}], ["v"], [nested])
+    assert caught.value.error["code"] == "size_limit"
+
+
+def test_optional_definition_has_required_generic_ports_and_detached_code():
+    code = {"source": {"workspace": "absent", "object": "not-readable"},
+            "sha256": "1" * 64, "artifact_sha256": "2" * 64, "entrypoint": "unused"}
+    before = deepcopy(code)
+    body = projection_or_definition(code)
+    schema = library.node_definition(code, "encode_json")["ports"][0]["type"]
+    assert body["ports"] == [
+        *[{"id": name, "direction": "in", "type": schema, "cardinality": "one", "mode": "value"}
+          for name in ("input", "path", "fallback")],
+        {"id": "run", "direction": "in", "type": {"type": "null"}, "cardinality": "one", "mode": "action"},
+        {"id": "value", "direction": "out", "type": schema, "cardinality": "one", "mode": "value"}]
+    assert body["state"] == {"schema": {"type": "object", "additionalProperties": False}, "initial": {}}
+    assert body["defaults"] == {} and body["execution"] == {"behavior": "pure", "effects": []}
+    assert body["implementation"] == {"kind": "python", "code": {**code, "entrypoint": "execute_project_or"}}
+    body["implementation"]["code"]["source"].clear()
+    body["ports"][1]["type"].clear()
+    assert code == before and projection_or_definition(code)["ports"][1]["type"] == schema
+
+
+def test_optional_report_retains_complete_inputs_revisions_and_reopens(tmp_path, monkeypatch):
+    workspace, sink = tmp_path / "workspace", tmp_path / "report.json"
+    sink.write_bytes(b"sentinel\n")
+    document = '[{"profile":{"name":"Ada"}},{"profile":{"name":null}},{},{"profile":{"name":false}},{"profile":{"name":"Ada"}}]'
+    expected = ["Ada", None, "(missing)", False, "Ada"]
+    with open_workspace(workspace) as runtime:
+        nodes, definitions, codes = setup_graph(runtime, sink, document, optional=True)
+        calls, leaf = [], runtime._leaf
+        def observe(code):
+            function = leaf(code)
+            def execute(context, inputs):
+                calls.append((code["entrypoint"], context.execution))
+                return function(context, inputs)
+            return execute
+        monkeypatch.setattr(runtime, "_leaf", observe)
+        before, files = sql_rows(runtime), tree_bytes(workspace / ".plaina" / "files")
+        assert preview(runtime, nodes["project"])["value"] == j(expected)
+        assert preview(runtime, nodes["encode"])["value"] == t('["Ada",null,"(missing)",false,"Ada"]')
+        assert sql_rows(runtime) == before and tree_bytes(workspace / ".plaina" / "files") == files
+        assert occurrences(runtime) == [] and sink.read_bytes() == b"sentinel\n"
+        calls.clear()
+        original_request = request(runtime, nodes["project"], "optional-report")
+        first = runtime.invoke(original_request)
+        assert first["error"] is None and first["disposition"] == "accepted"
+        assert [entry for entry in calls if entry[0] == "execute_project_or"] == [
+            ("execute_project_or", first["refs"]["execution"])]
+        first_output, first_evidence = saved(runtime, first), evidence(runtime, first)
+        assert first_output["value"] == j(expected) and len(first_output["value"]["value"]) == 5
+        assert first_evidence["status"] == "succeeded" and first_evidence["error"] is None
+        assert first_evidence["definition"] == definitions["project"]
+        input_sources = [{"kind": "state", "ref": nodes["source"], "revision": "s0"},
+                         {"kind": "definition", **definitions["text"]},
+                         {"kind": "definition", **definitions["decode_json"]}]
+        path_sources = [{"kind": "state", "ref": nodes["path"], "revision": "s0"},
+                        {"kind": "definition", **definitions["text"]},
+                        {"kind": "definition", **definitions["decode_path"]}]
+        fallback_sources = [{"kind": "state", "ref": nodes["fallback"], "revision": "s0"},
+                            {"kind": "definition", **definitions["text"]},
+                            {"kind": "definition", **definitions["decode_json"]}]
+        assert first_evidence["inputs"] == {
+            "input": {"value": j(json.loads(document)), "sources": input_sources},
+            "path": {"value": j(["profile", "name"]), "sources": path_sources},
+            "fallback": {"value": j("(missing)"), "sources": fallback_sources}}
+        # Retained input keys use canonical order: fallback, input, path.
+        # Equal definitions are deduplicated in derived provenance, not observations.
+        expected_sources = []
+        for source in fallback_sources + input_sources + path_sources + [{"kind": "definition", **definitions["project"]}]:
+            if source not in expected_sources:
+                expected_sources.append(source)
+        assert first_output["sources"] == expected_sources
+        installed_sources = {hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest():
+                             Path(module.__file__).read_bytes()
+                             for module in (projection, library, importlib.import_module("plaina.text"))}
+        with closing(sqlite3.connect(runtime.workspace.database)) as db:
+            for code in codes.values():
+                retained, = db.execute("SELECT source FROM code WHERE sha256=? AND artifact=?",
+                                      (code["sha256"], code["artifact_sha256"])).fetchone()
+                assert retained == installed_sources[code["sha256"]]
+        source_revision = state(runtime, nodes["source"], '[{}, {"profile":{"name":"Grace"}}, {}]')
+        fallback_revision = state(runtime, nodes["fallback"], '{"label":["unavailable"]}')
+        second_expected = [{"label": ["unavailable"]}, "Grace", {"label": ["unavailable"]}]
+        snapshot = sql_rows(runtime)
+        assert preview(runtime, nodes["encode"])["value"] == t('[{"label":["unavailable"]},"Grace",{"label":["unavailable"]}]')
+        assert sql_rows(runtime) == snapshot and len(occurrences(runtime)) == 1
+        second = runtime.invoke(request(runtime, nodes["project"], "revised-optional-report"))
+        second_output, second_evidence = saved(runtime, second), evidence(runtime, second)
+        assert second_output["value"] == j(second_expected) and len(second_output["value"]["value"]) == 3
+        assert second_evidence["status"] == "succeeded"
+        assert second_evidence["inputs"]["input"]["value"] == j([{}, {"profile": {"name": "Grace"}}, {}])
+        assert second_evidence["inputs"]["fallback"]["value"] == j({"label": ["unavailable"]})
+        assert second_evidence["inputs"]["input"]["sources"] == [
+            {**input_sources[0], "revision": source_revision}, *input_sources[1:]]
+        assert second_evidence["inputs"]["fallback"]["sources"] == [
+            {**fallback_sources[0], "revision": fallback_revision}, *fallback_sources[1:]]
+        assert second_evidence["inputs"]["path"] == first_evidence["inputs"]["path"]
+        # Mutating a returned read cannot alter another row or persisted evidence.
+        changed = saved(runtime, second)
+        changed["value"]["value"][0]["label"].clear()
+        assert changed["value"]["value"][2] == {"label": ["unavailable"]}
+        assert saved(runtime, first) == first_output and saved(runtime, second) == second_output
+        assert len(occurrences(runtime)) == 2 and sink.read_bytes() == b"sentinel\n"
+    with open_workspace(workspace) as runtime:
+        def forbidden(code):
+            pytest.fail("Historical reads and replay must not evaluate a producer")
+        monkeypatch.setattr(runtime, "_leaf", forbidden)
+        snapshot, files = sql_rows(runtime), tree_bytes(workspace / ".plaina" / "files")
+        assert saved(runtime, first) == first_output and evidence(runtime, first) == first_evidence
+        assert saved(runtime, second) == second_output and evidence(runtime, second) == second_evidence
+        assert runtime.invoke(original_request) == first
+        assert sql_rows(runtime) == snapshot and tree_bytes(workspace / ".plaina" / "files") == files
+        assert len(occurrences(runtime)) == 2 and sink.read_bytes() == b"sentinel\n"
+
+
+@pytest.mark.parametrize("expansion", [False, True])
+def test_optional_failed_occurrence_correction_and_reopen(tmp_path, expansion):
+    workspace, sink = tmp_path / "workspace", tmp_path / "untouched.json"
+    sink.write_bytes(b"sentinel\n")
+    document = '[{},{}]' if expansion else json.dumps([{"v": 1}, {"unused": "x" * 65536}])
+    fallback = json.dumps("private" * 6000) if expansion else 'null'
+    with open_workspace(workspace) as runtime:
+        nodes, _, _ = setup_graph(runtime, sink, document, '["v"]', optional=True, fallback=fallback)
+        failed_request = request(runtime, nodes["project"], "failed-optional")
+        receipt = runtime.invoke(failed_request)
+        assert receipt["error"] is None and receipt["disposition"] == "accepted"
+        failed = evidence(runtime, receipt)
+        assert failed["status"] == "failed" and failed["outputs"] is None
+        assert failed["error"] == {"code": "size_limit", "message": MESSAGES["size_limit"],
+                                   "refs": [], "evidence": []}
+        assert failed["inputs"]["input"]["value"] == j(json.loads(document))
+        assert failed["inputs"]["fallback"]["value"] == j(json.loads(fallback))
+        assert saved(runtime, receipt)["error"]["code"] == "execution_unsuccessful"
+        assert len(occurrences(runtime)) == 1 and sink.read_bytes() == b"sentinel\n"
+        state(runtime, nodes["source"], '[{"v":1},{}]')
+        state(runtime, nodes["fallback"], '"corrected"')
+        success = runtime.invoke(request(runtime, nodes["project"], "corrected-optional"))
+        corrected = evidence(runtime, success)
+        assert corrected["status"] == "succeeded" and corrected["error"] is None
+        assert saved(runtime, success)["value"] == j([1, "corrected"])
+        assert evidence(runtime, receipt) == failed and len(occurrences(runtime)) == 2
+    with open_workspace(workspace) as runtime:
+        snapshot = sql_rows(runtime)
+        assert evidence(runtime, receipt) == failed and evidence(runtime, success) == corrected
+        assert saved(runtime, receipt)["error"]["code"] == "execution_unsuccessful"
+        assert saved(runtime, success)["value"] == j([1, "corrected"])
+        assert runtime.invoke(failed_request) == receipt
+        assert sql_rows(runtime) == snapshot and len(occurrences(runtime)) == 2
+        assert sink.read_bytes() == b"sentinel\n"
+
+
+@pytest.mark.parametrize("port,payload", [("input", 1), ("path", "v"), ("path", [True])])
+def test_optional_generic_payload_families_are_validated_at_consumption(tmp_path, port, payload):
+    with open_workspace(tmp_path / "workspace") as runtime:
+        root = command(runtime, "composition.create", {"name": "Optional admission"})["refs"]["composition"]
+        definition = put(runtime, projection_or_definition(publish_code(runtime, root, projection)))
+        settings = {"input": j([]), "path": j([]), "fallback": j(None), port: j(payload)}
+        node = edit(runtime, root, [add("project", definition, settings)])["project"]
+        result = runtime.invoke(request(runtime, node, "invalid-family"))
+        assert result["error"] is None and result["disposition"] == "accepted"
+        execution = evidence(runtime, result)
+        assert execution["status"] == "failed" and execution["outputs"] is None
+        assert execution["error"] == {"code": "invalid_command", "message": MESSAGES["invalid_command"],
+                                      "refs": [], "evidence": []}
+        assert len(occurrences(runtime)) == 1
+
+
+@pytest.mark.parametrize("fallback,error", [(None, "missing_port"), (t("private"), "invalid_result")])
+def test_optional_fallback_is_required_and_must_be_tagged_json(tmp_path, fallback, error):
+    with open_workspace(tmp_path / "workspace") as runtime:
+        root = command(runtime, "composition.create", {"name": "Required fallback"})["refs"]["composition"]
+        definition = put(runtime, projection_or_definition(publish_code(runtime, root, projection)))
+        settings = {"input": j([]), "path": j([])}
+        if fallback is not None:
+            settings["fallback"] = fallback
+        node = edit(runtime, root, [add("project", definition, settings)])["project"]
+        refused_request = request(runtime, node, "missing-or-wrong-fallback")
+        snapshot = sql_rows(runtime)
+        receipt = runtime.invoke(refused_request)
+        assert receipt["disposition"] == "rejected" and receipt["error"]["code"] == error
+        assert "private" not in str(receipt) and occurrences(runtime) == []
+        assert_only_receipt_added(snapshot, sql_rows(runtime), refused_request, receipt)
 
 
 def test_documented_literal_examples():

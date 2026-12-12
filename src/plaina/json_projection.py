@@ -3,7 +3,8 @@
 from plaina.api import ApiError, detached, validate_record
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
-__all__ = ["project_values", "projection_definition", "execute_project"]
+__all__ = ["project_values", "projection_definition", "execute_project",
+           "project_values_or", "projection_or_definition", "execute_project_or"]
 
 _LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 _MESSAGES = {
@@ -92,3 +93,54 @@ def execute_project(context, inputs):
     """Ordinary retained-source leaf ABI for preview and explicit run."""
     return {"value": {"kind": "json", "value": project_values(
         inputs["input"]["value"]["value"], inputs["path"]["value"]["value"])}}
+
+
+def project_values_or(values, path, fallback):
+    """Map a literal path over supplied rows, replacing only absent selections.
+
+    Validate and detach the complete combined request before selecting anything.
+    Bound the complete tagged result independently, including fallback expansion.
+    """
+    if type(values) is not list or type(path) is not list:
+        raise ApiError("invalid_command", _MESSAGES["invalid_command"])
+    if len(values) > 1024 or len(path) > 32:
+        raise ApiError("size_limit", _MESSAGES["size_limit"])
+    request = _copy_json({"values": values, "path": path, "fallback": fallback})
+    path = request["path"]
+    if any(not (type(segment) is str or
+                (type(segment) is int and segment >= 0)) for segment in path):
+        raise ApiError("invalid_command", _MESSAGES["invalid_command"])
+    result = []
+    for value in request["values"]:
+        for segment in path:
+            if type(segment) is str:
+                missing = type(value) is not dict or segment not in value
+            else:
+                missing = type(value) is not list or segment >= len(value)
+            if missing:
+                value = request["fallback"]
+                break
+            value = value[segment]
+        result.append(value)
+    tagged = _copy_json({"kind": "json", "value": result})
+    observation = detached({"value": tagged, "sources": []})
+    validate_record("Observation", observation)
+    return observation["value"]["value"]
+
+
+def projection_or_definition(code):
+    """Declare the optional-column leaf with generic JSON value inputs."""
+    body = projection_definition(code)
+    body["implementation"]["code"]["entrypoint"] = "execute_project_or"
+    json_schema = body["ports"][0]["type"]
+    body["ports"][1]["type"] = json_schema
+    body["ports"].insert(2, {"id": "fallback", "direction": "in", "type": json_schema,
+                             "cardinality": "one", "mode": "value"})
+    return detached(body)
+
+
+def execute_project_or(context, inputs):
+    """Consume generic JSON payloads through the ordinary retained-source ABI."""
+    return {"value": {"kind": "json", "value": project_values_or(
+        inputs["input"]["value"]["value"], inputs["path"]["value"]["value"],
+        inputs["fallback"]["value"]["value"])}}

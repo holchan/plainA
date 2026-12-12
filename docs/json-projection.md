@@ -6,7 +6,7 @@ in input order, preserving duplicates, nulls, selected nested arrays/objects,
 integer versus float types and floating zero signs.
 
 ```python
-from plaina.json_projection import project_values
+from plaina.json_projection import project_values, project_values_or
 
 assert project_values([
     {"profile": {"name": "Ada"}},
@@ -14,6 +14,13 @@ assert project_values([
     {"profile": {"name": "Ada"}},
 ], ["profile", "name"]) == ["Ada", None, "Ada"]
 assert project_values([[0, False], ["x", None]], [1]) == [False, None]
+assert project_values_or([
+    {"profile": {"name": "Ada"}},
+    {"profile": {"name": None}},
+    {},
+    {"profile": {"name": False}},
+    {"profile": {"name": "Ada"}},
+], ["profile", "name"], "(missing)") == ["Ada", None, "(missing)", False, "Ada"]
 ```
 
 `values` must be a built-in list of 0–1024 built-in JSON values. `path` must be a
@@ -65,6 +72,67 @@ A generic decoded JSON output can bind directly to `input`. For `path`, supply
 `{"kind":"json","value":["profile","name"]}` as a setting or use an explicitly
 path-typed producer. A general JSON output requires its declared schema to be
 specialized to that path schema before it can be wired to `path`.
+
+## Optional report columns
+
+`project_values_or(values, path, fallback)` maps the same literal path over a
+heterogeneous supplied list. Each absent selection uses the caller's explicit
+fallback. Missing keys, out-of-range indices and wrong intermediate containers
+are absent; present null, false, zero, empty strings and empty containers retain
+their own values. The example above produces exactly
+`["Ada",null,"(missing)",false,"Ada"]`, with one result per record in original
+order. Empty path copies each original member; an empty list returns `[]` only
+after validating the path and fallback. Reference-shaped objects remain opaque.
+
+The complete combined `{"values": values, "path": path, "fallback": fallback}`
+request uses the same inclusive serialization limits and 1024-row/32-segment
+bounds as strict projection. Every row member and the entire fallback are
+validated, including unused data. The fallback must be one complete built-in
+JSON value. The complete tagged output `{"kind":"json","value":[...]}` is
+independently bounded by the same serialization limits. Repeating a large valid
+fallback may exceed byte, depth or value budgets: this returns sanitized
+`size_limit` with no partial list. Runtime Observation and cumulative execution
+budgets still apply. Malformed data, Unicode and resource refusals use the error
+codes described above. Returned containers share no mutable state with inputs
+or with other rows, including repeated fallback containers. Strict
+`project_values` continues to fail missing selections with `invalid_selection`.
+
+`projection_or_definition(code)` declares the pure optional-column leaf and
+detaches the supplied Code, setting its entrypoint to `execute_project_or`.
+Publication checks actual retained module bytes and installed artifact pins
+through the same FileStore and `definition.put` commands. State/defaults remain
+empty and effects are `[]`.
+
+| Port | Direction/mode | Cardinality | Value |
+| --- | --- | --- | --- |
+| `input` | in/value | one, required | Generic tagged JSON; payload must be a list at consumption |
+| `path` | in/value | one, required | Generic tagged JSON; payload must be a literal path list at consumption |
+| `fallback` | in/value | one, required | Generic tagged JSON containing the explicit fallback |
+| `run` | in/action | one | Null occurrence |
+| `value` | out/value | one | Generic tagged JSON containing the complete ordered column |
+
+All three value inputs accept ordinary Decode JSON outputs directly. Compose
+editable Text -> Decode JSON -> optional projection -> Encode JSON, with
+separate Text -> Decode JSON producers connected to `path` and `fallback`.
+Use the heterogeneous array above, path text `["profile","name"]` and fallback
+text `"(missing)"`. Encode JSON previews `["Ada",null,"(missing)",false,"Ada"]`.
+The generic schemas validate tagged JSON at admission; list/path payload families
+are validated when consumed.
+
+Publication, placement, wiring, editing and preview create no execution
+occurrences or downstream file effects. Submit the optional projection's `run`
+deliberately using `execution.submit`, as below. It retains exact values, path,
+fallback, consumed state/definition revisions and complete output. Change the
+record Text and fallback Text through `state.compare_set`, then submit a fresh
+command ID: old results preserve the originals and the new run captures the
+edits. Closing and reopening the workspace preserves both results and their
+provenance; reading old execution outputs does not evaluate producers.
+
+A later row that exceeds the combined input budget, or a fallback that expands
+past the output budget, leaves an accepted occurrence with failed status, null
+outputs and sanitized `size_limit`. Correct the producer or fallback through
+ordinary public state/graph commands and submit a fresh command ID. The
+corrected run can succeed while the original failed evidence survives reopen.
 
 ## Compose, retain and correct
 
@@ -132,12 +200,13 @@ From the checkout in PowerShell, use the assigned dependency interpreter:
 
 ```powershell
 $env:PYTHONPATH = 'src'
-& C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -B tests/test_json_projection.py
+& C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -B tests/test_json_projection.py tests/test_json_projection.py
+& C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -B -m pytest tests/test_json_exists.py tests/test_serialization.py -q -p no:cacheprovider
 ```
 
 The runner builds a candidate wheel from copied source into a task-owned temporary
 directory, installs only into its temporary target, compares installed source
 bytes and checks the actual artifact digest. It sets that target on `PYTHONPATH`
-for `python -B -m pytest tests/test_json_projection.py tests/test_node_library.py
-tests/test_serialization.py tests/test_definitions.py tests/test_text.py -q -p
-no:cacheprovider`. It never installs into the shared dependency cache.
+for `python -B -m pytest tests/test_json_projection.py -q -p no:cacheprovider`.
+The second command runs focused source regressions with this checkout on
+`PYTHONPATH`. Neither command installs into the shared dependency cache.
