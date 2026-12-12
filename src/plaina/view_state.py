@@ -10,7 +10,7 @@ import stat
 import tempfile
 import uuid
 
-from plaina.api import ApiError, detached, validate_record, validate_schema
+from plaina.api import ApiError, DispatchRefused, detached, validate_record, validate_schema
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
 MAX_BYTES = 65_536
@@ -65,6 +65,14 @@ def view_state_definition(code):
         "implementation": {"kind": "python", "code": code}})
 
 
+def save_definition(code):
+    """Declare an explicit revision-checked presentation publication leaf."""
+    result = view_state_definition(code)
+    result["implementation"]["code"]["entrypoint"] = "execute_save"
+    result["execution"] = {"behavior": "explicit", "effects": ["local_read", "local_commit"]}
+    return result
+
+
 def _adapter_json(value):
     try:
         return decode_json(encode_json(value, limits=_ADAPTER_LIMITS), limits=_ADAPTER_LIMITS)
@@ -78,8 +86,7 @@ def _adapter_json(value):
         raise ApiError(code, "Presentation observation rejected") from None
 
 
-def execute_load(context, inputs):
-    """Observe the selected saved presentation without adopting or saving it."""
+def _request(inputs, fields):
     inputs = _adapter_json(inputs)
     if type(inputs) is not dict or set(inputs) != {"request"}:
         raise ApiError("invalid_selection", "Presentation observation rejected")
@@ -87,14 +94,23 @@ def execute_load(context, inputs):
     validate_record("Observation", observation, "invalid_selection")
     validate_schema(_REQUEST, observation["value"], "invalid_selection")
     request = observation["value"]["value"]
-    if set(request) != {"path"}:
+    if set(request) != fields:
         raise ApiError("invalid_selection", "Presentation observation rejected")
-    path = request["path"]
+    request["path"] = _native_path(request["path"])
+    return request
+
+
+def _native_path(path):
     if type(path) is not str or not path or "\0" in path or not os.path.isabs(path):
         raise ApiError("invalid_selection", "Presentation observation rejected")
     if len(path) > 4096 or len(path.encode("utf-8", "strict")) > 16_384:
         raise ApiError("size_limit", "Presentation observation rejected")
-    path = os.path.normpath(os.path.abspath(path))
+    return os.path.normpath(os.path.abspath(path))
+
+
+def execute_load(context, inputs):
+    """Observe the selected saved presentation without adopting or saving it."""
+    path = _request(inputs, {"path"})["path"]
     try:
         snapshot = ViewStateStore(path).load()
     except ViewStateError as error:
@@ -106,6 +122,40 @@ def execute_load(context, inputs):
         "path": path, "revision": snapshot.revision, "state": snapshot.state}})
     validate_record("Observation", {"value": result, "sources": []}, "invalid_result")
     return {"value": result}
+
+
+def execute_save(context, inputs):
+    """Publish only this explicit occurrence's complete revision-checked request.
+
+    Validation and store refusals prove nonpublication. Native I/O failures do
+    not: a replacement may have happened before its acknowledgement was lost.
+    """
+    try:
+        request = _request(inputs, {"path", "expected_revision", "state"})
+        expected = request["expected_revision"]
+        if expected is not None and not _revision(expected):
+            raise ApiError("invalid_selection", "Presentation revision rejected")
+        proposed, _ = _prepare_save(request["state"], "0" * 32)
+        # The actual revision has this exact width and alphabet. Preflight the
+        # entire result, including the path, before the store can touch disk.
+        result = _adapter_json({"kind": "json", "value": {
+            "path": request["path"], "revision": "0" * 32, "state": proposed}})
+        validate_record("Observation", {"value": result, "sources": []}, "invalid_result")
+    except ViewStateError:
+        raise DispatchRefused("invalid_state", "Presentation proposal rejected") from None
+    except ApiError as error:
+        raise DispatchRefused(error.error["code"], "Presentation proposal rejected") from None
+    try:
+        snapshot = ViewStateStore(request["path"]).save(proposed, expected_revision=expected)
+    except ViewStateError as error:
+        code = ("conflict" if error.code in {"busy", "conflict"} else
+                "invalid_version" if error.code == "incompatible" else "invalid_state")
+        raise DispatchRefused(code, "Presentation publication refused") from None
+    except OSError:
+        raise ApiError("dispatch_unknown", "Presentation publication requires inspection") from None
+    result["value"]["revision"] = snapshot.revision
+    result["value"]["state"] = snapshot.state
+    return {"value": _adapter_json(result)}
 
 
 def _default_state() -> dict:
@@ -151,6 +201,18 @@ def _validate_state(state: object, code: str) -> None:
     require(type(panels) is dict and len(panels) <= 64, "panels")
     require(all(_identifier(key) and type(visible) is bool for key, visible in panels.items()),
             "panel_visibility")
+
+
+def _prepare_save(state, revision):
+    # Shared native schema/file-budget preflight; no filesystem access.
+    try:
+        proposed = decode_json(encode_json(state, limits=_LIMITS), limits=_LIMITS)
+        _validate_state(proposed, "invalid_state")
+        encoded = encode_json({"format": _FORMAT, "version": _VERSION,
+                               "revision": revision, "state": proposed}, limits=_LIMITS)
+    except SerializationError as exc:
+        raise ViewStateError("invalid_state", exc.code) from None
+    return proposed, encoded
 
 
 @contextmanager
@@ -216,18 +278,8 @@ class ViewStateStore:
         """
         if expected_revision is not None and not _revision(expected_revision):
             raise ViewStateError("invalid_revision", "expected_revision")
-        try:
-            # Bound and detach before checking the schema or performing disk I/O.
-            proposed = decode_json(encode_json(state, limits=_LIMITS), limits=_LIMITS)
-        except SerializationError as exc:
-            raise ViewStateError("invalid_state", exc.code) from None
-        _validate_state(proposed, "invalid_state")
         revision = uuid.uuid4().hex
-        try:
-            encoded = encode_json({"format": _FORMAT, "version": _VERSION,
-                                   "revision": revision, "state": proposed}, limits=_LIMITS)
-        except SerializationError as exc:
-            raise ViewStateError("invalid_state", exc.code) from None
+        proposed, encoded = _prepare_save(state, revision)
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with _writer_lock(self.path.with_name(self.path.name + ".lock")):
