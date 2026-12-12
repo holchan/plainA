@@ -1079,7 +1079,9 @@ class Evaluation:
         observation = self.endpoint(owner, gate["source"], "current")
         if observations is not None:
             observations.append(observation)
-        return observation["value"]["value"] == gate["equals"]
+        value, expected = observation["value"]["value"], gate["equals"]
+        # Gates accept strings or booleans; Python also equates bools to numbers.
+        return type(value) is type(expected) and value == expected
 
     def output(self, ref, key):
         if self.runtime._clock() >= self.deadline:
