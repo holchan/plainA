@@ -271,6 +271,17 @@ A pure declaration cannot use its public File reader for a live read. These are
 API guards for trusted authors, not Python isolation: direct OS calls/imports
 remain possible and declarations do not prove functional purity or tenant safety.
 
+Hosts may explicitly supply `capabilities={name: live_object}` to
+`open_workspace`. Runtime copies and fixes this name table for that host's
+lifetime; it never serializes the live objects. `Context.capability(name)` resolves
+a binding only during explicit execution, refusing absent bindings or preview
+access. Trusted leaves own capability-specific validation. The
+[external node adapter](external-nodes.md) uses this seam to wrap ordinary tools
+or complete harnesses with typed captured inputs and durable neutral evidence.
+Its Run, Inspect and Cancel leaves use the same execution path as other Python
+leaves. Local success records evidence; provider status separately reports native
+completion. Reopening does not restore live capabilities or replay operations.
+
 Python source must already be an immutable retained UTF-8 capture with the
 declared digest. The runtime stores its exact bytes before publishing the
 definition and loads modules lazily, outside writer transactions. Modules cache

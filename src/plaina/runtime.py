@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import importlib.metadata
 from pathlib import Path
+from types import MappingProxyType
 import time
 import re
 
@@ -51,10 +52,26 @@ class Context:
     execution: dict | None
     definition: dict
 
+    def capability(self, name):
+        """Resolve a host-owned live capability only during explicit execution.
+
+        The host's binding table is fixed for its lifetime. Captured inputs name
+        the binding; live objects never enter definitions or execution records.
+        This is an authority seam for trusted leaves, not Python isolation.
+        """
+        if self.execution is None or _BEHAVIOR.get() != "explicit":
+            raise ApiError("activation_required", "Host capabilities require explicit execution")
+        if type(name) is not str or name not in self.runtime._capabilities:
+            raise ApiError("unsupported_operation", "Required host capability is unavailable")
+        return self.runtime._capabilities[name]
+
 
 class Runtime:
-    def __init__(self, workspace, *, sources=None):
+    def __init__(self, workspace, *, sources=None, capabilities=None):
         self.workspace = workspace
+        self._capabilities = MappingProxyType(dict(capabilities or {}))
+        if any(type(name) is not str or not name for name in self._capabilities):
+            raise ApiError("invalid_selection", "Host capability names must be nonempty strings")
         # File operations use public request shapes; source admission also needs
         # retained-text authority. FileStore owns both checks and storage.
         self.sources = sources
@@ -1146,15 +1163,17 @@ class Evaluation:
         return detached(self.memo[ref["object"]][key])
 
 
-def open_workspace(path, *, sources=None):
+def open_workspace(path, *, sources=None, capabilities=None):
     """Open one foreground host. Reopen interrupts unfinished work and sends nothing.
 
     ``sources`` is an internal Python binding to the separately owned File module
     (or an explicit unit-test operation port), not an additional public protocol.
+    ``capabilities`` explicitly binds stable names to host-owned live objects for
+    this host's lifetime. Trusted explicit leaves use Context.capability(name).
     """
     workspace = Workspace(path)
     try:
-        return Runtime(workspace, sources=sources)
+        return Runtime(workspace, sources=sources, capabilities=capabilities)
     except BaseException:
         workspace.close()
         raise
