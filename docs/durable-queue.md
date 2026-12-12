@@ -115,6 +115,38 @@ an empty successful observation. Resolve the storage problem and explicitly
 retry the read. Successful, missing and failed reads publish no queue or external
 effect changes and grant no retry authority.
 
+## Observe stored queue occupancy
+
+`counts()` returns a frozen `QueueCounts(revision, total, counts)` without reading
+or decoding record or attempt bodies. `total` counts every retained item, including
+terminal items. The detached `counts` dictionary always contains all six stored
+states: `queued`, `leased`, `completed`, `failed`, `unknown` and `cancelled`, with
+zero for absent states. An empty queue has total zero and six zero counts.
+Editing this dictionary affects only that result, never storage or later reads.
+
+```python
+observed = queue.counts()
+queued = observed.counts["queued"]
+retained = observed.total
+revision = observed.revision
+```
+
+The revision and SQL aggregate share one SQLite read transaction. This is one
+coherent observation, not a reservation: another caller can commit immediately
+afterwards. Separate `counts()`, `query()` or `inspect()` calls may observe
+different revisions; read again if they must agree. Use `expected_revision` for a
+later mutation and handle `stale_revision` normally.
+
+Counting reads stored states literally. It samples no clock and calculates no
+lease expiry: an expired lease remains counted as `leased` until an explicit
+mutation changes it. Opening, counting, closing and reopening a supported
+format-2 queue invoke no work or callbacks, claim no items, reconcile no outcomes
+and change neither rows nor revision. Counts do not establish worker liveness,
+available capacity or remote effect completion. A closed handle raises `closed`;
+native contention or read failure raises `busy` or `storage_error` with its SQLite
+cause, never a successful zero count. Resolve the refusal, reopen if needed and
+explicitly repeat the observation.
+
 ## Browse retained work by stored state
 
 `query(*, state=None, offset=0, limit=50)` returns a frozen
@@ -437,14 +469,14 @@ From the checkout with Python 3.13+ and pytest:
 
 ```powershell
 $env:PYTHONPATH = (Join-Path (Get-Location) 'src')
-python -B -m pytest tests/test_queue_query.py tests/test_durable_queue.py -q -p no:cacheprovider
+python -B -m pytest tests/test_queue_counts.py tests/test_queue_query.py tests/test_durable_queue.py -q -p no:cacheprovider
 ```
 
 Also run `tests/test_queue_policy.py` and `tests/test_scheduler.py` as consumer
 regressions. The queue-policy suite includes installed-artifact assertions:
 source-only imports do not satisfy those prerequisites. Follow the temporary
-wheel installation instructions in [development](development.md) and run all
-three suites against that installation, retaining the source-run result separately.
+wheel installation instructions in [development](development.md) and run these
+suites against that installation, retaining the source-run result separately.
 
 The tests use real temporary SQLite files, separate concurrent handles, a native
 transaction refusal and a child that calls `os._exit` after writing an independent
@@ -477,3 +509,9 @@ store/effect preimage after every selection. They observe delegated real SQL/dec
 substantial unrelated bodies, synchronize a writer commit after the revision
 read, and verify detached pages, unchanged meta/items/effect preimages, native
 read failures, reopen discovery and a separate host-evidenced reconciliation.
+Count tests use independently authored stored rows and literal SQL counts, deny
+body-column reads and instrument decoding over large envelopes, and force a
+second handle to commit between revision and aggregate reads using barriers.
+They check complete row preservation, expired stored leases, native failures and
+explicit reopen, and build a wheel into an isolated temporary target to exercise
+the public observation through close/reopen outside the source checkout.

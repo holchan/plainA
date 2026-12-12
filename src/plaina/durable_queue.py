@@ -100,6 +100,15 @@ class QueuePage:
 
 
 @dataclass(frozen=True)
+class QueueCounts:
+    """Stored occupancy at one revision; the counts dictionary is detached."""
+
+    revision: int
+    total: int
+    counts: dict[str, int]
+
+
+@dataclass(frozen=True)
 class Claims:
     """Only the items admitted by this claim, in policy order."""
 
@@ -331,6 +340,15 @@ class DurableQueue:
             revision = self._revision(db)
             item = self._item(db.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone())
             return ItemSnapshot(revision, item)
+
+    def counts(self) -> QueueCounts:
+        """Count all stored states without decoding bodies or evaluating leases."""
+        with self._transaction() as db:
+            revision = self._revision(db)
+            counts = dict.fromkeys(_STATES, 0)
+            for state, count in db.execute("SELECT state,count(*) FROM items GROUP BY state"):
+                counts[state] = count
+            return QueueCounts(revision, sum(counts.values()), counts)
 
     def query(self, *, state: str | None = None, offset: int = 0, limit: int = 50) -> QueuePage:
         """Browse stored state without recovering work or decoding unrelated bodies.
