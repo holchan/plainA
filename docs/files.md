@@ -188,14 +188,22 @@ its request or completing host-owned recovery permits a later occurrence.
 
 ## Rediscover retained captures
 
-Use `store.query_captures(*, file=None, offset=0, limit=50)` to discover retained
+Use `store.query_captures(*, file=None, parent=None, offset=0, limit=50)` to discover retained
 passages without rereading their bodies or current external files. `file=None`
 includes every capture, including captures retained without a File (for example,
-derived text or retained node source). A File filter is an exact
+derived text or retained node source). File and parent filters are exact
 `{"workspace": "...", "object": "..."}` Ref in the same workspace. A foreign Ref
-gives `missing_reference`; a valid unknown local File gives an empty page.
+gives `missing_reference`; a valid unknown local Ref gives an empty page.
 Malformed Ref shapes or non-string/empty Ref fields give `invalid_command`, and
 unpaired Unicode surrogates give `invalid_utf8`, before SQL is queried.
+
+`parent=parent_ref` selects only immediate children whose stored `parent` is that
+capture. It excludes the parent itself, grandchildren and captures that merely
+list it in `derived_from`. File and parent filters combine with AND. Omitted or
+null `parent` imposes no parent restriction; it does not select only root captures.
+For example, `store.query_captures(file=file_ref, parent=parent_ref, limit=10)`
+browses that parent's immediate descendants within one File. This is metadata
+selection, without ancestry traversal or capture-body resolution.
 
 `offset` is a nonnegative built-in integer and `limit` is a built-in integer in
 1..100, inclusive. Booleans, subclasses and other numeric types are refused with
@@ -237,7 +245,7 @@ if page["entries"]:
 
 ### Compose the capture catalogue node
 
-`capture_catalog_definition(code)` declares an ordinary empty-state read node
+`capture_catalog_definition(code, include_parent=True)` declares an ordinary empty-state read node
 with `local_read`, a `run` action, required tagged JSON object `request` and tagged
 JSON `value` output. Retain the actual installed `plaina.sources` bytes and pin
 their source digest and installed artifact in Code as for the File catalogue,
@@ -245,10 +253,23 @@ using `entrypoint="execute_capture_catalog"`. Publish/place/connect through the
 existing Runtime commands; connect its output to JSON Select with path
 `["entries"]` to compose the metadata observations.
 
-The request Value is `{"kind":"json","value":{"file":file_ref,"offset":0,
-"limit":10}}`, inside the ordinary input Observation. Only `file`, `offset` and
-`limit` are accepted. `{}` uses the direct API defaults; explicit `file:null`
-also selects captures without Files. The output is
+The default `capture_catalog_definition(code)` preserves the original request
+port schema accepting only `file`, `offset` and `limit`, so existing connected
+request producers continue to bind. To use `parent`, publish a declaration with
+`include_parent=True` and connect a producer declaring the same tagged JSON
+schema with optional `file`, `offset`, `limit` and `parent` properties (each `{}`,
+with `additionalProperties:false`). Literal settings and submitted requests on
+that declaration also accept `parent`. Graph bindings still require identical
+schemas; an existing producer can keep its original declaration or be republished
+with the extended schema together with its consumer. Previously retained code
+and definitions remain pinned; publication does not rewrite saved executions.
+
+The request Value is `{"kind":"json","value":{"file":file_ref,"parent":parent_ref,
+"offset":0,"limit":10}}`, inside the ordinary input Observation. On the parent-enabled
+declaration only `file`,
+`parent`, `offset` and `limit` are accepted. `{}` uses the direct API defaults;
+explicit `file:null` imposes no File restriction and `parent:null` imposes no parent
+restriction. The output is
 `{"kind":"json","value":page}`. The complete bounded request is validated and
 detached before one metadata query per valid evaluation. Strict JSON and Runtime
 observation/retention budgets still apply: even 100 valid metadata entries can
