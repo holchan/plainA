@@ -1,11 +1,13 @@
-"""Bounded, detached graph selection edits without storage or execution."""
+"""Bounded, detached graph edits and a pure retained selection leaf."""
 
-from __future__ import annotations
+# Eager annotations let these dataclasses load before the retained leaf module
+# is registered, as required by the existing source-loading ABI.
 
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from plaina.api import ApiError, detached, validate_record, validate_schema
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
 MAX_NODES = 1_000
@@ -210,6 +212,62 @@ def copy_selection(graph: dict, selected_node_ids: list[str]) -> CopyResult:
         elif source or target:
             excluded.append(edge["id"])
     return CopyResult({"nodes": nodes, "edges": edges}, tuple(excluded))
+
+
+def _selection_value_type() -> dict:
+    return {"type": "object", "required": ["kind", "value"],
+            "additionalProperties": False,
+            "properties": {"kind": {"const": "json"}, "value": {"type": "object"}}}
+
+
+def selection_definition(code: dict) -> dict:
+    """Declare a pure selection leaf backed by a caller-retained source record.
+
+    Runtime owns validation, evaluation and explicit capture. Construction does
+    not register, read, execute or adopt any graph or presentation.
+    """
+    code = detached(code)
+    code["entrypoint"] = "execute_selection"
+    return {
+        "ports": [
+            {"id": "run", "direction": "in", "mode": "action",
+             "cardinality": "one", "type": {"type": "null"}},
+            {"id": "request", "direction": "in", "mode": "value",
+             "cardinality": "one", "type": _selection_value_type()},
+            {"id": "value", "direction": "out", "mode": "value",
+             "cardinality": "one", "type": _selection_value_type()},
+        ],
+        "defaults": {},
+        "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
+        "execution": {"behavior": "pure", "effects": []},
+        "implementation": {"kind": "python", "code": code},
+    }
+
+
+def execute_selection(context, inputs):
+    """Detach the complete tagged request, then extract without adopting it."""
+    if type(inputs) is not dict or set(inputs) != {"request"}:
+        raise ApiError("invalid_result", "Graph selection requires one request input")
+    observation = inputs["request"]
+    if type(observation) is not dict or "value" not in observation:
+        raise ApiError("invalid_result", "Graph selection requires a request observation")
+    try:
+        tagged = decode_json(encode_json(observation["value"], limits=GRAPH_LIMITS),
+                             limits=GRAPH_LIMITS)
+        validate_record("Observation", observation, "invalid_result")
+        validate_schema(_selection_value_type(), tagged, "invalid_result")
+        request = tagged["value"]
+        if set(request) != {"graph", "selected_node_ids"}:
+            raise ApiError("invalid_result", "Selection request requires exactly graph and selected_node_ids")
+        copied = copy_selection(request["graph"], request["selected_node_ids"])
+        result = {"kind": "json", "value": {
+            "graph": copied.graph, "excluded_edge_ids": list(copied.excluded_edge_ids)}}
+        encode_json(result, limits=GRAPH_LIMITS)
+        return {"value": result}
+    except (ClipboardError, SerializationError) as error:
+        code = ("size_limit" if error.code in {"byte_limit", "depth_limit", "value_limit", "graph_limit"}
+                else "invalid_result")
+        raise ApiError(code, "Graph selection rejected: " + error.code) from None
 
 
 def paste_selection(
