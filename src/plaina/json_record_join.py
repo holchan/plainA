@@ -1,11 +1,12 @@
-"""Bounded exact-key inner joins for supplied JSON records."""
+"""Bounded exact-key inner and left joins for supplied JSON records."""
 
 import math
 
 from plaina.api import ApiError, detached
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
-__all__ = ["join_records", "join_definition", "execute_join"]
+__all__ = ["join_records", "left_join_records", "join_definition", "execute_join",
+           "execute_left_join"]
 
 _LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 _MESSAGE = "JSON record join rejected the request"
@@ -37,6 +38,15 @@ def join_records(left, right, left_key, right_key):
     Keys are literal top-level fields. Every supplied row is validated, including
     unmatched rows and the nonempty operand when its peer is empty.
     """
+    return _join_records(left, right, left_key, right_key, keep_unmatched=False)
+
+
+def left_join_records(left, right, left_key, right_key):
+    """Return complete ordered pairs, retaining unmatched left rows with null right."""
+    return _join_records(left, right, left_key, right_key, keep_unmatched=True)
+
+
+def _join_records(left, right, left_key, right_key, *, keep_unmatched):
     if (type(left) is not list or type(right) is not list
             or type(left_key) is not str or type(right_key) is not str):
         raise ApiError("invalid_command", _MESSAGE)
@@ -57,7 +67,10 @@ def join_records(left, right, left_key, right_key):
         index.setdefault(_scalar_key(record[right_key]), []).append(record)
     result = []
     for record in request["left"]:
-        for match in index.get(_scalar_key(record[left_key]), ()):
+        matches = index.get(_scalar_key(record[left_key]), ())
+        if not matches and keep_unmatched:
+            matches = (None,)
+        for match in matches:
             if len(result) == 1024:
                 raise ApiError("size_limit", _MESSAGE)
             result.append({"left": record, "right": match})
@@ -66,10 +79,12 @@ def join_records(left, right, left_key, right_key):
     return _copy({"kind": "json", "value": result})["value"]
 
 
-def join_definition(code):
+def join_definition(code, operation="inner"):
     """Declare a stateless pure leaf without publishing or evaluating anything."""
+    if type(operation) is not str or operation not in ("inner", "left"):
+        raise ApiError("invalid_command", _MESSAGE)
     code = detached(code)
-    code["entrypoint"] = "execute_join"
+    code["entrypoint"] = "execute_join" if operation == "inner" else "execute_left_join"
     json_schema = {"type": "object", "required": ["kind", "value"],
                    "additionalProperties": False,
                    "properties": {"kind": {"const": "json"}, "value": {}}}
@@ -98,5 +113,12 @@ def join_definition(code):
 def execute_join(context, inputs):
     """Consume ordinary Runtime Observations and emit tagged JSON."""
     return {"value": {"kind": "json", "value": join_records(
+        inputs["left"]["value"]["value"], inputs["right"]["value"]["value"],
+        inputs["left_key"]["value"]["value"], inputs["right_key"]["value"]["value"])}}
+
+
+def execute_left_join(context, inputs):
+    """Consume ordinary Runtime Observations and retain unmatched left records."""
+    return {"value": {"kind": "json", "value": left_join_records(
         inputs["left"]["value"]["value"], inputs["right"]["value"]["value"],
         inputs["left_key"]["value"]["value"], inputs["right_key"]["value"]["value"])}}
