@@ -210,8 +210,9 @@ existing verbatim text and fallback behavior, including whitespace-only strings.
 Status, receipt, label and ID text never supplies a dispatch match. Dispatch does
 not change execution status classification or summary counts.
 
-Clear filters resets all three selectors and search, restores all rows and focuses
-the search field. All four controls have visible labels and keyboard access.
+Clear filters resets all three filter selectors and search, restores all rows and
+focuses the search field. It retains the independent **Execution order** choice.
+All controls have visible labels and keyboard access.
 The summary counts always cover the full supplied snapshot; **Showing** and the
 no-match explanation describe the result of all active predicates.
 An empty snapshot and a filter with no matches have distinct explanations.
@@ -225,10 +226,29 @@ option stays selected and the filter matches no rows; a later snapshot containin
 that value shows matching rows without another selection, subject to the other
 filters. This also applies while the supplied snapshot is empty.
 A rejected replacement leaves the accepted snapshot, options and filters usable.
-Rows retain DOM identity by execution ID
-and follow the supplied array order. The host controls snapshot ordering and
-delivery cadence; there is no polling, fetching, model call, event subscription,
-execution cancellation or persistence. All supplied rows are rendered, so hosts
+Rows retain DOM identity by execution ID. **Execution order** defaults to
+**Supplied order**, preserving the exact accepted array order. Choose **Started
+oldest first** or **Started newest first** to order the supplied observations by
+`startedAt`. Both modes retain supplied relative order for equal instants and
+place missing or invalid starts last, also in supplied relative order. Zoned
+timestamps compare by represented instant; zero milliseconds is a known start.
+Local dates, numeric strings, impossible calendar dates and nonfinite numbers
+remain unknown under the existing timestamp rules. Labels, IDs, finishes,
+elapsed time, receipts and dispatch do not determine order. Elapsed-time ticks
+never reorder rows.
+
+The order choice belongs to each mount, survives successful refresh, empty or
+filtered-out snapshots and Clear filters, and is never persisted. A refresh
+recomputes ties from its new supplied sequence without sorting caller arrays.
+Rejected replacements preserve the prior rows, filters and order. Reordering
+retains row/disclosure DOM, open details, focus and table scroll where geometry
+permits. Ordering composes with all four filter predicates; summary totals still
+cover the entire snapshot and Showing still counts matching rows. Changing order
+does not query history, infer missing starts or invoke host commands.
+
+The host controls snapshot delivery cadence; there is no polling, fetching,
+model call, event subscription, execution cancellation or persistence.
+All supplied rows are rendered, so hosts
 should provide a bounded history rather than an unbounded event log.
 
 ## Browser verification
@@ -237,7 +257,7 @@ From the repository root, with Node.js 22+ (built-in `WebSocket`) and Chrome,
 Chromium or Edge installed:
 
 ```powershell
-node --test tests/browser/test_dashboard_search.mjs tests/browser/test_dashboard.mjs
+node --test tests/browser/test_dashboard_order.mjs tests/browser/test_dashboard.mjs tests/browser/test_dashboard_search.mjs
 ```
 
 Set `PLAINA_BROWSER` to an executable path if it is outside the known platform
@@ -249,7 +269,10 @@ uses real mouse/keyboard events and checks rendering, filtering, missing metrics
 receipt/dispatch distinctions, clock updates, refresh stability, state ownership,
 captured identity/error search, excluded placeholders and payloads, native
 disclosure input, hostile strings and cleanup. Search scenarios also observe zero
-network requests and host submission callbacks.
+network requests and host submission callbacks. Order scenarios cover native
+pointer and Tab/arrow/Enter selection, stable ties and unknown starts, equivalent
+timezone offsets, frozen and rejected refreshes, filters, returning snapshots,
+retained disclosures/focus/scroll and independent mount cleanup with no requests.
 Test diagnostics identify Node/Chromium versions, asset paths and served JS/CSS
 SHA-256 hashes.
 Missing prerequisites fail visibly; no browser scenarios are silently skipped.
