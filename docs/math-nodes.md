@@ -1,6 +1,6 @@
 # Arithmetic and comparison nodes
 
-Import `calculate`, `sum_values`, `minimum_values`, `maximum_values` and
+Import `calculate`, `sum_values`, `product_values`, `minimum_values`, `maximum_values` and
 `math_definition` from `plaina.math_nodes`. These are
 ordinary local Python capabilities with no network, model, file access or mutable
 execution state. Runtime owns activation, input resolution, captured source,
@@ -73,6 +73,30 @@ after acceptance leaves a failed execution with an error and no published output
 Inspect that execution, correct the inputs and submit a new occurrence. A saved
 output is an observation of the original calculation and does not recompute it.
 
+### Ordered products
+
+`product_values(values)` accepts a built-in list of at most **1024** finite
+built-in integers/floats. It validates every factor before multiplication, then
+folds strictly left from integer `1` using `calculate("multiply", ...)`. The list
+is unchanged; duplicates and signed floating zero are preserved. Containers,
+subclasses, booleans, coercible values and nonfinite factors have the same
+sanitized `invalid_command` boundary as the other list operations.
+
+| Call | Result |
+| --- | --- |
+| `product_values([])` | `1` (integer) |
+| `product_values([2, -3, 4])` | `-24` (integer) |
+| `product_values([2**60 + 1, 3])` | `3458764513820540931` (exact integer) |
+| `product_values([-0.0, 2])` | `-0.0` |
+| `product_values([1e308, 1e-308, 2.0])` | `1.9999999999999998` |
+
+Every intermediate multiplication must remain finite. `[1e308, 2.0, 1e-308]`
+and `[1e308, 2.0, 0]` raise `invalid_result` at the second factor. Zero never
+short-circuits validation or arithmetic: `[0, True]` is invalid, and
+`[0.0, 10**400]` fails on integer-to-float conversion overflow. Invalid factors
+are detected before arithmetic even in `[1e308, 2.0, "bad"]`. No partial product
+is returned. Use `product_values` for a list; `calculate` retains its binary API.
+
 ### Ordered minima and maxima
 
 `minimum_values(values)` and `maximum_values(values)` select the smallest and
@@ -127,6 +151,11 @@ sorts by those values, independently of node placement or connection storage
 order. Repeated values and multiple bindings from the same producer are retained.
 An unconnected Sum totals the empty list to integer zero.
 
+`math_definition(code, "product")` has exactly Sum's pure, stateless
+`run`/`values`/`value` interface, with the same many-number element schema and
+numeric output. Its retained entrypoint is `execute_product`. An unconnected
+Product returns integer one.
+
 `math_definition(code, "minimum")` and `math_definition(code, "maximum")` have
 the same ports as Sum: `run`, a `many` input `values` using the tagged number
 element schema, and one tagged numeric `value` output. They have no defaults,
@@ -180,6 +209,31 @@ leaves a failed occurrence with no outputs. Correct the producer value or reduce
 the number/magnitude of connected inputs, then submit a new explicit occurrence.
 Replaying the failed command does not retry it with edited values. The 1024-member
 fold bound does not enlarge Runtime's graph or retained-byte limits.
+
+For a retained product workflow, publish `math_definition(code, "product")`
+using a FileStore capture of the installed module bytes, then place three numeric
+producers and connect their outputs to Product `values`. For factors
+`[2**60 + 1, 3, 1]`, give the bindings orders 10, 20 and 30, regardless of
+placement or connection storage order. Connect Product `value` to Greater Than
+`left`; supplying `3458764513820540930` at `right` produces `true`. Preview,
+placement, wiring and state editing create no occurrences or downstream effects.
+An effectful consumer needs its own explicit action.
+
+Run Product once with a new command identity to retain integer
+`3458764513820540931`, the ordered consumed factors, their definition/state
+source revisions and the captured calculation code. Change the third producer
+from `1` to `2` with `state.compare_set`, then deliberately run with another
+identity to retain `6917529027641081862`. Reopen the workspace and read each
+`execution_output`: the first result and its original inputs/provenance remain
+unchanged. Replaying either original command identity returns its original receipt
+without another occurrence or effect.
+
+For factors `[1e308, 2.0, 0]`, an admitted Run retains a failed execution with
+`invalid_result` and `outputs: null`. Inspect that failure, change the second
+producer to `0.5`, and submit a new command identity to retain `0.0`. The earlier
+failure remains inspectable after reopen; replaying its command does not retry
+with corrected factors. Product's 1024-factor bound does not increase Runtime's
+graph, serialization or retained-byte limits.
 
 Minimum and Maximum likewise preserve ordered consumed inputs and sources on an
 explicit run. Current evaluation creates no occurrence or downstream sink effect;
@@ -323,6 +377,11 @@ the original saved result and verifies a later failed occurrence cannot replace
 it. Ordered Sum tests connect three numeric producers in a different storage
 order, capture the consumed list and propagated sources, compose a comparison,
 and exercise state edits, reopen/replay and explicit sink behavior.
+Product tests additionally cover the integer identity, exact integer and Fraction
+oracles, signed zero, full validation before arithmetic, order-sensitive overflow
+and zero without short-circuiting. Installed product workflows assert exact
+ordered input sources, captured definitions/code, occurrence counts and durable
+failure/correction receipts.
 Extrema tests additionally check first-equal types and signed-zero bytes, exact
 1024-member lists, full validation, range/comparator composition, empty-selection
 recovery and original saved evidence after state changes and reopen. There are no
