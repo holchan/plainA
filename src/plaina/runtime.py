@@ -696,11 +696,11 @@ class Runtime:
                 return prior
             ancestors = self._check_child(connection, args, nodes)
             self._admit(connection, ancestors, size)
-            # Saved child results retain historical state provenance. Only fresh
-            # state reads govern child admission; root provenance checks stay intact.
-            # Definition sources still name immutable records in the pinned closure.
+            # Saved results retain historical state provenance in root and child
+            # inputs. Only state read during this resolution governs admission;
+            # definition sources still name immutable retained records.
             for source in _sources([*inputs.values(), *gates, {"sources": evaluation.state_sources}]):
-                if source["kind"] == "state" and (parent_ref is None or source in evaluation.state_sources):
+                if source["kind"] == "state" and source in evaluation.state_sources:
                     revision, _ = self.workspace.cell(connection, source["ref"], "state")
                     self._equal_revision(revision, source["revision"])
                 elif source["kind"] == "definition":
