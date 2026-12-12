@@ -30,7 +30,8 @@ The state is plain JSON:
 
 Each node ID is unique, and port IDs are unique within their node. Positions are
 finite canvas coordinates. An edge must point from an `out` port to an `in` port; invalid initial state or
-`setState` input throws a `TypeError` and leaves the current view intact.
+`setState` input throws a `TypeError` and leaves the current view intact,
+including any selected group, provisional gesture and retained failed proposal.
 
 Mounting returns `{setState(nextState), destroy()}`. The component copies state
 at the boundary, so later edits to the caller's object or to an `onChange`
@@ -46,7 +47,9 @@ cancelled gestures, and invalid updates do not call it. The host owns persistenc
 accept or override the proposed edit through `setState`, including synchronously
 inside `onChange`. The supplied graph wins without another callback. If a node
 card has focus, replacement restores focus and selection to that node's stable
-ID when it still exists. Invalid replacement leaves the usable graph intact.
+ID when it still exists, as a singleton. The mount-local group is cleared by
+valid replacement; the host owns adoption of each complete proposal. Invalid
+replacement leaves the usable graph intact.
 
 If the synchronous `onChange` callback throws, the visible edit stays in place.
 An edit reporting indicator says the outcome is unconfirmed and offers a
@@ -76,17 +79,40 @@ recovery performs no Run, storage or network operation of its own.
 
 ## Interaction
 
-- Drag a node with the primary pointer. Pointer capture keeps coordinates stable
+- Shift plus a primary card press toggles membership in a mount-local node set.
+  Tab to a card and press Control+Space or Command+Space to toggle it by keyboard.
+  Exactly one command modifier is required, without Shift, Alt or AltGraph;
+  held Space keydowns do not toggle again until release. Host-cancelled and
+  composing keys are ignored using the guards below. Toggling does not move,
+  connect, report an edit or Run. Selected cards have a visible selection border
+  and an accessible pressed state; the dashed focus outline is separate.
+  Tab and other focus navigation preserve an explicitly toggled set, including
+  empty and singleton sets. Ordinary card focus otherwise selects that card.
+  An ordinary press on an unselected card establishes a singleton; pressing a
+  selected card preserves its group for dragging. Clicking the background clears
+  selection. Clicking a connection selects only that connection and clears the
+  node set; Enter/Space on a focused connection also selects it explicitly.
+  Selecting nodes clears connection selection.
+- Drag any selected node with the primary pointer to move the entire set by
+  the same world delta, preserving relative geometry and all connections.
+  Release reports one detached final graph, without snapping or allocating IDs.
+  Pointer capture keeps coordinates stable
   when the pointer leaves the viewport, including while zoomed. Press Escape to
-  cancel the current node or pan gesture.
-- Tab to a node card, then use ArrowLeft/Right/Up/Down to move it by one canvas
+  cancel the current node or pan gesture. Escape, pointer cancellation, lost
+  capture, Fit graph, valid `setState`, Retry edit and destroy roll back every
+  provisional member and release capture without a later stale release edit.
+- Tab to a selected card, then use ArrowLeft/Right/Up/Down to move its set by one canvas
   unit; Shift plus an arrow moves it by ten. Each accepted keydown, including
-  each held-key repeat, emits one detached `onChange` snapshot, selects that node
-  and retains card focus. Deltas use graph coordinates regardless of zoom, pan
+  each held-key repeat, emits one detached `onChange` snapshot and retains
+  selection and card focus. A focused unselected card moves alone and becomes
+  the singleton. Deltas use graph coordinates regardless of zoom, pan
   or native viewport scroll. Ports, connections and the background are not
   movement targets. Control, Meta, Alt, AltGraph, host-cancelled events and IME
   composition suppress movement, as do pending pointer gestures or keyboard
-  port connections. Nonfinite resulting coordinates are rejected without an edit.
+  port connections. Every member's resulting coordinates must be finite before
+  any group movement is applied. An invalid pointer delta restores the complete
+  gesture preimage; a later corrected move remains usable. Nonfinite keyboard
+  results leave the whole group unchanged without an edit.
   Positioning is presentation only: it never runs nodes or changes connections,
   and the host owns acceptance and persistence.
 - Drag from either port to the opposite direction. The view normalizes the
@@ -94,9 +120,10 @@ recovery performs no Run, storage or network operation of its own.
   duplicate connections, and reports accepted wires through `onChange`.
   Keyboard users can focus a port and press Enter, focus the other port, and
   press Enter again.
-- Click a node or connection to select it. Delete/Backspace or the toolbar's
-  Delete selection button removes the selection; deleting a node also removes
-  its incident connections.
+- Delete/Backspace or the toolbar's Delete selection button removes the complete
+  node set and every incident connection once, in one `onChange` snapshot.
+  Surviving nodes and connections keep their collection order and data. With a
+  connection selected, deletion removes just that connection.
 - Canvas Delete/Backspace, Escape, and Enter/Space on node cards or connections
   require no Shift, Control, Meta or Alt modifier. Like arrow positioning, they
   ignore keys already cancelled by the host, active composition in this mount,
@@ -150,9 +177,10 @@ recovery performs no Run, storage or network operation of its own.
   delta and wheel zoom holds the point under the pointer even when moving or
   shrinking distant content reduces the scrollable area. This also works while
   zoomed. Escape restores the position from the start of a node or pan gesture.
-- Run calls `onRun([selectedNodeId])` for a selected node, or
-  `onRun(allNodeIds)` with no node selected. It is the only execution callback;
-  editing and view changes never run the graph.
+- Run calls `onRun(selectedNodeIds)` in accepted graph order, independent of
+  toggle order, or `onRun(allNodeIds)` with no nodes selected (including single
+  connection selection). It first rolls back any unfinished gesture. It is the
+  only execution callback; editing and view changes never run the graph.
 
 Visible labels and status messages use `textContent`. Nodes, ports, connections,
 the canvas workspace, Run, zoom controls, and deletion have accessible names or

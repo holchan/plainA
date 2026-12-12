@@ -144,6 +144,8 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     target.addEventListener(type, handler, { ...options, signal: events.signal });
   const view = { panX: 0, panY: 0, zoom: 1 };
   let selection = null;
+  // Explicit toggles keep even empty/singleton membership independent of focus.
+  let groupSelection = false;
   let interaction = null;
   let destroyed = false;
   let failedProposal = null;
@@ -151,6 +153,8 @@ export function mountCanvas({ container, state, onChange, onRun }) {
   let edgeSequence = 0;
   let pendingPort = null;
   let composing = false;
+  let toggleHeld = false;
+  let selectingByPointer = false;
   const nodeElements = new Map();
   const portElements = new Map();
   const edgeElements = new Map();
@@ -211,6 +215,7 @@ export function mountCanvas({ container, state, onChange, onRun }) {
       const card = makeElement(document, 'article', 'plaina-canvas-node');
       card.dataset.node = node.id;
       card.tabIndex = 0; card.setAttribute('aria-label', `Node ${node.label}`);
+      card.setAttribute('role', 'button');
       const title = makeElement(document, 'h3', 'plaina-canvas-node-title', node.label);
       card.append(title);
       const portsBox = makeElement(document, 'div', 'plaina-canvas-ports');
@@ -230,7 +235,9 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     for (const node of snapshot.nodes) {
       const card = nodeElements.get(node.id);
       card.style.left = `${node.x}px`; card.style.top = `${node.y}px`;
-      card.classList.toggle('is-selected', selection?.kind === 'node' && selection.id === node.id);
+      const selected = selection?.kind === 'node' && selection.ids.has(node.id);
+      card.classList.toggle('is-selected', selected);
+      card.setAttribute('aria-pressed', String(Boolean(selected)));
       for (const [id, button] of portElements.get(node.id)) {
         const active = pendingPort?.node === node.id && pendingPort.port === id;
         button.setAttribute('aria-pressed', String(active));
@@ -259,11 +266,37 @@ export function mountCanvas({ container, state, onChange, onRun }) {
       preview.setAttribute('d', interaction.port.direction === 'out' ? curvePath(anchor, end) : curvePath(end, anchor));
     }
     remove.disabled = !selection;
-    run.setAttribute('aria-label', selection?.kind === 'node' ? 'Run selected node' : 'Run all nodes');
+    run.setAttribute('aria-label', selection?.kind === 'node'
+      ? (selection.ids.size === 1 ? 'Run selected node' : 'Run selected nodes') : 'Run all nodes');
     zoomReset.textContent = `${Math.round(view.zoom * 100)}%`;
   }
 
-  function select(kind, id) { selection = { kind, id }; paint(); }
+  function select(kind, id) {
+    groupSelection = false;
+    selection = kind === 'node' ? { kind, ids: new Set([id]) } : { kind, id };
+    paint();
+  }
+
+  function toggleNode(id) {
+    groupSelection = true;
+    const ids = selection?.kind === 'node' ? new Set(selection.ids) : new Set();
+    if (!ids.delete(id)) ids.add(id);
+    selection = ids.size ? { kind: 'node', ids } : null;
+    paint();
+  }
+
+  function selectedPositions(id) {
+    const ids = selection?.kind === 'node' && selection.ids.has(id) ? selection.ids : new Set([id]);
+    return snapshot.nodes.filter(node => ids.has(node.id)).map(({ id, x, y }) => ({ id, x, y }));
+  }
+
+  function translate(positions, dx, dy) {
+    // Validate the whole proposal before changing even one member.
+    const next = positions.map(node => ({ id: node.id, x: node.x + dx, y: node.y + dy }));
+    if (!next.every(node => finiteNumber(node.x) && finiteNumber(node.y))) return false;
+    for (const position of next) Object.assign(nodeById(position.id), position);
+    return true;
+  }
 
   function newEdgeId() {
     const used = new Set(snapshot.edges.map(edge => edge.id));
@@ -286,6 +319,7 @@ export function mountCanvas({ container, state, onChange, onRun }) {
       id: newEdgeId(), source: { node: source.node, port: source.port }, target: { node: target.node, port: target.port },
     }] };
     selection = { kind: 'edge', id: snapshot.edges[snapshot.edges.length - 1].id };
+    groupSelection = false;
     status.textContent = 'Ports connected.';
     viewport.focus({ preventScroll: true });
     paint(); emit();
@@ -295,8 +329,7 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     const current = interaction;
     interaction = null; pendingPort = null;
     if (current?.type === 'node') {
-      const node = nodeById(current.id);
-      if (node) { node.x = current.x; node.y = current.y; }
+      translate(current.positions, 0, 0);
     } else if (current?.type === 'pan') {
       view.panX = current.panX; view.panY = current.panY;
     }
@@ -416,7 +449,18 @@ export function mountCanvas({ container, state, onChange, onRun }) {
   }
 
   listen(viewport, 'pointerdown', event => {
-    if (interaction || (event.button !== 0 && event.button !== 1)) return;
+    if (event.defaultPrevented || interaction || (event.button !== 0 && event.button !== 1)) return;
+    const nodeElement = event.target.closest?.('.plaina-canvas-node');
+    if (event.button === 0 && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
+        && !event.getModifierState('AltGraph') && nodeElement && nodeElements.get(nodeElement.dataset.node) === nodeElement) {
+      event.preventDefault();
+      pendingPort = null;
+      selectingByPointer = true;
+      nodeElement.focus({ preventScroll: true });
+      selectingByPointer = false;
+      toggleNode(nodeElement.dataset.node);
+      return;
+    }
     event.preventDefault();
     viewport.focus({ preventScroll: true });
     pendingPort = null; status.textContent = '';
@@ -430,18 +474,17 @@ export function mountCanvas({ container, state, onChange, onRun }) {
       status.textContent = 'Drop on a port with the opposite direction. Escape cancels.';
       paint(); return;
     }
-    const nodeElement = event.target.closest?.('.plaina-canvas-node');
     if (nodeElement) {
       const node = nodeById(nodeElement.dataset.node); if (!node) return;
       absorbScroll();
-      select('node', node.id);
+      if (selection?.kind !== 'node' || !selection.ids.has(node.id)) select('node', node.id);
       nodeElement.focus({ preventScroll: true });
       const world = pointerWorld(event, viewport, view);
-      interaction = { type: 'node', pointerId: event.pointerId, id: node.id, x: node.x, y: node.y, dx: world.x - node.x, dy: world.y - node.y, moved: false };
+      interaction = { type: 'node', pointerId: event.pointerId, positions: selectedPositions(node.id), world, moved: false };
       viewport.setPointerCapture(event.pointerId); return;
     }
     if (event.target.closest?.('.plaina-canvas-edge')) { select('edge', event.target.closest('.plaina-canvas-edge').dataset.edge); return; }
-    selection = null; paint(); startPan(event);
+    selection = null; groupSelection = false; paint(); startPan(event);
   });
   listen(viewport, 'pointermove', event => {
     if (!interaction || event.pointerId !== interaction.pointerId) return;
@@ -450,12 +493,12 @@ export function mountCanvas({ container, state, onChange, onRun }) {
       if (Math.abs(dx) + Math.abs(dy) > 2) interaction.moved = true;
       view.panX = interaction.panX + dx; view.panY = interaction.panY + dy; paint();
     } else if (interaction.type === 'node') {
-      const world = pointerWorld(event, viewport, view); const node = nodeById(interaction.id);
-      if (node) {
-        node.x = world.x - interaction.dx; node.y = world.y - interaction.dy;
-        interaction.moved = node.x !== interaction.x || node.y !== interaction.y;
-        paint();
-      }
+      const world = pointerWorld(event, viewport, view);
+      const dx = world.x - interaction.world.x; const dy = world.y - interaction.world.y;
+      const accepted = translate(interaction.positions, dx, dy);
+      if (!accepted) translate(interaction.positions, 0, 0);
+      interaction.moved = accepted && (dx !== 0 || dy !== 0);
+      paint();
     } else if (interaction.type === 'connect') {
       interaction.end = pointerWorld(event, viewport, view); paint();
     }
@@ -489,13 +532,21 @@ export function mountCanvas({ container, state, onChange, onRun }) {
       paint(); return;
     }
     const nodeElement = event.target.closest?.('.plaina-canvas-node');
-    if (nodeElement) { select('node', nodeElement.dataset.node); return; }
+    // Physical card presses already selected/toggled before a possible drag.
+    // Their trailing click must neither toggle again nor collapse the group.
+    if (nodeElement) {
+      if (event.detail === 0 && (selection?.kind !== 'node' || !selection.ids.has(nodeElement.dataset.node))) {
+        select('node', nodeElement.dataset.node);
+      }
+      return;
+    }
     const edgeElement = event.target.closest?.('.plaina-canvas-edge');
     if (edgeElement) select('edge', edgeElement.dataset.edge);
   });
   listen(viewport, 'focusin', event => {
     const edge = event.target.closest?.('.plaina-canvas-edge');
     const node = event.target.closest?.('.plaina-canvas-node');
+    if (groupSelection || selectingByPointer) return;
     if (edge) select('edge', edge.dataset.edge);
     else if (node) select('node', node.dataset.node);
   });
@@ -515,34 +566,44 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     if (!selection) return;
     cancelInteraction();
     if (selection.kind === 'node') {
-      const removed = selection.id; snapshot = { nodes: snapshot.nodes.filter(node => node.id !== removed), edges: snapshot.edges.filter(edge => edge.source.node !== removed && edge.target.node !== removed) };
+      const removed = selection.ids;
+      snapshot = { ...snapshot, nodes: snapshot.nodes.filter(node => !removed.has(node.id)),
+        edges: snapshot.edges.filter(edge => !removed.has(edge.source.node) && !removed.has(edge.target.node)) };
     } else snapshot = { ...snapshot, edges: snapshot.edges.filter(edge => edge.id !== selection.id) };
-    selection = null; viewport.focus({ preventScroll: true }); paint(); emit();
+    selection = null; groupSelection = false; viewport.focus({ preventScroll: true }); paint(); emit();
   }
   listen(root, 'compositionstart', () => { composing = true; });
   listen(root, 'compositionend', () => { composing = false; });
   listen(root, 'focusout', event => {
     // A compositionend outside this mount may never reach its listeners.
-    if (!root.contains(event.relatedTarget)) composing = false;
+    if (!root.contains(event.relatedTarget)) { composing = false; toggleHeld = false; }
   });
+  listen(root, 'keyup', event => { if (event.key === ' ' || event.code === 'Space') toggleHeld = false; });
+  listen(document.defaultView, 'blur', () => { toggleHeld = false; });
   listen(viewport, 'keydown', event => {
     if (event.defaultPrevented || composing || event.isComposing || event.keyCode === 229
-        || event.ctrlKey || event.metaKey || event.altKey || event.getModifierState('AltGraph')
+        || event.altKey || event.getModifierState('AltGraph')
         || destroyed || !root.isConnected) return;
+    const focused = [...nodeElements].find(([, card]) => card === event.target
+      && card === document.activeElement && viewport.contains(card));
+    if (event.key === ' ' && event.ctrlKey !== event.metaKey && !event.shiftKey) {
+      if (!focused || interaction || pendingPort || event.repeat || toggleHeld) return;
+      event.preventDefault(); toggleHeld = true;
+      toggleNode(focused[0]); return;
+    }
+    if (event.ctrlKey || event.metaKey) return;
     const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
     if (delta) {
       if (interaction || pendingPort
           || event.target !== document.activeElement) return;
       // Match the current card itself by identity, excluding ports and stale DOM.
-      const entry = [...nodeElements].find(([, card]) => card === event.target && viewport.contains(card));
+      const entry = focused;
       if (!entry) return;
       const node = nodeById(entry[0]);
       const step = event.shiftKey ? 10 : 1;
-      const x = node.x + delta[0] * step; const y = node.y + delta[1] * step;
-      if (!finiteNumber(x) || !finiteNumber(y)) return;
+      if (!translate(selectedPositions(node.id), delta[0] * step, delta[1] * step)) return;
       event.preventDefault();
-      node.x = x; node.y = y;
-      selection = { kind: 'node', id: node.id };
+      if (selection?.kind !== 'node' || !selection.ids.has(node.id)) select('node', node.id);
       paint();
       // A synchronous host setState owns the final graph; do no local writes after emit.
       emit(); return;
@@ -551,7 +612,9 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     if (event.key === 'Escape') { event.preventDefault(); cancelInteraction(); status.textContent = 'Gesture cancelled.'; return; }
     if (['Delete', 'Backspace'].includes(event.key) && selection) { event.preventDefault(); deleteSelection(); }
     if (['Enter', ' '].includes(event.key) && event.target.matches('.plaina-canvas-edge, .plaina-canvas-node')) {
-      event.preventDefault(); event.target.focus();
+      event.preventDefault();
+      if (edgeElements.get(event.target.dataset.edge) === event.target) select('edge', event.target.dataset.edge);
+      event.target.focus();
     }
   });
   listen(remove, 'click', deleteSelection);
@@ -562,7 +625,7 @@ export function mountCanvas({ container, state, onChange, onRun }) {
   });
   listen(run, 'click', () => {
     cancelInteraction();
-    onRun(selection?.kind === 'node' ? [selection.id] : snapshot.nodes.map(node => node.id));
+    onRun(snapshot.nodes.filter(node => selection?.kind !== 'node' || selection.ids.has(node.id)).map(node => node.id));
   });
   listen(zoomIn, 'click', () => { cancelInteraction(); view.zoom = Math.min(2.5, view.zoom * 1.1); paint(); });
   listen(zoomOut, 'click', () => { cancelInteraction(); view.zoom = Math.max(0.35, view.zoom / 1.1); paint(); });
@@ -584,13 +647,14 @@ export function mountCanvas({ container, state, onChange, onRun }) {
       const focusedNode = [...nodeElements].find(([, card]) => card === document.activeElement)?.[0];
       cancelInteraction();
       if (scene.contains(document.activeElement)) viewport.focus({ preventScroll: true });
-      snapshot = next; selection = null; status.textContent = ''; paint(true);
+      snapshot = next; selection = null; groupSelection = false; toggleHeld = false; status.textContent = ''; paint(true);
       if (focusedNode) nodeElements.get(focusedNode)?.focus({ preventScroll: true });
     },
     destroy() {
       if (destroyed) return;
-      destroyed = true; reportGeneration += 1; failedProposal = null;
-      events.abort(); layoutObserver.disconnect(); cancelInteraction(); root.remove();
+      reportGeneration += 1; failedProposal = null;
+      events.abort(); layoutObserver.disconnect(); cancelInteraction();
+      destroyed = true; root.remove();
       nodeElements.clear(); portElements.clear(); edgeElements.clear(); selection = null;
     },
   };
