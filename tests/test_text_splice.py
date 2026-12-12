@@ -381,8 +381,11 @@ def test_installed_wired_composition_retains_exact_revisions_across_reopen(tmp_p
             conflict["args"]["inputs"] = {"replacement": tagged("other", "text")}
             assert runtime.invoke(conflict)["error"]["code"] == "command_conflict"
         assert calls == [] and snapshot(runtime) == before and occurrences(runtime) == 2
-        assert runtime.read({"kind": "capture", "capture": code["source"]})["value"] == tagged(
-            (Path(__file__).resolve().parents[1] / "src/plaina/text_splice.py").read_text(encoding="utf-8"), "text")
+        source = (Path(__file__).resolve().parents[1] / "src/plaina/text_splice.py").read_bytes()
+        retained = runtime.read({"kind": "capture", "capture": code["source"]})["value"]
+        # Decode bytes directly so the oracle preserves checkout CR/LF exactly.
+        assert retained == tagged(source.decode("utf-8"), "text")
+        assert hashlib.sha256(retained["value"].encode("utf-8")).hexdigest() == code["sha256"]
         assert sink.read_bytes() == b"sink sentinel\x00\r\n"
 
 

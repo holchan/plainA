@@ -119,7 +119,9 @@ python -B -m pytest tests/test_text_splice.py -q -p no:cacheprovider
 ```
 
 The tests require installed artifact identity and compare installed module bytes
-against the candidate. They exercise real FileStore captures, public Runtime
+against the candidate. Reopened source captures must retain those exact bytes and
+their SHA-256, including LF or CRLF line endings without newline translation.
+They exercise real FileStore captures, public Runtime
 publication, independent SQLite readback, wired producers and Encode Text, an idle
 filesystem sink, exact retained evidence, replay, failure/correction, close/reopen,
 and real source/artifact mismatch refusals.
