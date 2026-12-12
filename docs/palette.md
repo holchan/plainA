@@ -26,10 +26,15 @@ array. Port IDs are unique within a definition. Each port has a nonempty `id`, a
 nonempty `label` and a `direction` of `in` or `out`. Additional definition fields
 remain available on the original object passed to `onSelect`.
 
-The search matches substrings of definition titles and port labels without regard
-to letter case. Leading and trailing query whitespace is ignored. It does not
-reorder or edit definitions and never calls `onSelect`. Use the
-search field with unmodified Arrow Up or Down to navigate results, Home or End to
+The search matches substrings of definition IDs, titles, port IDs and labels without
+regard to letter case. Leading and trailing query whitespace is ignored. IDs are
+matched literally, including punctuation and Unicode; they are not patterns or
+references to resolve. For example, a definition with ID `http-request`, title
+`Send` and an `authorization` port labelled `Credential` matches ` HTTP-REQ `,
+`AUTHORIZ` and `Credential`. Searching does not reorder or edit definitions and
+never calls `onSelect`. Search fields use the accepted snapshot: later caller
+mutations to IDs, titles or ports take effect only after a valid `setState`.
+Use the search field with unmodified Arrow Up or Down to navigate results, Home or End to
 reach the first or last result, and Enter to select the active result (the first match if
 none is active). Selection hides the results and returns focus to search before
 calling `onSelect` once with the original definition object. Arrow navigation
@@ -45,7 +50,7 @@ with no ports. **Has input** requires at least one declared `direction: 'in'`
 port; **Has output** requires at least one `direction: 'out'` port. A definition
 with both directions appears under either filter. Source order is retained.
 Direction and text matching combine with AND: the definition must satisfy both,
-but the text can match its title or any port label, including a port of the
+but the text can match its ID, title or any port ID or label, including a port of the
 opposite direction. Types, modes, cardinalities and connection compatibility
 are not inferred. This local view filter does not perform backend exact-port
 catalogue querying or request additional definitions.
@@ -101,7 +106,7 @@ outer whitespace; the input retains it verbatim. Hosts must supply that current
 query explicitly; the palette does not maintain a separate query registry.
 An unchanged query preserves open/dismissed state and retains the active matching
 definition by its accepted `id`, even when definitions are inserted, reordered,
-renamed or replaced with new objects. Titles and ports are rendered from the
+renamed or replaced with new objects. Search fields, titles and ports use the
 newly accepted state. If that ID disappears or no longer matches the query and
 chosen direction, the active choice is cleared, with no replacement automatically
 highlighted. A later reappearance does not restore it. Ordinary navigation can choose again; explicit
@@ -150,8 +155,9 @@ keys and enclosing-form submission counts, and removes its profile under `C:/tmp
 on Windows. Refresh checks cover replacement-object identity, literal refreshed
 titles/ports, active-option geometry, selection/caret retention, dismissal,
 invalid-update refusal (including sparse definitions and ports), direction/query
-conjunctions, portless and bidirectional definitions, snapshot isolation after
-caller mutations, retained controls after destroy and mount isolation.
+conjunctions, literal definition/port identifier matches, portless and bidirectional
+definitions, snapshot isolation after caller mutations, retained controls after
+destroy and mount isolation.
 Refusal checks retain the exact accepted option and verify that later Enter returns
 only its original definition before a corrected refresh is accepted. An oversized
 option check uses real keyboard navigation and pointer-wheel scrolling, then

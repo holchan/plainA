@@ -97,8 +97,10 @@ export function mountPalette({ container, state, onSelect }) {
     const needle = query.trim().toLowerCase();
     return snapshot.definitions.filter(definition =>
       (portDirection === 'all' || definition.ports.some(port => port.direction === portDirection))
-      && (!needle || definition.title.toLowerCase().includes(needle)
-        || definition.ports.some(port => port.label.toLowerCase().includes(needle))));
+      && (!needle || definition.id.toLowerCase().includes(needle)
+        || definition.title.toLowerCase().includes(needle)
+        || definition.ports.some(port => port.id.toLowerCase().includes(needle)
+          || port.label.toLowerCase().includes(needle))));
   }
 
   function updateActive(scroll = false) {
