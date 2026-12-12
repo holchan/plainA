@@ -1,9 +1,10 @@
 # Canonical base64 transport nodes
 
-Use `plaina.base64_nodes` to compose standard-base64 text and integer octet
-arrays. Both directions are ordinary pure nodes. Preview calculates the current
-value; deliberately submitting `run` retains an occurrence and its consumed
-observations. Editing, placement and value connections do not submit work.
+Use `plaina.base64_nodes` to compose standard or unpadded URL-safe base64 text
+and integer octet arrays. Both directions are ordinary pure nodes. Preview
+calculates the current value; deliberately submitting `run` retains an occurrence
+and its consumed observations. Editing, placement and value connections do not
+submit work.
 
 ```python
 from plaina.base64_nodes import encode_base64, decode_base64
@@ -15,6 +16,19 @@ assert decode_base64("Zm9v") == [102, 111, 111]
 assert encode_base64([102]) == "Zg=="
 assert decode_base64("+w==") == [251]
 assert decode_base64("/w==") == [255]
+
+from plaina.base64_nodes import encode_base64url, decode_base64url
+
+assert encode_base64url([]) == ""
+assert decode_base64url("") == []
+assert encode_base64url([102]) == "Zg"
+assert decode_base64url("Zg") == [102]
+assert encode_base64url([251]) == "-w"
+assert decode_base64url("-w") == [251]
+assert encode_base64url([255]) == "_w"
+assert decode_base64url("_w") == [255]
+assert encode_base64url([251, 255]) == "-_8"
+assert decode_base64url("-_8") == [251, 255]
 ```
 
 ## Exact helper contract
@@ -34,6 +48,14 @@ URL-safe `-`/`_`, data-URL prefixes, extra padding, trailing documents, NUL and
 invalid Unicode are refused. An empty string returns a fresh empty list.
 Every returned array is detached; no partial array, truncation, replacement or
 fallback empty result is returned on failure.
+
+`encode_base64url(octets)` uses the same strict octet contract and emits only
+`A-Z a-z 0-9 - _`, omitting all padding. `decode_base64url(text)` accepts only a
+built-in ASCII string with that alphabet and canonical unpadded spelling. It
+refuses `=`, standard `+`/`/`, whitespace, trailing documents, lengths congruent
+to one modulo four, and nonzero unused bits (`Zh` or `Zm9`). Exact URL-safe
+re-encoding establishes canonical spelling. The operation explicitly selects
+the alphabet and padding policy; neither decoder detects or changes policy.
 
 Malformed data raises payload-free `ApiError` with `invalid_command`. Unsupported
 factory operations raise `invalid_declaration`. Limits raise `size_limit`, with
@@ -58,12 +80,20 @@ string also requires JSON quotation marks and exceeds the JSON budget.
 These are direct payload budgets. Runtime's unchanged bounds also cover full
 tagged Values, Observations, inherited sources, admission and accumulated
 evaluation/output evidence. A direct helper success does not enlarge them.
+URL-safe leaves additionally validate the complete tagged output against the
+65536-byte compact JSON budget before returning it. For example,
+`[255] * 16371 + [0] * 12 + [10]` produces exactly 65536 bytes including the JSON
+tag; replacing its final ten with one hundred exceeds that budget by one byte.
+Arrays and Text cannot reach the depth/value limits before their stricter shape
+and raw-count limits apply. Validation still uses depth 16 and 32768 values.
 
 ## Typed ports and retained source
 
-`base64_definition(code, operation)` supports exactly `"encode"` and `"decode"`.
-It detaches the caller's Code record and selects `execute_encode` or
-`execute_decode`. Retain the actual `plaina.base64_nodes` source with FileStore
+`base64_definition(code, operation)` supports `"encode"`, `"decode"`,
+`"encode_urlsafe"` and `"decode_urlsafe"`. It detaches the caller's Code record
+and selects `execute_` followed by the operation, including the retained
+`execute_encode_urlsafe` and `execute_decode_urlsafe` entrypoints.
+Retain the actual `plaina.base64_nodes` source with FileStore
 and public Runtime commands, pin its SHA-256 and the installed artifact identity,
 then publish the returned body through `definition.put`. This is the same leaf
 ABI as [node-library](node-library.md). The factory does no source reading,
@@ -78,6 +108,8 @@ one and null schema, and one `value` output. The envelopes are:
 | --- | --- | --- |
 | Encode | `{"kind":"json","value":[0,255,16]}` | `{"kind":"text","value":"AP8Q"}` |
 | Decode | `{"kind":"text","value":"AP8Q"}` | `{"kind":"json","value":[0,255,16]}` |
+| Encode URL-safe | `{"kind":"json","value":[251,255]}` | `{"kind":"text","value":"-_8"}` |
+| Decode URL-safe | `{"kind":"text","value":"-_8"}` | `{"kind":"json","value":[251,255]}` |
 
 The octet schema is structurally identical to the existing UTF-8 nodes' tagged
 array schema (integer members bounded by 0 and 255). There is no binary Value
@@ -102,6 +134,16 @@ final text is identical. Empty text and line endings are preserved. Binary
 `[0,255,16]` successfully round-trips through the two transport nodes. Sending
 those bytes to the existing UTF-8 decoder visibly refuses `invalid_utf8`.
 Base64 does not parse JSON or establish that the payload represents text.
+
+For an editable protocol field, connect ordinary Text (state `{"text":"Zg"}`)
+to `decode_urlsafe`, then to the existing `node_library.decode_text`. Preview
+shows octets `[102]` and Text `f`. The reverse composition is Text `f` ->
+`node_library.encode_text` -> `encode_urlsafe`, which shows `Zg`. Use the same
+`run` submission below on the selected codec. Change upstream state to `Zm8`
+(decode) or `fo` (encode) and use a fresh command ID to retain the new result.
+Both original outputs, consumed source/state revisions and captured code/topology
+remain inspectable after reopen. Preview, wiring, publication and editing submit
+no occurrences and do not execute connected effectful consumers.
 
 Call `runtime.evaluate({"node": encoder, "port": "value"})` for a current preview.
 Deliberately retain Encode with the public command shape below, using the placed
@@ -168,6 +210,11 @@ returns `execution_unsuccessful`. Correct the producer state, preview again and
 explicitly submit a fresh command ID. The new success does not erase the prior
 failure; replaying the old ID does not retry it.
 
+For URL-safe recovery, start Text at `Zh` and explicitly run `decode_urlsafe`.
+The failed direct occurrence retains that literal input and no partial output.
+Correct Text to `Zg`: editing alone leaves the failure intact. Replaying the old
+ID returns the same failed occurrence; a fresh explicit command retains `[102]`.
+
 Transport decoding establishes no provider completion, authenticates no content,
 refreshes no File and changes no source authority.
 
@@ -181,9 +228,9 @@ dependency environment):
 $python = 'C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe'
 $env:TEMP = 'C:/tmp'
 $env:TMP = $env:TEMP
-& $python -B tests/test_base64_nodes.py C:/tmp/plaina-base64-candidate
-$env:PYTHONPATH = 'C:/tmp/plaina-base64-candidate/target'
-& $python -B -m pytest tests/test_base64_nodes.py tests/test_node_library.py tests/test_serialization.py tests/test_archives.py tests/test_definitions.py -q -p no:cacheprovider
+& $python -B tests/test_base64_nodes.py C:/tmp/plaina-base64url-candidate
+$env:PYTHONPATH = 'C:/tmp/plaina-base64url-candidate/target'
+& $python -m pytest tests/test_base64_urlsafe.py tests/test_base64_nodes.py -q
 ```
 
 Use a new scratch path on each build. `provenance.json` records the wheel hash,
