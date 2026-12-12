@@ -25,6 +25,60 @@ Null, boolean, integer, float, string and complete empty-container types survive
 including floating-point signed zero. A root terminal has the empty path `[]`.
 Inputs, returned paths and repeated empty subobjects are independently detached.
 
+## Reconstruct a complete document
+
+Use `document_from_paths(records)` to build a complete nested request from
+supplied or edited terminal records, without a skeleton or patch operations:
+
+```python
+from plaina.json_leaf_paths import document_from_paths
+
+records = [
+    {"path": ["b", 1, "x"], "value": False},
+    {"path": ["a"], "value": []},
+    {"path": ["b", 0], "value": None},
+    {"path": ["c"], "value": {}}]
+assert document_from_paths(records) == {"a": [], "b": [None, {"x": False}], "c": {}}
+assert document_from_paths([{"path": [], "value": []}]) == []
+```
+
+Record order does not affect the reconstructed JSON value. Strings always name
+literal object keys; integers always name array positions. For example, `["0"]`
+builds an object and `[0]` builds an array. Each parent must have only string
+children or only integer children. Arrays must contain every position from zero
+through their final index, with at most 1024 children. Sparse indices never
+allocate an index-sized array or supply implicit nulls.
+
+Supply a nonempty built-in list of at most 1024 built-in objects, each containing
+exactly `path` and `value`. Paths are built-in lists of at most 32 strict Unicode
+strings or nonnegative built-in integers (booleans are refused). Values must be
+JSON scalars or empty built-in objects/lists. A single empty path describes a
+root terminal. Duplicate paths, even with equal values, ancestor/descendant
+collisions, mixed root records, nonempty terminal containers and conflicting
+parent types refuse the whole request. Nothing is overwritten or partially
+returned. Caller inputs and returned containers are independent.
+
+`from_paths_definition(code)` declares the ordinary pure inverse node, using
+the same retained source, generic JSON schema, empty state/defaults and ports as
+Paths. Its retained entrypoint is `execute_from_paths`, which consumes a supplied
+Observation at `inputs["input"]` and returns
+`{"value":{"kind":"json","value":complete_document}}`. Construction and
+publication do not execute it.
+
+Compose Text containing the record JSON → Decode JSON → From paths → Encode JSON
+to edit a nested request and produce a complete report. Paths can also feed From
+paths directly. Preview reconstructs the value without creating an occurrence or
+activating a connected effect consumer. Submit `execution.submit` to From paths
+`run` deliberately to retain the consumed records, producer state/definition
+revisions, captured implementation/topology and complete result.
+
+A validly tagged conflicting request can preview as `invalid_command`; an
+explicit Run retains a failed occurrence with original inputs and null outputs.
+Reading that output reports `execution_unsuccessful`. Correct the Text producer
+and submit a fresh command ID to retain the corrected document. Earlier successes
+and failures remain unchanged across workspace close/reopen. Saved-output reads
+and command replay perform no reconstruction and activate no downstream effects.
+
 ## Retained node interface
 
 `paths_definition(code)` returns an editable declaration; it does no publication,
@@ -168,6 +222,14 @@ keys), cycles, nonfinite numbers and malformed tags raise payload-free
 record-count and numeric-conversion excess raise `size_limit`. These are ordinary
 Runtime Error codes. Source/artifact mismatches refuse publication with Runtime's
 `integrity_error`/`invalid_version`.
+
+Reconstruction validates and detaches the complete tagged record input and the
+complete tagged document output through these same limits. The shallow record
+representation can fit while its assembled document exceeds nesting limits;
+that result is refused. Intermediate path storage is bounded by the admitted
+record and path lengths. Paths longer than 32 or array indices above 1023 raise
+`size_limit`; missing array positions and other path conflicts raise
+`invalid_command`. Runtime's existing budgets are unchanged.
 
 See [serialization](serialization.md), [node library](node-library.md) and
 [runtime](runtime.md) for the public boundaries.
