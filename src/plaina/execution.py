@@ -231,14 +231,24 @@ class JobExecutor:
             self._condition.notify_all()
             return result
 
-    def shutdown(self, *, wait: bool = True, cancel_pending: bool = False) -> None:
+    def shutdown(self, *, wait: bool = True, cancel_pending: bool = False,
+                 timeout: int | float | None = None) -> None:
         """Stop admission and drain (or cancel) pending work; optionally join workers.
 
         Running callbacks always settle normally. Repeated calls are safe; a
-        later wait=True joins after an earlier wait=False. There is no force kill.
+        later wait=True joins after an earlier wait=False or TimeoutError. A
+        finite timeout bounds all joins together, without changing job outcomes.
+        There is no force kill.
         """
+        if timeout is not None and (
+                type(timeout) not in (int, float) or timeout < 0 or
+                (type(timeout) is float and not isfinite(timeout))):
+            raise ValueError("timeout must be None or a finite nonnegative number")
+        if not wait and timeout is not None:
+            raise ValueError("timeout requires wait=True")
         if wait and current_thread() in self._threads:
             raise RuntimeError("A callback cannot join its own executor")
+        started = monotonic()
         discarded = deque()
         with self._condition:
             self._closed = True
@@ -250,7 +260,24 @@ class JobExecutor:
         discarded.clear()
         if wait:
             for thread in self._threads:
-                thread.join()
+                if timeout is None:
+                    thread.join()
+                    continue
+                while True:
+                    elapsed = monotonic() - started
+                    # Compare before subtracting to avoid converting huge ints
+                    # to floats, and respect the native platform join limit.
+                    if elapsed >= timeout:
+                        remaining = 0
+                    elif timeout > elapsed + TIMEOUT_MAX:
+                        remaining = TIMEOUT_MAX
+                    else:
+                        remaining = timeout - elapsed
+                    thread.join(remaining)
+                    if not thread.is_alive():
+                        break
+                    if elapsed >= timeout:
+                        raise TimeoutError("Executor workers have not terminated")
 
     def _work(self):
         while True:
