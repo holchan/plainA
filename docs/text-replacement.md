@@ -21,6 +21,64 @@ normalization or placeholder expansion. Dollars, braces, NUL, combining marks an
 astral characters are literal. Empty input and absent matches preserve exact text;
 all three arguments are still validated. An empty `new` removes matches.
 
+## Replace the first N matches
+
+Use `replace_counted(value, old, new, count)` when later markers must stay literal:
+
+```python
+from plaina.text_replace import replace_counted
+
+assert replace_counted("aaaaa", "aa", "b", 1) == "baaa"
+assert replace_counted("aaaaa", "aa", "b", 2) == "bba"
+assert replace_counted("aba", "a", "aa", 1) == "aaba"
+assert replace_counted("id={{x}}; next={{x}}", "{{x}}", "Ada", 1) == "id=Ada; next={{x}}"
+```
+
+`count` must be a built-in integer from 0 through 1,024; booleans and subclasses
+are refused. Only the first `count` original nonoverlapping matches are replaced.
+Inserted text is never searched. Zero preserves the input, but all four arguments
+and the complete compact request `{"input":value,"old":old,"new":new,"count":count}`
+are still validated. More than 1,024 total input matches is allowed when the
+requested count and byte budgets fit. The same strict Unicode, individual text,
+serialization and tagged-result bounds below apply. Negative or wrong-type counts
+are `invalid_command`; counts above 1,024 are `size_limit`. The existing
+`replace_text`, `replacement_definition` and `execute_replace` keep their
+replace-all contracts.
+
+`counted_replacement_definition(code)` selects `execute_replace_counted` in a
+detached Code record. It retains the exact Text input/old/new/value schemas,
+pure behavior, empty state/defaults and null `run` action of the all-match node.
+Its fourth required value input, `count`, is tagged JSON, for example
+`{"kind":"json","value":1}`. The declared schema exactly matches the existing
+Text-range count port (integer, minimum 0, maximum 65,536); the tighter operation
+limit of 1,024 is checked during transformation. Thus a schema-valid count of
+1,025 produces a visible preview refusal or an accepted failed Run, rather than
+a partial result. The leaf validates complete public Observations, including
+source records. Missing inputs or wrong tags are refused before activation.
+
+Retain and publish the actual source as described below. Place a Text with
+`{"text":"id={{x}}; next={{x}}"}`, connect its `value` to counted replacement
+`input`, and supply tagged Text `old="{{x}}"`, `new="Ada"` plus tagged JSON
+`count=1` through ordinary producers or instance settings. Connect replacement
+`value` to `node_definition(code, "encode_text")`. Preview and an explicit Run
+return `id=Ada; next={{x}}`; the encoder's exact UTF-8 bytes are
+`[105,100,61,65,100,97,59,32,110,101,120,116,61,123,123,120,125,125]`.
+
+Change `count` to tagged JSON 2 using an ordinary `graph.edit` settings edit
+(or edit a connected state-backed producer). A fresh preview and new explicit
+Run produce `id=Ada; next=Ada`. The original result, consumed inputs, state
+revisions, topology and source/artifact pins remain retained. Publication,
+placement, wiring, settings/state edits and preview create no occurrences and
+do not activate a connected explicit sink.
+
+For correction, a producing Text with empty `old` is schema-valid but fails the
+operation. Its explicit Run is accepted and retains `status="failed"` with
+`outputs=null`. Correct that Text through `state.compare_set` and submit a fresh
+command ID. After closing and reopening the workspace, both the original failure
+and the corrected result remain readable. Exact replay returns the original
+receipt without evaluating producers or the replacement again; changing any
+arguments under that ID returns `command_conflict`.
+
 ## Bounds and refusals
 
 Each supplied string and the returned text has an inclusive limit of 65,536
@@ -33,7 +91,7 @@ Public serialization uses `Limits(max_bytes=65536, max_depth=16,
 max_values=16384)`. Runtime observation and cumulative execution budgets still
 apply independently and are unchanged.
 
-At most 1,024 actual replacements are allowed. Replacement count, resulting UTF-8
+For replace-all, at most 1,024 actual replacements are allowed. Replacement count, resulting UTF-8
 size and escaped tagged-result size are checked before constructing the result.
 Excess is refused; no truncated or partial result is returned. Inputs are bounded
 before serialization and output allocation.
@@ -122,6 +180,12 @@ failed command returns its original receipt and preserves its failure.
 
 See [runtime](runtime.md), [files](files.md), and
 [Text capture](development.md#text-operations) for the existing workspace and
-source interfaces. The focused checks in `tests/test_text_replace.py` require an
+source interfaces. The focused checks in `tests/test_text_replace_counted.py` and
+`tests/test_text_replace.py` require an
 isolated wheel target on `PYTHONPATH`; they additionally build/install a candidate
 into their own temporary target and independently compare installed source bytes.
+Run them with the assigned Python interpreter:
+
+```powershell
+python -m pytest tests/test_text_replace_counted.py tests/test_text_replace.py -q -p no:cacheprovider
+```
