@@ -6,7 +6,8 @@ from types import MappingProxyType
 
 from plaina.api import ApiError, detached
 
-__all__ = ["calculate", "sum_values", "minimum_values", "maximum_values", "math_definition"]
+__all__ = ["calculate", "sum_values", "product_values", "minimum_values", "maximum_values",
+           "math_definition"]
 
 _OPERATIONS = MappingProxyType({
     "add": operator.add,
@@ -71,6 +72,30 @@ def sum_values(values: list[int | float]) -> int | float:
 def execute_sum(context, inputs):
     values = [value["value"] for value in inputs["values"]["value"]["value"]]
     return {"value": {"kind": "json", "value": sum_values(values)}}
+
+
+def product_values(values: list[int | float]) -> int | float:
+    """Validate all factors, then multiply left from integer one without mutation.
+
+    Accept only a built-in list of at most 1024 finite built-in numbers. Each
+    multiplication uses calculate's finite arithmetic boundary, even after zero.
+    """
+    if type(values) is not list or len(values) > 1024:
+        raise ApiError("invalid_command", "values must be a list of at most 1024 numbers")
+    for value in values:
+        if type(value) not in (int, float):
+            raise ApiError("invalid_command", "values must contain only integers or floats, excluding booleans")
+        if type(value) is float and not math.isfinite(value):
+            raise ApiError("invalid_command", "values must contain only finite numbers")
+    product = 1
+    for value in values:
+        product = calculate("multiply", product, value)
+    return product
+
+
+def execute_product(context, inputs):
+    values = [value["value"] for value in inputs["values"]["value"]["value"]]
+    return {"value": {"kind": "json", "value": product_values(values)}}
 
 
 def _extremum_values(values, select):
@@ -167,13 +192,13 @@ def math_definition(code: dict, operation: str) -> dict:
     installed host artifact SHA256. Only the detached entrypoint is replaced.
     Publication and source/artifact validation belong to Runtime.
     """
-    if type(operation) is not str or operation not in ("sum", "minimum", "maximum"):
+    if type(operation) is not str or operation not in ("sum", "product", "minimum", "maximum"):
         _operation(operation)
     code = detached(code)
     code["entrypoint"] = "execute_" + operation
     inputs = ([{"id": "values", "direction": "in", "mode": "value",
                 "cardinality": "many", "type": _value_type("number")}]
-              if operation in ("sum", "minimum", "maximum") else [
+              if operation in ("sum", "product", "minimum", "maximum") else [
                   {"id": name, "direction": "in", "mode": "value",
                    "cardinality": "one", "type": _value_type("number")}
                   for name in ("left", "right")])
