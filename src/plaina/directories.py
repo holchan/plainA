@@ -1,4 +1,4 @@
-"""Bounded, nonrecursive local directory observations for ordinary nodes."""
+"""Bounded local directory metadata observations for ordinary nodes."""
 
 import os
 import stat
@@ -6,7 +6,8 @@ import stat
 from plaina.api import ApiError, detached, validate_record
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
-__all__ = ["list_directory", "directory_definition", "execute_list"]
+__all__ = ["list_directory", "directory_definition", "execute_list",
+           "list_directory_tree", "directory_tree_definition", "execute_tree"]
 
 _RESULT_LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=32768)
 
@@ -125,6 +126,137 @@ def execute_list(context, inputs):
             raise ApiError("invalid_command", "Directory request requires only path and optional max_entries")
         value = list_directory(request["path"], max_entries=request.get("max_entries", 256))
         return {"value": {"kind": "json", "value": value}}
+    except ApiError as error:
+        if context is not None and context.execution is not None:
+            try:
+                validate_record("Error", error.error)
+            except ApiError:
+                raise ApiError("invalid_result", "Directory observation was rejected") from None
+        raise
+
+
+def _tree_codec(tagged):
+    try:
+        return decode_json(encode_json(tagged, limits=_RESULT_LIMITS), limits=_RESULT_LIMITS)
+    except SerializationError as error:
+        code = "invalid_utf8" if error.code == "invalid_unicode" else "size_limit"
+        raise ApiError(code, "Directory observation exceeds the supported codec bounds") from None
+
+
+def _tree_request(tagged):
+    if (type(tagged) is not dict or set(tagged) != {"kind", "value"}
+            or tagged["kind"] != "json"):
+        raise ApiError("invalid_command", "Directory request requires tagged JSON")
+    request = tagged["value"]
+    if (type(request) is not dict or "path" not in request
+            or set(request) - {"path", "max_entries", "max_depth"}):
+        raise ApiError("invalid_command", "Directory tree request has unsupported properties")
+    path = _selection(request["path"], request.get("max_entries", 256))
+    max_depth = request.get("max_depth", 16)
+    if type(max_depth) is not int or not 1 <= max_depth <= 32:
+        raise ApiError("invalid_command", "Directory depth limit must be an integer from 1 to 32")
+    _tree_codec(tagged)  # Validate the entire original request before native access.
+    return path, request.get("max_entries", 256), max_depth
+
+
+def _tree_kind(metadata):
+    if stat.S_ISLNK(metadata.st_mode):
+        return "symlink"
+    # Junctions and other reparse points must never become recursive directories.
+    if getattr(metadata, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+        return "other"
+    if stat.S_ISDIR(metadata.st_mode):
+        return "directory"
+    if stat.S_ISREG(metadata.st_mode):
+        return "file"
+    return "other"
+
+
+def _observe_tree(path, max_entries, max_depth):
+    entries = []
+
+    def scan(selected, parts, observed=None):
+        if observed is not None:
+            current = os.stat(selected, follow_symlinks=False)
+            if (_tree_kind(current) != "directory"
+                    or (current.st_dev, current.st_ino) != (observed.st_dev, observed.st_ino)):
+                raise ApiError("conflict", "Directory identity changed before descent")
+        try:
+            iterator = os.scandir(selected)
+        except FileNotFoundError:
+            if not parts:
+                raise ApiError("missing_reference", "Selected directory does not exist") from None
+            raise
+        except NotADirectoryError:
+            if not parts:
+                raise ApiError("invalid_selection", "Selected root is not a directory") from None
+            raise
+        children = []
+        with iterator:
+            for entry in iterator:
+                # Globally, at most one native child beyond the count bound is yielded.
+                if len(entries) == max_entries:
+                    raise ApiError("size_limit", "Directory entry count exceeds the selected bound")
+                child_parts = [*parts, entry.name]
+                if len(child_parts) > max_depth:
+                    raise ApiError("size_limit", "Directory depth exceeds the selected bound")
+                _unicode(entry.name)
+                child_path = os.path.join(selected, entry.name)
+                _unicode(child_path)
+                metadata = entry.stat(follow_symlinks=False)
+                kind = _tree_kind(metadata)
+                entries.append({"name": entry.name, "path": child_path,
+                                "parts": child_parts, "kind": kind})
+                if kind == "directory":
+                    # Windows DirEntry.stat may omit device/inode identity. A
+                    # native nonfollowing stat establishes the descent identity.
+                    identity = os.stat(child_path, follow_symlinks=False)
+                    if (_tree_kind(identity) != "directory"
+                            or (metadata.st_ino and (metadata.st_dev, metadata.st_ino)
+                                != (identity.st_dev, identity.st_ino))):
+                        raise ApiError("conflict", "Directory identity changed during observation")
+                    children.append((child_path, child_parts, identity))
+        # Parent handles close even if a later descendant refuses the observation.
+        for child in children:
+            scan(*child)
+
+    try:
+        scan(path, [])
+        entries.sort(key=lambda entry: tuple(entry["parts"]))
+        return _tree_codec({"kind": "json", "value": {"path": path, "entries": entries}})["value"]
+    except UnicodeError:
+        raise ApiError("invalid_utf8", "Directory text requires strict Unicode") from None
+    except OSError:
+        raise ApiError("conflict", "Directory observation could not access native metadata") from None
+
+
+def list_directory_tree(path, *, max_entries=256, max_depth=16):
+    """Return a complete bounded hierarchy without reading bodies or following child links.
+
+    The selected root follows native resolution. Identity checks detect observed
+    replacements before descent; this is neither an atomic snapshot nor a sandbox.
+    """
+    selected, count, depth = _tree_request({"kind": "json", "value": {
+        "path": path, "max_entries": max_entries, "max_depth": max_depth}})
+    return _observe_tree(selected, count, depth)
+
+
+def directory_tree_definition(code):
+    """Declare a retained empty-state read leaf without enumerating anything."""
+    definition = directory_definition(code)
+    definition["implementation"]["code"]["entrypoint"] = "execute_tree"
+    definition["ports"][0]["type"]["properties"]["value"]["properties"]["max_depth"] = {
+        "type": "integer", "minimum": 1, "maximum": 32}
+    return definition
+
+
+def execute_tree(context, inputs):
+    """Observe a strict tagged request through the retained Runtime read-node ABI."""
+    try:
+        observation = inputs.get("request") if type(inputs) is dict else None
+        tagged = observation.get("value") if type(observation) is dict else None
+        path, count, depth = _tree_request(tagged)
+        return {"value": {"kind": "json", "value": _observe_tree(path, count, depth)}}
     except ApiError as error:
         if context is not None and context.execution is not None:
             try:
