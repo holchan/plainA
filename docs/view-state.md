@@ -146,6 +146,90 @@ returns its original receipt. Reopen and inspect either execution independently
 of the current file. The node reuses the direct store's nonregular/FIFO behavior
 below; it adds no OS latency guarantee.
 
+## Explicitly publish a composed presentation
+
+`save_definition(code)` uses the same retained module Code record as the reader
+and selects the public `execute_save(context, inputs)` entrypoint. It declares
+ordinary `explicit` behavior with `local_read` and `local_commit` effects, empty
+state and no defaults. Its ports match the reader: one null `run` action, one
+required tagged JSON object `request`, and one generic tagged JSON `value` output.
+The request payload has exactly `path`, `expected_revision` and `state`:
+
+```json
+{"kind":"json","value":{"path":"C:\\work\\example\\.plaina\\view.json","expected_revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":{"tabs":["notes-東京","files-é"],"active_tab":"files-é","selected_node":null,"viewport":{"x":125.5,"y":-0.0,"zoom":1},"panels":{"inspector":false}}}}
+```
+
+Use an observed native revision, or `null` to create only when absent. Missing
+revisions, uppercase/nonhex tokens and extra fields are refused. Path rules are
+identical to the reader's. State uses exactly the native version 1 schema below;
+there is no browser-workspace import or topology update. IDs remain literal
+references and their targets never run.
+
+For an editable composition, connect the saved-presentation reader to three
+ordinary Select nodes for `path`, `revision` and `state`. Connect the selected
+state to `plaina.json_update.update_definition` with path
+`["viewport","x"]` and replacement `125.5`. Use Object nodes to wrap the path as
+`path`, the observed revision as `expected_revision`, and the changed state as
+`state`; combine them with an ordered Merge. This preserves ordered tabs, Unicode
+IDs, false visibility and the untouched `viewport.y=-0.0`.
+
+Runtime currently requires identical schemas for connected ports. Author this
+Merge declaration's output payload schema as `{"type":"object"}` before
+publication so it matches Save's tagged object request. Merge already produces
+an object; its retained implementation stays the existing `execute_merge`.
+This uses ordinary definition authoring and does not change Runtime's rules.
+Connect Merge's output to Save's request, inspect the proposal, then explicitly
+submit Save's `run`. Evaluating Save's current output returns
+`activation_required`. Construction, definition publication, placement, wiring,
+request editing and reopening submit no work and create no presentation file,
+writer lock or stage.
+
+The leaf validates and detaches the complete request with public
+`Limits(max_bytes=65536, max_depth=16, max_values=16384)`. Before native access it
+checks the existing native schema/file budgets and preflights the complete
+tagged result, including its normalized path and a full 32-character revision,
+against adapter and Runtime Observation limits. Runtime budgets are unchanged.
+Only then does it call `ViewStateStore.save` once. After save returns, output is
+`{"kind":"json","value":{"path":...,"revision":...,"state":...}}` with the
+actual saved revision and state. There is no truncation, unconditional overwrite,
+or create-on-conflict path.
+
+Missing or wrongly tagged request values are rejected before Runtime admission.
+An admitted invalid proposal retains its original consumed input and reports
+`invalid_selection` (request/path/revision), `invalid_utf8`, `size_limit` or
+`invalid_state` through `DispatchRefused`. A definite store refusal also uses
+that boundary: busy/stale revision becomes `conflict`, incompatible destinations
+become `invalid_version`, and corrupt destinations become `invalid_state`.
+These fixed errors contain no paths, native diagnostics or proposal values.
+Definite refusal retains the previous native bytes and the unsent proposal;
+it does not silently repair or replace an incompatible destination. Reload,
+reconcile the proposal and submit a fresh corrected command.
+
+An accepted occurrence retains its consumed request, captured code/topology and
+original output through later native edits and workspace reopen. Repeating the
+accepted command ID returns its original receipt without saving again, including
+after a refused or interrupted attempt. A fresh command carrying a stale revision
+refuses publication. To observe current native state, use the reader explicitly;
+an old receipt remains evidence of its original occurrence.
+
+### Filesystem publication and Runtime acknowledgement
+
+Native atomic replacement and Runtime's durable execution records are separate
+boundaries. A child process can exit immediately after `os.replace`, leaving a
+complete new native snapshot while Runtime has no leaf result. Reopening marks
+that occurrence `interrupted` with `dispatch=unknown` and `dispatch_unknown`;
+it neither claims definite nonpublication nor saves automatically. Native I/O
+exceptions are conservatively uncertain as well, even when a particular failure
+happened before replacement. No journal, scheduler or retry is added here.
+
+Inspect current state through the reader and compare its revision/state with the
+retained proposal. If publication already achieved the intended result, keep that
+observation as reconciliation evidence. If further publication is needed, compose
+a corrected request against the current native revision and deliberately submit
+a fresh command ID. Never blindly resend the old request after an unobserved
+publication. A normal failure before replacement preserves prior bytes and removes
+its stage; filesystem crash/power-loss limits remain those documented below.
+
 ## Version 1 format and bounds
 
 The UTF-8 JSON envelope has exactly `format: "plaina.view-state"`, `version: 1`,
@@ -226,7 +310,7 @@ spanning presentation and workspace records are unsupported.
 From a checkout with this package importable and pytest installed:
 
 ```text
-python -B -m pytest tests/test_view_state_node.py tests/test_view_state.py tests/test_serialization.py tests/test_node_library.py tests/test_definitions.py -q -p no:cacheprovider
+python -B -m pytest tests/test_view_state.py tests/test_view_state_node.py tests/test_view_state_save_node.py -q -o pythonpath=src
 ```
 
 Run this with the exact candidate wheel installed into a task-owned temporary
@@ -241,6 +325,16 @@ The access-refusal fault case delegates through the genuine load while refusing
 its native open. A separate real refusal uses a Windows handle opened without
 sharing (POSIX requires a non-root user for the regular-file permission case).
 Windows nonregular coverage uses a real directory.
+
+The save-node suite additionally builds its own wheel and temporary installation
+target, then runs outside the checkout using installed module bytes. Its probe
+calls retained `execute_save` directly and composes the reader, existing JSON
+selection/construction/replacement nodes and explicit writer through real
+FileStore/Runtime commands. It independently decodes the native file and checks
+saved revision/state, signed zero, literal tabs, retained evidence, stale commands
+and replay. Child-process tests exercise an ordinary native failure before
+replacement and a real exit immediately after replacement, reopen the Runtime,
+and reconcile using the existing reader without automatic save.
 
 The direct-store tests use real temporary files, independent JSON fixtures, stale and racing
 process writers, injected fsync/replace failures, actual process exits before and
