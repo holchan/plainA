@@ -286,6 +286,151 @@ batches yield no event occurrences. A changed hint can produce a new event
 occurrence. The planner does not read current source objects or treat hints as
 proof of current state.
 
+## Compose cancellation and resume checkpoints
+
+`trigger_state_definition(code)` selects `execute_state` in a retained capture
+of `plaina.triggers`. It declares the same ports, empty state/defaults and pure,
+effect-free behavior as the planner. The required tagged JSON request has
+exactly `state`, `trigger` and `operation`:
+
+```json
+{"kind":"json","value":{
+  "state":{"version":1,"claimed":["kept"],"cancelled":[["other","clock"]],
+    "interval_through":[["s","clock",3]]},
+  "trigger":{"id":"clock","scope":"s"},"operation":"cancel"
+}}
+```
+
+`trigger` has exactly `id` and `scope`, validated through `Manual(id, scope)`;
+this identity carrier creates no occurrence. Cancellation uses only `(scope,id)`
+across manual, interval and selected-event triggers. `operation` is exactly
+`cancel` or `resume`. The output payload is the canonical complete version-1
+checkpoint, directly, with no enclosing `state` field. The example adds
+`["s","clock"]` after `["other","clock"]`; claimed IDs and interval progress
+are preserved. Repeated cancellation is idempotent. Resume removes only the
+selected cancellation; resuming an enabled trigger changes nothing. Unicode
+identities are exact, without normalization.
+
+The complete Observation, including source evidence, is detached and validated.
+Checkpoint codec and `State` limits apply even to a no-op resume, in addition
+to unchanged Runtime observation/evaluation budgets. Missing/extra fields,
+unknown operations or trigger `kind` fields, duplicate/malformed checkpoints,
+invalid identities and exhausted state capacity return payload-free
+`invalid_selection`; byte, depth, value or number budget overflow returns
+`size_limit`. Refusal returns no partial checkpoint and never substitutes empty
+state. A schema-valid request may be accepted as a Run and then fail: inspect
+status/error and null outputs, correct the producer, and submit a fresh command
+ID. The original failed evidence remains readable.
+
+Run this example from a scratch directory using an installed wheel. It captures
+the installed source bytes through real Files, publishes an editable request
+producer, and wires `request -> control -> select -> encode`. An empty selection
+path preserves the whole checkpoint. Preview creates no execution; the explicit
+Run retains a proposal, and the producer edit deliberately supplies it for resume.
+
+<!-- trigger-state-example -->
+```python
+from copy import deepcopy
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from plaina import node_library, triggers
+from plaina.runtime import open_workspace
+
+def tagged(value):
+    return {"kind": "json", "value": value}
+
+with TemporaryDirectory() as directory, open_workspace(Path(directory)) as runtime:
+    def command(identity, op, args):
+        receipt = runtime.invoke({"id": identity, "op": op, "args": args})
+        assert receipt["disposition"] == "accepted", receipt
+        return receipt["refs"]
+
+    root = command("root", "composition.create", {"name": "Trigger control"})["composition"]
+    artifact = runtime.describe()["artifact_sha256"]
+    assert artifact is not None, "Use an installed wheel"
+
+    def capture(name, source):
+        file = command(name + "-file", "file.create", {"owner": root,
+            "relative_path": name + ".py", "content": source.decode("utf-8"),
+            "encoding": "utf-8", "immutable": True})["file"]
+        ref = command(name + "-capture", "source.capture", {"file": file})["capture"]
+        return {"source": ref, "sha256": sha256(source).hexdigest(),
+                "entrypoint": "execute", "artifact_sha256": artifact}
+
+    control = triggers.trigger_state_definition(capture("triggers", Path(triggers.__file__).read_bytes()))
+    library = capture("library", Path(node_library.__file__).read_bytes())
+    checkpoint = {"version": 1, "claimed": ["kept"], "cancelled": [["other", "clock"]],
+                  "interval_through": [["s", "clock", 3]]}
+    request = {"state": deepcopy(checkpoint), "trigger": {"id": "clock", "scope": "s"},
+               "operation": "cancel"}
+    producer = deepcopy(control)
+    producer["ports"] = [deepcopy(control["ports"][2])]
+    producer["ports"][0]["type"] = control["ports"][1]["type"]
+    producer["state"] = {"schema": {"type": "object", "required": ["request"],
+        "additionalProperties": False, "properties": {"request": {"type": "object"}}},
+        "initial": {"request": request}}
+    producer["implementation"]["code"] = capture("producer", (
+        "def execute(context, inputs):\n"
+        "    state = context.runtime.read({'kind':'state_current','instance':context.instance})\n"
+        "    return {'value': {'value': {'kind':'json','value':state['value']['value']['request']},"
+        " 'sources':state['sources']}}\n").encode("utf-8"))
+    bodies = {"request": producer, "control": control,
+              "select": node_library.node_definition(library, "select"),
+              "encode": node_library.node_definition(library, "encode_json")}
+    edits = []
+    for name, body in bodies.items():
+        ref = command(name + "-definition", "definition.put", {"body": body})["definition"]
+        definition = {"ref": ref, "revision": runtime.inspect(ref)["revision"]}
+        edits.append({"kind": "add", "child": {"key": name, "definition": definition,
+            "settings": {"path": tagged([])} if name == "select" else {}}})
+    for source, target, port in [("request", "control", "request"),
+                                  ("control", "select", "input"), ("select", "encode", "input")]:
+        edits.append({"kind": "connect", "binding": {"source": {"child": source, "port": "value"},
+            "target": {"child": target, "port": port}, "order": 0, "read": "current"}})
+    nodes = command("graph", "graph.edit", {"composition": root,
+        "expected_revision": runtime.inspect(root)["body"]["graph_revision"], "edits": edits})
+    cancelled = runtime.evaluate({"node": nodes["control"], "port": "value"})["value"]["value"]
+    assert cancelled == {**checkpoint, "cancelled": [["other", "clock"], ["s", "clock"]]}
+    assert runtime.evaluate({"node": nodes["encode"], "port": "value"})["value"]["kind"] == "text"
+    execution = command("retain-cancel", "execution.submit", {
+        "target": {"node": nodes["control"], "port": "run"}, "inputs": {}, "parent": None,
+        "expected_definition": runtime.inspect(nodes["control"])["body"]["definition"]["revision"]})["execution"]
+    assert runtime.inspect(execution)["body"]["status"] == "succeeded"
+    command("supply-for-resume", "state.compare_set", {"instance": nodes["request"],
+        "expected_revision": runtime.inspect(nodes["request"])["body"]["state_revision"],
+        "value": {"request": {**request, "state": cancelled, "operation": "resume"}}})
+    assert runtime.evaluate({"node": nodes["control"], "port": "value"})["value"] == tagged(checkpoint)
+    assert runtime.read({"kind": "execution_output", "execution": execution,
+                         "port": "value"})["value"] == tagged(cancelled)
+    assert request["state"] == checkpoint
+print("Cancel/resume proposals retained; caller checkpoint unchanged.")
+```
+
+To compose with existing planners, wrap the control output using an ordinary
+`object` node with key `state`, then `merge` it with the other five planner
+request fields and connect to the planner's `request`. Use a separate producer
+for those fields. For claims, merge that same state object with an object keyed
+`plan` containing planner output and a supplied `occurrence_ids` field, then
+connect the merged request to the claim node. Narrow each merge output declaration
+to the planner's tagged-object request schema so wiring matches exactly.
+Use `select` with path `[]` before encoding the control's complete checkpoint;
+claim output instead requires path `["state"]`.
+
+**Checkpoint adoption is explicit.** Inspecting, encoding or retaining a proposal
+never replaces the producer's checkpoint, claims an occurrence or activates a
+target. Only explicitly passing the proposed checkpoint as a later due/claim
+request changes that request's eligibility. Cancelling `(s,clock)` leaves
+`(t,clock)` eligible. Resume preserves claimed occurrence IDs and retired interval
+slots: with progress through slot 3 and slot 4 already claimed, slot 5 remains
+eligible. The host still owns durable state adoption, atomic claim/outbox storage
+and explicit delivery. Cancellation does not undo earlier effects. Later producer
+edits affect fresh previews and Runs; original retained inputs/results remain
+unchanged across reopen. Replay the unchanged original command to recover its
+receipt without evaluation; changed arguments under that ID return
+`command_conflict`.
+
 ## Interval and missed occurrences
 
 An interval is anchored at `start`, with slots at `start + n * every` for
@@ -415,7 +560,7 @@ needed. Restoring a checkpoint submits nothing, and uncertain effects still
 require reconciliation before retrying. There is no automatic recovery policy.
 
 From the repository root, with the package and pytest available, run
-`python -B -m pytest tests/test_trigger_claim_node.py tests/test_triggers.py tests/test_events.py tests/test_definitions.py tests/test_serialization.py -q -p no:cacheprovider`. The real
+`python -m pytest tests/test_trigger_state_node.py tests/test_triggers.py tests/test_trigger_claim_node.py -q -p no:cacheprovider`. The real
 runtime checks require an installed wheel; see [development](development.md)
 for isolated installation. The claim composition scenarios share one retained
 graph and replace both complete producer states through public commands for
