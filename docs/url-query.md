@@ -56,6 +56,12 @@ assert encode_form([]) == ""
 Duplicate and empty names remain in place. Form text is not a header and is not
 sent; connect its `value` to an ordinary Text consumer or explicitly run a
 downstream node when a retained result is wanted.
+For example, connect Text containing `[["tag","a b"],["tag","c+d"]]` through
+Decode JSON to Form Encode, then connect Form Encode to Join's `parts` input
+with its default empty separator. Preview yields `tag=a+b&tag=c%2Bd` without
+creating an occurrence. Run Form Encode to retain that body; Run Join separately
+to retain the consumer's result. Editing the source Text updates fresh previews
+and future commands, while saved outputs keep their original body and revisions.
 
 ## Compose and capture
 
@@ -83,7 +89,8 @@ required generic tagged JSON `input`, one tagged Text `value`, and a single
 mismatches are refused by Runtime. Retained source imports the installed public
 API and serialization modules; trusted Python leaves are not a sandbox.
 
-Preview with `runtime.evaluate({"node": query_node, "port": "value"})`. Preview,
+Preview with `runtime.evaluate({"node": query_node, "port": "value"})` (use the
+form instance reference for Form Encode). Preview,
 construction, definition publication, placement, wiring and producer editing
 create no execution and activate no connected consumer. To explicitly capture,
 invoke `execution.submit` with a caller-owned fresh command ID and arguments:

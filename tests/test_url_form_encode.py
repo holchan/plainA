@@ -1,10 +1,9 @@
 """Ordered application/x-www-form-urlencoded bodies and retained form leaves."""
 
-from contextlib import closing
+from contextlib import contextmanager
 import hashlib
 import json
-from pathlib import Path
-import sqlite3
+import sys
 from urllib.parse import parse_qsl
 
 import pytest
@@ -16,6 +15,9 @@ import plaina.text as text_module
 import plaina.url_query as form
 from plaina.runtime import open_workspace
 from test_node_library import add, command, connect, edit, evaluate, json_value, put, submission, text_value
+from test_url_query import (
+    installed_candidate, observed_boundaries, retained_code, sqlite_rows,
+)
 
 
 PAIRS = [
@@ -51,6 +53,15 @@ def test_form_preserves_duplicates_empty_pairs_and_literal_escaping():
     assert form.encode_form(pairs) == "=&tag=a%2Bb&tag=%252f&slash=a%2Fb&tilde=~&space=+"
     assert [list(pair) for pair in parse_qsl(form.encode_form(pairs),
                                              keep_blank_values=True)] == pairs
+
+
+def test_form_preserves_unicode_spelling_and_control_bytes():
+    pairs = [["x", "\u00e9"], ["x", "e\u0301"], ["x", "\U0001f680"],
+             ["%2f", "\x00\t\r\n"], [" padded ", "  "]]
+    body = form.encode_form(pairs)
+    assert body == "x=%C3%A9&x=e%CC%81&x=%F0%9F%9A%80&%252f=%00%09%0D%0A&+padded+=++"
+    assert [list(pair) for pair in parse_qsl(body, keep_blank_values=True,
+                                           encoding="utf-8", errors="strict")] == pairs
 
 
 class ListSubclass(list):
@@ -92,6 +103,17 @@ def test_pair_count_and_exact_form_output_budget():
     assert form.encode_form([["", " " * 65509]]) == "=" + "+" * 65509
     assert form.encode_form([["", "/" * 21835], ["", "aa"]]) == "=" + "%2F" * 21835 + "&=aa"
     rejected("size_limit", form.encode_form, [["", "/" * 21835], ["", "aaa"]])
+
+
+def test_input_json_budget_counts_escaping_before_percent_expansion():
+    # Compact input is exactly 65536 bytes, but NUL escaping makes one more
+    # byte of input exceed the bound even though its form output would fit.
+    pairs = [["", "\x00" * 10921 + "a"]]
+    assert len(json.dumps(pairs, separators=(",", ":")).encode()) == 65536
+    assert form.encode_form(pairs) == "=" + "%00" * 10921 + "a"
+    rejected("size_limit", form.encode_form, [["", "\x00" * 10921 + "aa"]])
+    rejected("size_limit", form.encode_form, [["", "a" * 65536]])
+    rejected("size_limit", form.encode_form, [["", "\U0001f680" * 6000]])
 
 
 def test_validation_detaches_every_pair_before_urlencode(monkeypatch):
@@ -153,53 +175,133 @@ def test_execute_form_rejects_missing_or_wrong_observations(inputs):
     rejected("invalid_command", form.execute_form, None, inputs)
 
 
-def _source_code(runtime, module):
-    source = Path(module.__file__).read_bytes()
-    return {"source": runtime.sources.retain(source),
-            "sha256": hashlib.sha256(source).hexdigest(),
-            "artifact_sha256": runtime.describe()["artifact_sha256"] or "a" * 64,
-            "entrypoint": "unused"}
+@contextmanager
+def transformation_calls():
+    calls = []
+    previous = sys.getprofile()
+
+    def profile(frame, event, arg):
+        if event == "call" and (frame.f_code.co_filename.startswith("capture:")
+                                or frame.f_code.co_name == "encode_form"):
+            calls.append(frame.f_code.co_name)
+
+    sys.setprofile(profile)
+    try:
+        yield calls
+    finally:
+        sys.setprofile(previous)
 
 
-def _execution_count(runtime):
-    with closing(sqlite3.connect(runtime.workspace.database)) as database:
-        return database.execute("SELECT count(*) FROM executions").fetchone()[0]
-
-
-def test_retained_form_composition_previews_without_occurrence_and_reopens(tmp_path):
+def test_retained_form_composition_previews_without_occurrence_and_reopens(
+        tmp_path, installed_candidate):
     workspace = tmp_path / "workspace"
-    with open_workspace(workspace) as runtime:
-        codes = {name: _source_code(runtime, module) for name, module in
+    sink_path = tmp_path / "untouched.txt"
+    sink_path.write_bytes(b"untouched\x00\r\n")
+    with open_workspace(workspace) as runtime, observed_boundaries([sink_path]) as effects:
+        assert runtime.describe()["artifact_sha256"] == installed_candidate
+        before = sqlite_rows(runtime, executions_only=True)
+        codes = {name: retained_code(runtime, module) for name, module in
                  (("form", form), ("library", library), ("text", text_module))}
         definitions = {
             "form": put(runtime, form.form_definition(codes["form"])),
             "decode": put(runtime, library.node_definition(codes["library"], "decode_json")),
             "text": put(runtime, text_definition(codes["text"])),
+            "consumer": put(runtime, text_definition(codes["text"], "join")),
         }
+        sink_source = b'''from pathlib import Path
+def execute(context, inputs):
+    path = context.runtime.inspect(context.instance)["body"]["settings"]["path"]
+    with Path(path).open("ab") as stream:
+        stream.write(inputs["input"]["value"]["value"].encode("utf-8"))
+    return {"value": inputs["input"]}
+'''
+        sink = form.form_definition(codes["form"])
+        sink["ports"][0]["type"] = sink["ports"][-1]["type"]
+        sink["execution"] = {"behavior": "explicit", "effects": ["local_commit"]}
+        sink["implementation"]["code"].update(source=runtime.sources.retain(sink_source),
+            sha256=hashlib.sha256(sink_source).hexdigest(), entrypoint="execute")
+        definitions["sink"] = put(runtime, sink)
         root = command(runtime, "composition.create", {"name": "Form"})["refs"]["composition"]
         nodes = edit(runtime, root, [
             add("source", definitions["text"], state={"text": json.dumps(PAIRS, ensure_ascii=False)}),
             add("decode", definitions["decode"]), add("form", definitions["form"]),
+            add("consumer", definitions["consumer"]),
+            add("sink", definitions["sink"], {"path": str(sink_path)}),
             connect("source", "decode"), connect("decode", "form"),
+            connect("form", "consumer", "parts"), connect("form", "sink"),
         ])
+        assert sqlite_rows(runtime, executions_only=True) == before
+        before = sqlite_rows(runtime)
         assert evaluate(runtime, nodes["form"])["value"] == text_value(EXPECTED)
-        assert _execution_count(runtime) == 0
+        assert evaluate(runtime, nodes["consumer"])["value"] == text_value(EXPECTED)
+        assert sqlite_rows(runtime) == before
+        original_state = runtime.inspect(nodes["source"])["body"]["state_revision"]
+        consumed = {"value": json_value(PAIRS), "sources": [
+            {"kind": "state", "ref": nodes["source"], "revision": original_state},
+            {"kind": "definition", **definitions["text"]},
+            {"kind": "definition", **definitions["decode"]},
+        ]}
         args = submission(runtime, nodes["form"])
-        receipt = command(runtime, "execution.submit", args, "form-capture")
+        with transformation_calls() as calls:
+            receipt = command(runtime, "execution.submit", args, "form-capture")
+        assert "encode_form" in calls
         saved_request = {"kind": "execution_output", "execution": receipt["refs"]["execution"],
                          "port": "value"}
         saved = runtime.read(saved_request)
-        assert saved["value"] == text_value(EXPECTED)
-        assert runtime.inspect(receipt["refs"]["execution"])["body"]["status"] == "succeeded"
-    with open_workspace(workspace) as runtime:
-        assert runtime.read(saved_request) == saved
-        assert command(runtime, "execution.submit", args, "form-capture") == receipt
-        assert _execution_count(runtime) == 1
+        assert saved == {"value": text_value(EXPECTED), "sources": [
+            *consumed["sources"], {"kind": "definition", **definitions["form"]}]}
+        execution = runtime.inspect(receipt["refs"]["execution"])["body"]
+        assert execution["status"] == "succeeded"
+        assert execution["definition"] == definitions["form"]
+        assert execution["inputs"] == {"input": consumed}
+        assert execution["outputs"] == {"value": saved}
+        closure = runtime.inspect(execution["closure"])["body"]
+        for name, node_name in (("form", "form"), ("decode", "decode"), ("text", "source")):
+            body = closure["nodes"][nodes[node_name]["object"]]["definition"]
+            assert body == runtime.inspect(definitions[name]["ref"])["body"]
+            assert body["implementation"]["code"]["source"] == codes[
+                "library" if name == "decode" else name]["source"]
+        assert len(sqlite_rows(runtime, executions_only=True)["executions"]) == 1
+        # Editing affects only fresh resolution; the original capture stays pinned.
+        before = sqlite_rows(runtime, executions_only=True)
+        command(runtime, "state.compare_set", {"instance": nodes["source"],
+            "expected_revision": original_state, "value": {"text": '[["fresh","a+b"]]'}})
+        assert evaluate(runtime, nodes["form"])["value"] == text_value("fresh=a%2Bb")
+        assert sqlite_rows(runtime, executions_only=True) == before
+        fresh = command(runtime, "execution.submit", submission(runtime, nodes["form"]), "fresh-form")
+        fresh_request = {**saved_request, "execution": fresh["refs"]["execution"]}
+        assert runtime.read(fresh_request)["value"] == text_value("fresh=a%2Bb")
+        fresh_execution = runtime.inspect(fresh["refs"]["execution"])["body"]
+        assert fresh_execution["inputs"]["input"]["value"] == json_value([["fresh", "a+b"]])
+        fresh_state = runtime.inspect(nodes["source"])["body"]["state_revision"]
+        assert fresh_state != original_state
+        assert fresh_execution["inputs"]["input"]["sources"][0] == {
+            "kind": "state", "ref": nodes["source"], "revision": fresh_state}
+        before = sqlite_rows(runtime)
+        with transformation_calls() as calls:
+            assert runtime.read(saved_request) == saved
+            assert command(runtime, "execution.submit", args, "form-capture") == receipt
+            assert runtime.inspect(receipt["refs"]["execution"])["body"] == execution
+        assert calls == []
+        assert sqlite_rows(runtime) == before
+        assert effects == []
+    with open_workspace(workspace) as runtime, observed_boundaries([sink_path]) as effects:
+        with transformation_calls() as calls:
+            assert runtime.read(saved_request) == saved
+            assert runtime.read(fresh_request)["value"] == text_value("fresh=a%2Bb")
+            assert command(runtime, "execution.submit", args, "form-capture") == receipt
+            assert runtime.inspect(receipt["refs"]["execution"])["body"] == execution
+        assert calls == []
+        assert effects == []
+        assert sqlite_rows(runtime) == before
+        assert len(sqlite_rows(runtime, executions_only=True)["executions"]) == 2
+    assert sink_path.read_bytes() == b"untouched\x00\r\n"
 
 
-def test_well_tagged_malformed_payload_records_failure_then_fresh_correction(tmp_path):
+def test_well_tagged_malformed_payload_records_failure_then_fresh_correction(
+        tmp_path, installed_candidate):
     with open_workspace(tmp_path) as runtime:
-        code = _source_code(runtime, form)
+        code = retained_code(runtime, form)
         definition = put(runtime, form.form_definition(code))
         root = command(runtime, "composition.create", {"name": "Failure"})["refs"]["composition"]
         node = edit(runtime, root, [add("form", definition)])["form"]
@@ -208,8 +310,53 @@ def test_well_tagged_malformed_payload_records_failure_then_fresh_correction(tmp
         execution = runtime.inspect(failed["refs"]["execution"])["body"]
         assert execution["status"] == "failed"
         assert execution["outputs"] is None
-        assert execution["error"]["code"] == "invalid_command"
+        assert execution["inputs"]["input"]["value"] == json_value([["name", []]])
+        assert execution["error"] == {"code": "invalid_command",
+            "message": "URL form rejected: invalid_command", "refs": [], "evidence": []}
+        failed_request = {"kind": "execution_output", "execution": failed["refs"]["execution"],
+                          "port": "value"}
+        assert runtime.read(failed_request)["error"]["code"] == "execution_unsuccessful"
         good = submission(runtime, node, {"input": json_value([["name", "a b"]])})
+        conflict = runtime.invoke({"id": "bad-form", "op": "execution.submit", "args": good})
+        assert conflict["error"]["code"] == "command_conflict"
         corrected = command(runtime, "execution.submit", good, "good-form")
-        assert runtime.read({"kind": "execution_output", "execution": corrected["refs"]["execution"],
-                             "port": "value"})["value"] == text_value("name=a+b")
+        corrected_request = {**failed_request, "execution": corrected["refs"]["execution"]}
+        assert runtime.read(corrected_request)["value"] == text_value("name=a+b")
+        assert runtime.inspect(failed["refs"]["execution"])["body"] == execution
+        before = sqlite_rows(runtime)
+    with open_workspace(tmp_path) as runtime, transformation_calls() as calls:
+        assert command(runtime, "execution.submit", bad, "bad-form") == failed
+        assert runtime.read(failed_request)["error"]["code"] == "execution_unsuccessful"
+        assert runtime.read(corrected_request)["value"] == text_value("name=a+b")
+        assert runtime.inspect(failed["refs"]["execution"])["body"] == execution
+        assert sqlite_rows(runtime) == before
+        assert calls == []
+
+
+def test_form_does_not_bypass_enclosing_runtime_evaluation_budget(tmp_path, installed_candidate):
+    with open_workspace(tmp_path) as runtime:
+        definitions = {
+            "text": put(runtime, text_definition(retained_code(runtime, text_module))),
+            "decode": put(runtime, library.node_definition(retained_code(runtime, library), "decode_json")),
+            "form": put(runtime, form.form_definition(retained_code(runtime, form))),
+            "join": put(runtime, text_definition(retained_code(runtime, text_module), "join")),
+        }
+        root = command(runtime, "composition.create", {"name": "Bounded"})["refs"]["composition"]
+        edits = [add("source", definitions["text"], state={"text": json.dumps([["", "a" * 65000]])}),
+                 add("decode", definitions["decode"]), add("form", definitions["form"]),
+                 connect("source", "decode"), connect("decode", "form")]
+        previous = "form"
+        for index in range(16):
+            name = "join" + str(index)
+            edits.extend([add(name, definitions["join"]), connect(previous, name, "parts")])
+            previous = name
+        nodes = edit(runtime, root, edits)
+        assert evaluate(runtime, nodes["form"])["value"] == text_value("=" + "a" * 65000)
+        before = sqlite_rows(runtime, executions_only=True)
+        result = runtime.evaluate({"node": nodes[previous], "port": "value"})
+        assert result["error"]["code"] == "size_limit"
+        refused = runtime.invoke({"id": "over-budget", "op": "execution.submit",
+                                  "args": submission(runtime, nodes[previous])})
+        assert refused["disposition"] == "rejected"
+        assert refused["error"]["code"] == "size_limit"
+        assert sqlite_rows(runtime, executions_only=True) == before

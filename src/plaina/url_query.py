@@ -82,7 +82,9 @@ def encode_form(pairs: list[list[str]]) -> str:
     """Encode strict ordered pairs as an application/x-www-form-urlencoded body.
 
     This prepares text only. It does not add a media-type header, URL
-    punctuation or a transport operation.
+    punctuation or a transport operation. Containers and strings must be
+    built-in types; the caller must not mutate them concurrently. The complete
+    input and tagged Text result each have an inclusive 65536-byte JSON bound.
     """
     try:
         owned = _detach_pairs(pairs, _reject_form)
