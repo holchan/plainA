@@ -153,13 +153,32 @@ that position and metadata through the existing history.
   ID, title and metadata, inserts it at its former index clamped to the current
   list length, and activates/focuses it. Repeated reopen uses reverse close order.
   The button is disabled when history is empty.
+- **Closed tabs** opens a labelled native selection list, newest closed first.
+  Each literal title has a visible recovery-list ordinal (`1.`, `2.`, …), so
+  identical or empty titles remain distinguishable without renaming the tab or
+  displaying internal IDs. Use the pointer or Tab and arrow keys to choose an
+  entry, then **Reopen selected tab** (or Enter in the list) to restore and focus
+  that tab. Browsing does not reopen anything. **Dismiss**, Escape, or the
+  **Closed tabs** button hides the list without changing tabs, history or reports.
+  The chooser button is disabled when history is empty; long lists scroll.
+  Recovery removes only the chosen entry and reports one complete detached
+  snapshot. Retry reports that snapshot without recovering another entry.
+  If an older tab is recovered before newer closes, their saved positions account
+  for its insertion. For `[a,b,c,d]`, closing `b`, `d`, then `c`, and choosing `b`
+  yields `[a,b]`; ordinary Reopen then restores `c`, followed by `d`, yielding
+  `[a,b,c,d]`. Positions still clamp to the current list length after host changes.
+  A valid host replacement dismisses the chooser and clears its selection, pruning
+  already-open IDs; an invalid replacement preserves the chooser and Retry.
+  Recovery cancels any unfinished reorder before changing history or reporting,
+  releasing capture and animation so late pointer release cannot move a tab.
 - Left/Right arrows wrap across headers and activate/focus the next header.
   Home/End activate/focus the first/last header. After a host update preserves
   focus on an inactive header, these keys still focus their target even if it is
   already selected; moving focus alone emits no `onChange`.
   Delete closes the focused header.
   Native Enter/Space activate focused buttons. Tab visits the active header,
-  its close button, then enabled Reopen and Close other tabs controls. There is
+  its close button, then enabled Reopen, Close other tabs and Closed tabs controls.
+  The open chooser's list and buttons follow in Tab order. There is
   no added keyboard shortcut. Inactive headers and close
   buttons are reached through arrow navigation or pointer input.
 - **Ctrl+Shift+ArrowLeft / Ctrl+Shift+ArrowRight** moves the focused header one
@@ -200,6 +219,9 @@ and global reopen shortcuts are not supplied. Closing/reopening
 a header never deletes, reloads or executes its underlying content; retain that
 content by stable tab ID in the host. Tab panel DOM and any `aria-controls`
 relationships belong to the host, so the component creates no placeholder panels.
+The chooser uses only this same mount-local history, not a persistent recovery
+catalogue. Separate mounts never share closed records or selections. Destruction
+discards both; retained controls cannot recover anything after teardown.
 
 ## Browser verification
 
@@ -245,3 +267,8 @@ records and ordered recovery above older history. They also cover disabled no-op
 unfinished real drags, corrected authority, clamping, independent mounts and
 retained controls. Native button activation during IME retains browser behavior;
 these tests do not claim to suppress it.
+Selective recovery checks cover actual pointer and Tab/arrow/Enter selection,
+literal duplicate Unicode titles with visible ordinals, empty and scrollable
+histories, complete records and remaining Reopen order. Throwing reports, invalid
+and synchronous authoritative replacements, retained controls, independent mounts
+and recovery during captured mouse reordering are exercised at the same boundary.

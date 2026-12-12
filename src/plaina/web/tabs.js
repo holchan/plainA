@@ -80,6 +80,28 @@ export function mountTabs({ container, state, onChange }) {
   closeOthers.type = 'button';
   closeOthers.textContent = 'Close other tabs';
   closeOthers.dataset.action = 'close-others';
+  const closedTabs = document.createElement('button');
+  closedTabs.type = 'button';
+  closedTabs.textContent = 'Closed tabs';
+  closedTabs.dataset.action = 'closed-tabs';
+  closedTabs.setAttribute('aria-expanded', 'false');
+  const chooser = document.createElement('div');
+  chooser.className = 'plaina-tabs-chooser';
+  chooser.hidden = true;
+  const choiceLabel = document.createElement('label');
+  choiceLabel.textContent = 'Choose a closed tab';
+  const choices = document.createElement('select');
+  choices.size = 6;
+  const entries = new WeakMap();
+  choiceLabel.append(choices);
+  const recover = document.createElement('button');
+  recover.type = 'button';
+  recover.textContent = 'Reopen selected tab';
+  recover.dataset.action = 'recover';
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.textContent = 'Dismiss';
+  chooser.append(choiceLabel, recover, dismiss);
   const reporting = document.createElement('div');
   reporting.setAttribute('role', 'alert');
   reporting.hidden = true;
@@ -90,7 +112,7 @@ export function mountTabs({ container, state, onChange }) {
   retry.textContent = 'Retry tab edit';
   retry.dataset.action = 'retry';
   reporting.append(reportingMessage, retry);
-  root.append(list, reopen, closeOthers, reporting);
+  root.append(list, reopen, closeOthers, closedTabs, chooser, reporting);
   const events = new document.defaultView.AbortController();
 
   function focusedControl() {
@@ -131,6 +153,18 @@ export function mountTabs({ container, state, onChange }) {
       list.append(item);
     }
     reopen.disabled = closed.length === 0;
+    closedTabs.disabled = closed.length === 0;
+    chooser.hidden = true;
+    closedTabs.setAttribute('aria-expanded', 'false');
+    choices.replaceChildren();
+    for (const [index, entry] of [...closed].reverse().entries()) {
+      const option = document.createElement('option');
+      option.textContent = `${index + 1}. ${entry.tab.title}`;
+      entries.set(option, entry);
+      choices.append(option);
+    }
+    choices.selectedIndex = -1;
+    recover.disabled = true;
     closeOthers.disabled = current.tabs.length <= 1;
     if (focus) {
       const target = [...list.querySelectorAll('button')].find(element =>
@@ -320,11 +354,19 @@ export function mountTabs({ container, state, onChange }) {
     publish({ ...current, tabs, activeId }, { action: 'activate', id: activeId });
   }
 
-  function reopenTab() {
-    const entry = closed.pop();
-    if (!entry) return;
+  function reopenTab(entry) {
+    const index = closed.indexOf(entry);
+    if (index < 0) return;
+    cancelGesture();
+    const destination = Math.min(entry.index, current.tabs.length);
+    // Later closes recorded positions while this older tab was absent.
+    // Account for its insertion so their eventual recovery retains that order.
+    for (const later of closed.slice(index + 1)) {
+      if (later.index >= entry.index) later.index++;
+    }
+    closed.splice(index, 1);
     const tabs = [...current.tabs];
-    tabs.splice(Math.min(entry.index, tabs.length), 0, entry.tab);
+    tabs.splice(destination, 0, entry.tab);
     publish({ ...current, tabs, activeId: entry.tab.id }, { action: 'activate', id: entry.tab.id });
   }
 
@@ -340,6 +382,35 @@ export function mountTabs({ container, state, onChange }) {
     publish({ ...current, tabs }, { action: 'activate', id: current.activeId });
   }
 
+  function recoverChoice() {
+    reopenTab(entries.get(choices.selectedOptions[0]));
+  }
+
+  function dismissChooser() {
+    chooser.hidden = true;
+    closedTabs.setAttribute('aria-expanded', 'false');
+    closedTabs.focus();
+  }
+
+  chooser.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || event.defaultPrevented || composing || event.isComposing
+        || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey
+        || event.shiftKey || event.getModifierState('AltGraph')) return;
+    event.preventDefault();
+    dismissChooser();
+  }, { signal: events.signal });
+
+  choices.addEventListener('change', () => {
+    recover.disabled = !entries.has(choices.selectedOptions[0]);
+  }, { signal: events.signal });
+  choices.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.defaultPrevented || composing || event.isComposing
+        || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey
+        || event.shiftKey || event.getModifierState('AltGraph')) return;
+    event.preventDefault();
+    if (!recover.disabled) recoverChoice();
+  }, { signal: events.signal });
+
   root.addEventListener('click', event => {
     if (suppressClick && event.detail > 0) {
       suppressClick = false;
@@ -351,8 +422,14 @@ export function mountTabs({ container, state, onChange }) {
     if (!button || !root.contains(button)) return;
     if (button.dataset.action === 'activate') activate(button.dataset.id);
     else if (button.dataset.action === 'close') closeTab(button.dataset.id);
-    else if (button === reopen) reopenTab();
+    else if (button === reopen) reopenTab(closed.at(-1));
     else if (button === closeOthers) closeOtherTabs();
+    else if (button === closedTabs) {
+      chooser.hidden = !chooser.hidden;
+      closedTabs.setAttribute('aria-expanded', String(!chooser.hidden));
+      if (!chooser.hidden) choices.focus();
+    } else if (button === dismiss) dismissChooser();
+    else if (button === recover && !recover.disabled) recoverChoice();
     else if (button === retry && unconfirmed) {
       cancelGesture();
       report(unconfirmed);
