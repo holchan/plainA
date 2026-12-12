@@ -162,7 +162,9 @@ Python recursion depth. Graph traversal is linear apart from sorting. With `P`
 pins and `N` nodes, fixed overlap validation costs up to `O(P²)` and obstacle
 scanning up to `O(NP)`. Copying also costs space proportional to the supplied
 metadata. The direct function has no hard graph size budget or measured latency
-guarantee. The node adapter has the finite admission limits below.
+guarantee. The node adapter has the finite admission limits below. These statements
+describe `layout_graph`; the separate `align_graph` operation is bounded even
+when called directly, as described below.
 
 ## Rejections
 
@@ -356,3 +358,109 @@ python -B -m pytest tests/test_layout_node.py tests/test_layout.py tests/test_de
 The node tests retain the actual installed candidate bytes and verify real
 SQLite records, file sentinels, current-state changes, failure recovery and
 workspace reopen/replay, alongside independent geometry and metadata oracles.
+
+## Selected-node alignment
+
+Align one authored coordinate to an existing node without rebuilding the rest
+of an arrangement:
+
+```python
+from plaina.layout import align_graph
+
+graph = {
+    "nodes": [
+        {"id": "c", "label": "C", "x": 90, "y": 40, "ports": []},
+        {"id": "a", "label": "A", "x": -5, "y": 12,
+         "ports": [{"id": "out", "label": "Output", "direction": "out"}]},
+        {"id": "b", "label": "B", "x": 3, "y": 70,
+         "ports": [{"id": "in", "label": "Input", "direction": "in"}]}],
+    "edges": [{"id": "ab", "source": {"node": "a", "port": "out"},
+               "target": {"node": "b", "port": "in"}}],
+    "metadata": {"tags": ["authored", {"visible": True}]}}
+proposal = align_graph(graph, node_ids=["b", "c"], anchor_node_id="a", axis="x")
+assert [(n["id"], n["x"], n["y"]) for n in proposal["nodes"]] == [
+    ("c", -5, 40), ("a", -5, 12), ("b", -5, 70)]
+assert graph["nodes"][0]["x"] == 90
+```
+
+`align_graph(graph, *, node_ids, anchor_node_id, axis)` requires exactly the
+built-in string `"x"` or `"y"`, a built-in list of unique nonempty existing
+node IDs, and one nonempty existing anchor ID. The anchor may be outside the
+selection or included in it. Each selected node receives the anchor's original
+coordinate on that axis, including its integer/float type and floating zero
+sign. Every other coordinate, unselected node, edge, port, ID, array order and
+valid JSON metadata survives. Selection order makes no difference. Repeating
+the alignment is idempotent. Returned containers are detached throughout.
+
+Deliberate overlaps are allowed. Alignment does not infer dimensions, pack
+rectangles or rank topology. An empty selection returns a detached unchanged
+graph after validating the complete request, including the anchor and all
+unselected records. An empty graph cannot supply an existing anchor.
+
+Both the direct function and retained adapter validate/detach the entire combined
+tagged request and validate the complete tagged result with
+`Limits(max_bytes=1048576,max_depth=64,max_values=100000)`. They admit at most
+1024 nodes and 4096 edges, inclusively. Graph structure uses the same validator
+as `layout_graph`; all metadata must also be strict acyclic JSON with valid
+Unicode and finite numbers. The direct function raises payload-free `LayoutError`
+codes: `invalid_axis`, `invalid_node_ids`, `unknown_selected_node`,
+`invalid_anchor_node`, `unknown_anchor_node`, `invalid_graph`, `invalid_geometry`,
+`graph_count_limit`, or the strict serialization code. No rejection mutates
+inputs or returns a partial proposal. These bounds do not change `layout_graph`.
+
+For an ordinary retained node, use `alignment_definition(layout_code)` with the
+captured installed `layout.py` bytes and normal source/artifact pins described
+above. It selects `execute_alignment` and declares the same pure, empty-state,
+no-effects ports as `layout_definition`. The tagged request payload has exactly
+four fields:
+
+```python
+alignment_request = {"kind": "json", "value": {
+    "graph": graph, "node_ids": ["b", "c"], "anchor_node_id": "a", "axis": "x"}}
+```
+
+Compose `producer.value -> alignment.request`, then
+`alignment.value -> select.input -> encode_json.input`, using an empty `select`
+path for the complete proposal. Specialize the existing `select` input to the
+exact tagged-object schema shown above, just as for layout. No graph-schema
+relaxation is needed. A state-bearing producer can retain this request and
+expose its current state observation. An explicit sink remains separately run.
+
+Publication, placement, wiring and preview create no execution records. To
+capture the proposal, use the `execution.submit` example above with the
+alignment node and its definition revision as target, a fresh command ID, and
+empty explicit inputs when wired to the producer. Check `status="succeeded"`
+before reading `execution_output`. The saved occurrence retains the original
+request, consumed source state revision and captured code/topology identity.
+Capture does not change authored topology, adopt the coordinates into a view,
+save a presentation file or run a downstream sink.
+
+Revise the producer's `request.graph` anchor coordinate, `node_ids` or `axis`
+through `state.compare_set` using its current revision. Fresh previews and fresh
+explicit submissions use that revision; earlier outputs and consumed observations
+stay unchanged. A well-typed unknown-anchor request can be accepted and then
+record `status="failed"`, `outputs=null`, with `invalid_result` and
+`Layout proposal rejected: unknown_anchor_node`. Correct the producer and submit
+a fresh command to recover, retaining the failed occurrence. Structural and
+selection errors use the same sanitized `invalid_result` convention; byte,
+depth, value and graph-count excess use `size_limit`. Missing/wrong-tag inputs
+are pre-admission refusals with no occurrence.
+
+Close and reopen the same workspace with `open_workspace(path)`, then read saved
+`execution_output` references and inspect execution `inputs.request.sources`
+for exact consumed revisions. Reading those records does not run producers.
+Replaying an unchanged capture command returns its original receipt without
+invoking either producer or alignment leaf. Reusing its ID with changed
+arguments returns `command_conflict`.
+
+After building/installing the candidate wheel into its own isolated target as
+described above, set `PYTHONPATH` to that target and run:
+
+```powershell
+python -m pytest tests/test_layout_alignment.py tests/test_layout.py tests/test_layout_node.py -q -p no:cacheprovider
+```
+
+These focused checks cover alignment's literal coordinate oracles, complete
+request/result limits, real retained FileStore captures, editable composition,
+SQLite persistence, correction and reopen/replay. Full installed-product
+qualification remains a separate check of the merged candidate.
