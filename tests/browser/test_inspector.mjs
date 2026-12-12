@@ -875,6 +875,262 @@ test('escape-heavy unfinished strings retain native editing without blocking val
   assert.deepEqual(networkRequests, requests, 'Unfinished-string recovery performs no network operation.');
 });
 
+const unicodeError = 'Text must contain valid Unicode characters. Correct unpaired surrogates or use Reset draft.';
+
+test('lone surrogate JSON values and nested keys retain exact drafts on pointer and keyboard Apply', async () => {
+  const documents = [
+    String.raw`{ "text": "PRIVATE_VALUE\ud800" }`,
+    String.raw`{"rows":[0,[{"text":"\udfffPRIVATE_VALUE"}]]}`,
+    String.raw`{"outer":{"PRIVATE_KEY\ud800":false}}`,
+    String.raw`{"rows":[{"ok":true},[{"\udfffPRIVATE_KEY":null}]]}`,
+    String.raw`{"text":"\ud800x\udc00"}`,
+    String.raw`{"text":"\udc00\ud800"}`,
+  ];
+  const requests = [...networkRequests];
+  for (const raw of documents) {
+    await edit(labelSelector, ' Unsent label ');
+    await edit(inputsSelector, raw);
+    const expected = {label: ' Unsent label ', inputs: raw, invalid: 'true',
+      error: unicodeError, status: '', calls: 0, runs: 0};
+    assert.deepEqual(await draftState(), expected);
+    await click('button[type="submit"]');
+    assert.deepEqual(await draftState(), expected);
+    assert.equal(await cdp.evaluate('document.activeElement === inputs'), true);
+    await key('Tab');
+    assert.equal(await cdp.evaluate('document.activeElement.textContent'), 'Apply changes');
+    await key('Enter');
+    assert.deepEqual(await draftState(), expected);
+    assert.equal(await cdp.evaluate('document.activeElement === inputs'), true);
+    await cdp.evaluate(`inputs.setSelectionRange(3, 8);
+      view.setState({node: {...host.node, revision: 8}});`);
+    assert.deepEqual(await draftState(), expected);
+    assert.deepEqual(await cdp.evaluate(`({same: inputs === document.querySelector('[name="inputs"]'),
+      focus: document.activeElement === inputs, start: inputs.selectionStart, end: inputs.selectionEnd,
+      alert: document.getElementById(inputs.getAttribute('aria-describedby')).getAttribute('role'),
+      visible: !!document.querySelector('[role="alert"]').getBoundingClientRect().height})`),
+    {same: true, focus: true, start: 3, end: 8, alert: 'alert', visible: true});
+    await click(resetSelector);
+    assert.deepEqual(await draftState(), {label: 'Summarize notes', inputs: acceptedInputsText,
+      invalid: 'false', error: '', status: '', calls: 0, runs: 0});
+  }
+  assert.deepEqual(networkRequests, requests, 'Refusal and Reset issue no network operation.');
+});
+
+test('actual lone surrogate label drafts are recoverable without uncaught event errors', async () => {
+  for (const units of [[0xd800], [0xdfff], [0xd800, 0x61], [0xdc00, 0xd800]]) {
+    await edit(inputsSelector, '{ "pending": -0 }');
+    // CDP text insertion may sanitize malformed text. Inject the actual JS string
+    // and input event, then use real browser pointer and Tab/Enter activation.
+    await cdp.evaluate(`label.value = 'PRIVATE_LABEL' + String.fromCharCode(...${JSON.stringify(units)});
+      label.dispatchEvent(new Event('input', {bubbles: true}));`);
+    const pending = await draftState();
+    assert.equal(pending.error, unicodeError);
+    assert.equal(pending.invalid, 'false', 'The valid JSON editor is not marked invalid.');
+    assert.deepEqual(await cdp.evaluate(`Array.from({length: label.value.length - 13},
+      (_, i) => label.value.charCodeAt(i + 13))`), units);
+    assert.equal(await cdp.evaluate(`label.getAttribute('aria-invalid') === 'true'
+      && document.getElementById(label.getAttribute('aria-describedby')).getAttribute('role') === 'alert'`), true);
+    await click('button[type="submit"]');
+    assert.deepEqual(await draftState(), pending);
+    assert.equal(await cdp.evaluate('document.activeElement === label'), true);
+    await key('Tab'); // Inputs, then Apply.
+    await key('Tab');
+    assert.equal(await cdp.evaluate('document.activeElement.textContent'), 'Apply changes');
+    await key('Enter');
+    assert.deepEqual(await draftState(), pending);
+    assert.equal(await cdp.evaluate('document.activeElement === label'), true);
+    await cdp.evaluate('view.setState({...host, node: {...host.node, revision: 12}})');
+    assert.deepEqual(await draftState(), pending);
+    await click(resetSelector);
+    assert.deepEqual(await draftState(), {label: 'Summarize notes', inputs: acceptedInputsText,
+      invalid: 'false', error: '', status: '', calls: 0, runs: 0});
+    assert.equal(await cdp.evaluate(`label.getAttribute('aria-invalid')`), 'false');
+  }
+});
+
+for (const activation of ['pointer', 'keyboard']) {
+  test(`Unicode correction emits one detached proposal through ${activation} Apply`, async () => {
+    const requests = [...networkRequests];
+    await cdp.evaluate(`view.setState({node: {...host.node, x: -0, revision: 9,
+      custom: {text: 'Metadata \\ud83d\\ude80', nested: [0, -0]}}});
+      label.value = 'PRIVATE_LABEL' + String.fromCharCode(0xd800);
+      label.dispatchEvent(new Event('input', {bubbles: true}));`);
+    await edit(inputsSelector, String.raw`{"rows":[{"PRIVATE_KEY\udfff":"PRIVATE_VALUE\ud800"}]}`);
+    await click('button[type="submit"]');
+    assert.equal(await cdp.evaluate('changes.length'), 0);
+    // Correct only the key first: the remaining malformed value must still refuse.
+    await edit(inputsSelector, String.raw`{"rows":[{"\ud83d\ude80":"PRIVATE_VALUE\ud800"}]}`);
+    await click('button[type="submit"]');
+    assert.equal(await cdp.evaluate('changes.length'), 0);
+    const corrected = String.raw`{ "rows": [{"\ud83d\ude80":"\ud83d\ude80"}], "zeros": [-0,0], "literal": " e\u0301 " }`;
+    await edit(inputsSelector, corrected);
+    await click('button[type="submit"]');
+    assert.equal(await cdp.evaluate('changes.length'), 0, 'The malformed label still prevents publication.');
+    assert.equal(await cdp.evaluate('document.activeElement === label'), true);
+    await edit(labelSelector, '  Corrected \ud83d\ude80 e\u0301  ');
+    assert.deepEqual(await draftState(), {label: '  Corrected \ud83d\ude80 e\u0301  ', inputs: corrected,
+      invalid: 'false', error: '', status: '', calls: 0, runs: 0});
+    assert.equal(await cdp.evaluate(`label.getAttribute('aria-invalid')`), 'false');
+    if (activation === 'pointer') await click('button[type="submit"]');
+    else {
+      await key('Tab');
+      await key('Tab');
+      assert.equal(await cdp.evaluate('document.activeElement.textContent'), 'Apply changes');
+      await key('Enter');
+    }
+    assert.equal(await cdp.evaluate('changes.length'), 1);
+    assert.deepEqual(await cdp.evaluate('changes[0]'), {id: 'text-1',
+      label: '  Corrected \ud83d\ude80 e\u0301  ', inputs: {rows: [{'\ud83d\ude80': '\ud83d\ude80'}],
+        zeros: [0, 0], literal: ' e\u0301 '}, x: 0, revision: 9,
+      ports: [{id: 'text', direction: 'in'}], custom: {text: 'Metadata \ud83d\ude80', nested: [0, 0]}});
+    assert.deepEqual(await cdp.evaluate(`({negative: Object.is(changes[0].inputs.zeros[0], -0),
+      positive: Object.is(changes[0].inputs.zeros[1], 0), x: Object.is(changes[0].x, -0),
+      metadata: Object.is(changes[0].custom.nested[1], -0),
+      keyUnits: [0,1].map(i => Object.keys(changes[0].inputs.rows[0])[0].charCodeAt(i)),
+      valueUnits: [0,1].map(i => changes[0].inputs.rows[0]['\\ud83d\\ude80'].charCodeAt(i)),
+      untouched: JSON.stringify(host) === original, runs})`),
+    {negative: true, positive: true, x: true, metadata: true,
+      keyUnits: [0xd83d, 0xde80], valueUnits: [0xd83d, 0xde80], untouched: true, runs: 0});
+    await cdp.evaluate(`changes[0].ports[0].id = 'mutated';
+      changes[0].custom.nested[1] = 4;
+      label.value = String.fromCharCode(0xdfff);
+      label.dispatchEvent(new Event('input', {bubbles: true}));`);
+    await click(resetSelector);
+    assert.deepEqual(await draftState(), {label: 'Summarize notes', inputs: acceptedInputsText,
+      invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+    // Reset uses accepted state, not the mutated proposal; metadata remains detached.
+    await cdp.evaluate('window.echo = true');
+    await click('button[type="submit"]');
+    assert.equal(await cdp.evaluate(`changes.length === 2 && changes[1].ports[0].id === 'text'
+      && changes[1].revision === 9 && Object.is(changes[1].custom.nested[1], -0)`), true);
+    await cdp.evaluate(`view.setState({node: {...host.node, label: 'Latest \\ud83d\\ude80',
+      inputs: {astral: '\\ud83d\\ude80', zero: -0}}});
+      label.value = String.fromCharCode(0xd800);
+      label.dispatchEvent(new Event('input', {bubbles: true}));`);
+    await edit(inputsSelector, String.raw`{"bad":"\udc00"}`);
+    await click(resetSelector);
+    assert.deepEqual(await draftState(), {label: 'Latest \ud83d\ude80',
+      inputs: '{\n  "astral": "\ud83d\ude80",\n  "zero": -0\n}',
+      invalid: 'false', error: '', status: '', calls: 2, runs: 0});
+    assert.deepEqual(networkRequests, requests);
+  });
+}
+
+test('malformed Unicode host state rejects mount and setState atomically at every data boundary', async () => {
+  await edit(labelSelector, 'Pending label');
+  await edit(inputsSelector, String.raw`{ "pending": "\ud800" }`);
+  await cdp.evaluate(`inputs.setSelectionRange(3, 8); window.pendingRoot = document.querySelector('main').innerHTML;
+    window.pendingMutations = [];
+    window.pendingObserver = new MutationObserver(records => pendingMutations.push(...records));
+    pendingObserver.observe(document.querySelector('main'), {subtree: true, childList: true,
+      characterData: true, attributes: true});`);
+  const pending = await draftState();
+  assert.deepEqual(await cdp.evaluate(`(() => {
+    const high = String.fromCharCode(0xd800), low = String.fromCharCode(0xdc00);
+    const invalid = [
+      {node: {...host.node, id: high}}, {node: {...host.node, label: low}},
+      {node: {...host.node, inputs: {nested: [[high]]}}},
+      {node: {...host.node, inputs: {nested: [{[low]: true}]}}},
+      {node: {...host.node, ports: [{id: high}]}},
+      {node: {...host.node, custom: {[high]: 'value'}}},
+      {node: host.node, extra: {nested: [low]}},
+      {node: host.node, [low]: false},
+    ];
+    return invalid.map(state => {
+      const rejected = [];
+      try { mountInspector({container: document.querySelector('main'), state,
+        onChange: node => changes.push(node)}); rejected.push(false); }
+      catch (error) { rejected.push(error instanceof TypeError); }
+      try { view.setState(state); rejected.push(false); }
+      catch (error) { rejected.push(error instanceof TypeError); }
+      return rejected;
+    });
+  })()`), Array.from({length: 8}, () => [true, true]));
+  assert.deepEqual(await draftState(), pending);
+  assert.deepEqual(await cdp.evaluate(`({dom: document.querySelector('main').innerHTML === pendingRoot,
+    mutations: pendingMutations.length, focus: document.activeElement === inputs,
+    same: inputs === document.querySelector('[name="inputs"]'),
+    start: inputs.selectionStart, end: inputs.selectionEnd})`),
+  {dom: true, mutations: 0, focus: true, same: true, start: 3, end: 8});
+  await edit(inputsSelector, String.raw`{"fixed":"\ud83d\ude80"}`);
+  await key('Tab');
+  await key('Enter');
+  assert.deepEqual(await cdp.evaluate('changes'), [{
+    id: 'text-1', label: 'Pending label', inputs: {fixed: '\ud83d\ude80'}, x: 25,
+    ports: [{id: 'text', direction: 'in'}]}]);
+  await click(resetSelector);
+  assert.deepEqual(await draftState(), {label: 'Summarize notes', inputs: acceptedInputsText,
+    invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+});
+
+for (const activation of ['pointer', 'keyboard']) {
+  test(`consumed ${activation} Apply preserves Unicode errors and permits independent mount recovery`, async () => {
+    await cdp.evaluate(`window.otherContainer = document.createElement('aside'); document.body.append(otherContainer);
+      window.otherCalls = [];
+      window.other = mountInspector({container: otherContainer, state: host, onChange: node => otherCalls.push(node)});
+      label.value = String.fromCharCode(0xd800);
+      label.dispatchEvent(new Event('input', {bubbles: true}));`);
+    await edit(inputsSelector, String.raw`{ "pending": "\udfff" }`);
+    await consumeInspectorSubmits();
+    const pending = await draftState();
+    await activateApply(activation);
+    await assertConsumedApply(pending);
+    await edit('aside [name="label"]', 'Independent \ud83d\ude80');
+    await click('aside button[type="submit"]');
+    assert.equal(await cdp.evaluate('otherCalls.length'), 1);
+    assert.deepEqual(await draftState(), pending);
+    await cdp.evaluate(`document.querySelector('main').removeEventListener('submit', consumeSubmit, true)`);
+    await click('main button[type="submit"]');
+    assert.deepEqual(await draftState(), pending);
+    assert.equal(await cdp.evaluate('document.activeElement === inputs'), true);
+    await edit(inputsSelector, String.raw`{"fixed":"\ud83d\ude80"}`);
+    await edit(labelSelector, 'Recovered \ud83d\ude80');
+    await click('main button[type="submit"]');
+    assert.equal(await cdp.evaluate('changes.length === 1 && otherCalls.length === 1 && runs === 0'), true);
+    await click('main button[type="button"]');
+    assert.deepEqual(await draftState(), {label: 'Summarize notes', inputs: acceptedInputsText,
+      invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+    assert.equal(await cdp.evaluate('otherContainer.querySelector("[name=label]").value'), 'Independent \ud83d\ude80');
+  });
+}
+
+test('reentrant Unicode rejection preserves callback retry while valid authoritative Unicode wins', async () => {
+  await cdp.evaluate(`view.destroy(); window.refuse = true; window.rejected = false;
+    view = mountInspector({container: document.querySelector('main'), state: host, onChange: node => {
+      changes.push(node);
+      if (refuse) {
+        try { view.setState({node: {...node, custom: {[String.fromCharCode(0xdc00)]: true}}}); }
+        catch (error) { rejected = error instanceof TypeError; }
+      } else {
+        view.setState({node: {...node, label: 'Accepted \\ud83d\\ude80', inputs: {zero: -0}, revision: 14}});
+      }
+      throw Error('PRIVATE_CALLBACK_PAYLOAD');
+    }});
+    window.label = document.querySelector('[name="label"]');
+    window.inputs = document.querySelector('[name="inputs"]');`);
+  await edit(labelSelector, 'Corrected \ud83d\ude80');
+  const raw = String.raw`{ "pair": "\ud83d\ude80" }`;
+  await edit(inputsSelector, raw);
+  await click('button[type="submit"]');
+  assert.equal(await cdp.evaluate('rejected'), true);
+  assert.deepEqual(await draftState(), {label: 'Corrected \ud83d\ude80', inputs: raw,
+    invalid: 'false', error: '', status: 'Could not apply changes. Your draft is retained; try again.',
+    calls: 1, runs: 0});
+  await cdp.evaluate(`label.value = String.fromCharCode(0xd800);
+    label.dispatchEvent(new Event('input', {bubbles: true}));`);
+  await click('button[type="submit"]');
+  assert.equal(await cdp.evaluate('changes.length'), 1);
+  assert.equal((await draftState()).error, unicodeError);
+  await edit(labelSelector, 'Retried \ud83d\ude80');
+  await cdp.evaluate('window.refuse = false');
+  await click('button[type="submit"]');
+  assert.deepEqual(await draftState(), {label: 'Accepted \ud83d\ude80', inputs: '{\n  "zero": -0\n}',
+    invalid: 'false', error: '', status: '', calls: 2, runs: 0});
+  await click(resetSelector);
+  assert.deepEqual(await draftState(), {label: 'Accepted \ud83d\ude80', inputs: '{\n  "zero": -0\n}',
+    invalid: 'false', error: '', status: '', calls: 2, runs: 0});
+});
+
 test('duplicate decoded names retain exact drafts and refuse pointer and keyboard Apply without effects', async () => {
   // Literal source documents are essential: constructing objects first would erase duplicates.
   const documents = [
