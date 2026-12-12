@@ -70,6 +70,15 @@ class ApiError(ValueError):
         super().__init__(message)
 
 
+class DispatchRefused(ApiError):
+    """A trusted leaf guarantees that it refused without dispatching an effect.
+
+    Use only for validation before dispatch or a definite delegated refusal.
+    Exceptions after possible dispatch must remain ordinary ApiError (or other
+    exceptions), so Runtime preserves their unknown outcome.
+    """
+
+
 def plain(value):
     return asdict(value) if is_dataclass(value) else value
 

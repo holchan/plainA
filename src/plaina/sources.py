@@ -20,11 +20,19 @@ MAX_DERIVATION = 256
 
 
 class SourceError(RuntimeError):
-    """A storage refusal, convertible to the public Error record by the runtime."""
+    """A storage error; its category alone does not prove absence of effects."""
 
     def __init__(self, code: str, message: str, refs=()):
         super().__init__(message)
         self.error = {"code": code, "message": message, "refs": list(refs), "evidence": []}
+
+
+class SourceRefused(SourceError):
+    """A definite source refusal before any retention was attempted.
+
+    Source adapters must not use this for lost acknowledgements or other errors
+    after possible retention. Runtime preserves those outcomes as unknown.
+    """
 
 
 def _json(value):
@@ -516,19 +524,27 @@ class FileStore:
 
     def read(self, request):
         """Handle canonical file_current/capture ReadRequests; return Observation."""
-        if type(request) is not dict:
-            raise SourceError("invalid_command", "Expected a ReadRequest")
-        kind = _text(request.get("kind"), nonempty=True)
-        if kind not in {"file_current", "capture"}:
-            raise SourceError("unsupported_operation", "FileStore handles only File/capture reads")
-        field = "file" if kind == "file_current" else "capture"
-        _fields(request, {"kind", field}, {"selection"})
-        if "selection" in request and request["selection"] is None:
-            raise SourceError("invalid_selection", "Selection must be omitted or start/end")
-        selection = _selection(request.get("selection"))
-        identity = self._identity(request[field])
+        try:
+            if type(request) is not dict:
+                raise SourceError("invalid_command", "Expected a ReadRequest")
+            kind = _text(request.get("kind"), nonempty=True)
+            if kind not in {"file_current", "capture"}:
+                raise SourceError("unsupported_operation", "FileStore handles only File/capture reads")
+            field = "file" if kind == "file_current" else "capture"
+            _fields(request, {"kind", field}, {"selection"})
+            if "selection" in request and request["selection"] is None:
+                raise SourceError("invalid_selection", "Selection must be omitted or start/end")
+            selection = _selection(request.get("selection"))
+            identity = self._identity(request[field])
+            if kind == "file_current":
+                _, data = self._read_current(request["file"])
+                self._validate_body(data, selection)
+        except SourceError as error:
+            # This block performs validation and reads only. The separate retain
+            # transaction below may commit before an acknowledgement is lost.
+            raise SourceRefused(error.error["code"], error.error["message"],
+                                error.error["refs"]) from None
         if kind == "file_current":
-            _, data = self._read_current(request["file"])
             capture = self.retain(data, file=request["file"], selection=selection)
             source = self._source("file", request["file"], sha256(data).hexdigest(), selection)
             return {"value": {"kind": "capture", "value": capture}, "sources": [source]}

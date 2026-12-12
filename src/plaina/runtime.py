@@ -11,7 +11,7 @@ from pathlib import Path
 import time
 import re
 
-from .api import (ApiError, INTERFACE_ID, INTERFACE_SHA256, MAX_BYTES, decode,
+from .api import (ApiError, DispatchRefused, INTERFACE_ID, INTERFACE_SHA256, MAX_BYTES, decode,
                   detached, encode, plain, validate_record, validate_schema)
 from .definitions import (LIMITS, MAX_NODES, children, load_leaf, ports,
                           validate_definition)
@@ -131,6 +131,7 @@ class Runtime:
             return {"changes": hints, "cursor": next_cursor, "reset": False}
 
     def read(self, request):
+        capture_pending = False
         try:
             request = detached(request)
             validate_record("ReadRequest", request)
@@ -140,6 +141,7 @@ class Runtime:
                     raise ApiError("invalid_declaration", "Pure code cannot read a live File")
                 if self.sources is None:
                     raise ApiError("unsupported_operation", "File operations are unavailable")
+                capture_pending = kind == "file_current"
                 result = self._source_call("read", request)
                 validate_record("Observation", result, "integrity_error")
                 return detached(result)
@@ -159,6 +161,11 @@ class Runtime:
                     raise ApiError("missing_port", "Execution has no such saved output", [request["execution"]])
                 return execution["outputs"][request["port"]]
         except ApiError as error:
+            if capture_pending and not isinstance(error, DispatchRefused):
+                # Crossing the source boundary may commit retention even when
+                # its acknowledgement raises. Only an explicit source refusal
+                # establishes that no retention was attempted.
+                error = ApiError("dispatch_unknown", "File capture outcome is unknown")
             return {"error": error.error}
 
     def evaluate(self, port, frame=None):
@@ -235,9 +242,11 @@ class Runtime:
         except Exception as exception:
             if not hasattr(exception, "error"):
                 raise
+            from .sources import SourceRefused
             validate_record("Error", exception.error)
-            raise ApiError(exception.error["code"], exception.error["message"],
-                           exception.error["refs"]) from None
+            error_type = DispatchRefused if isinstance(exception, (SourceRefused, DispatchRefused)) else ApiError
+            raise error_type(exception.error["code"], exception.error["message"],
+                             exception.error["refs"]) from None
         if type(result) is dict and "error" in result:
             self._require(result)
         return result
@@ -780,11 +789,15 @@ class Runtime:
             else:
                 # Arbitrary leaf exception text can contain request data/secrets.
                 error = ApiError("interrupted", "Trusted Python leaf did not return a result", [ref]).error
-            current = self._execution(ref)
-            unknown = current["dispatch"] == "unknown"
+            dispatch = self._execution(ref)["dispatch"]
+            if dispatch == "unknown" and isinstance(exception, DispatchRefused):
+                # Trusted leaves may establish a definite refusal, but an
+                # ordinary ApiError after possible dispatch remains unknown.
+                dispatch = "not_dispatched"
+            unknown = dispatch == "unknown"
             if unknown:
                 error = ApiError("dispatch_unknown", "Leaf may have dispatched before interruption", [ref]).error
-            self._publish(ref, {"status": "interrupted" if unknown else "failed", "error": error,
+            self._publish(ref, {"status": "interrupted" if unknown else "failed", "dispatch": dispatch, "error": error,
                                 "outputs": None})
 
     def _retain_outputs(self, ref, outputs):
