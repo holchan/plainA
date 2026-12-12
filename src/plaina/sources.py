@@ -81,13 +81,14 @@ def _selection(value):
     return {"start": start, "end": end}
 
 
-def _capture_catalog_parameters(workspace, *, file=None, offset=0, limit=50):
-    if file is not None:
-        _fields(file, {"workspace", "object"})
-        _text(file["workspace"], nonempty=True)
-        _text(file["object"], nonempty=True)
-        if file["workspace"] != workspace:
-            raise SourceError("missing_reference", "Reference belongs to another workspace", [file])
+def _capture_catalog_parameters(workspace, *, file=None, parent=None, offset=0, limit=50):
+    for ref in (file, parent):
+        if ref is not None:
+            _fields(ref, {"workspace", "object"})
+            _text(ref["workspace"], nonempty=True)
+            _text(ref["object"], nonempty=True)
+            if ref["workspace"] != workspace:
+                raise SourceError("missing_reference", "Reference belongs to another workspace", [ref])
     if type(offset) is not int or offset < 0:
         raise SourceError("invalid_selection", "Offset must be a nonnegative built-in integer")
     if type(limit) is not int or not 1 <= limit <= 100:
@@ -176,25 +177,33 @@ def execute_catalog(context, inputs):
     return {"value": {"kind": "json", "value": detached(response)}}
 
 
-def _capture_catalog_request_type():
+def _capture_catalog_request_type(*, include_parent=True):
+    fields = ("file", "offset", "limit") + (("parent",) if include_parent else ())
     return {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
             "properties": {"kind": {"const": "json"}, "value": {
                 "type": "object", "additionalProperties": False,
-                "properties": {name: {} for name in ("file", "offset", "limit")}}}}
+                "properties": {name: {} for name in fields}}}}
 
 
-def capture_catalog_definition(code):
-    """Declare a metadata read node pinned to caller-retained source/artifact."""
+def capture_catalog_definition(code, *, include_parent=False):
+    """Declare a metadata reader; opt into parent requests for new connections.
+
+    Keep the default port schema identical to existing request producers because
+    graph bindings require exact schema equality. Both declarations use the same
+    read implementation and metadata page contract.
+    """
     from plaina.api import ApiError, detached, validate_record
 
     code = detached(code)
     validate_record("Code", code, "invalid_declaration")
+    if type(include_parent) is not bool:
+        raise ApiError("invalid_declaration", "include_parent must be a built-in bool")
     if code["entrypoint"] != "execute_capture_catalog":
         raise ApiError("invalid_declaration", "Capture catalog requires execute_capture_catalog")
     return {"ports": [
         {"id": "run", "direction": "in", "mode": "action", "cardinality": "one", "type": {"type": "null"}},
         {"id": "request", "direction": "in", "mode": "value", "cardinality": "one",
-         "type": _capture_catalog_request_type()},
+         "type": _capture_catalog_request_type(include_parent=include_parent)},
         {"id": "value", "direction": "out", "mode": "value", "cardinality": "one",
          "type": {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
                   "properties": {"kind": {"const": "json"}, "value": {}}}}],
@@ -449,11 +458,15 @@ class FileStore:
                                  "body": self._file_metadata(row)} for row in rows],
                     "total": total, "offset": offset, "limit": limit}
 
-    def query_captures(self, *, file=None, offset=0, limit=50):
+    def query_captures(self, *, file=None, parent=None, offset=0, limit=50):
         """Observe a live ID-ordered page of retained metadata, without bodies."""
-        _capture_catalog_parameters(self.workspace, file=file, offset=offset, limit=limit)
-        where = " WHERE file_id=?" if file is not None else ""
-        parameters = [file["object"]] if file is not None else []
+        _capture_catalog_parameters(self.workspace, file=file, parent=parent, offset=offset, limit=limit)
+        clauses, parameters = [], []
+        for column, ref in (("file_id", file), ("parent", parent)):
+            if ref is not None:
+                clauses.append(column + "=?")
+                parameters.append(ref["object"])
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self._transaction() as db:
             total = db.execute("SELECT count(*) FROM source_captures" + where, parameters).fetchone()[0]
             # Avoid narrowing arbitrary Python offsets to SQLite's signed integer.
