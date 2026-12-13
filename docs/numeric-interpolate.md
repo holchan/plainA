@@ -171,6 +171,7 @@ command returns its receipt without reevaluation, including after SQLite reopen.
 
 Verify with `python -m pytest tests/test_numeric_interpolate.py -q`. The focused
 test builds the candidate wheel in task-owned scratch, installs into an isolated
-target, and runs the behavior checks and this example against installed module
-bytes in a fresh interpreter. Add `-s` to display the inner test counts.
+target, and runs the behavior checks against installed module bytes in a fresh
+interpreter. It checks that the Python block matches the tested function body
+and calls that function directly. Add `-s` to display the inner test counts.
 Full installed-product qualification belongs to the configured integrator.

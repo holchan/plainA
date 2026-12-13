@@ -6,6 +6,7 @@ from decimal import Decimal
 from fractions import Fraction
 import hashlib
 import importlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -517,10 +519,114 @@ def test_retained_descending_extreme_and_huge_integer_ranges(tmp_path):
             assert result == expected and type(result) is type(expected)
 
 
+def _documented_composition():
+    import hashlib
+    import importlib
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from uuid import uuid4
+
+    from plaina.definitions import text_definition
+    from plaina import math_nodes, node_library, numeric_interpolate, value_adapters
+    from plaina.runtime import open_workspace
+
+
+    def accepted(runtime, operation, args):
+        receipt = runtime.invoke({"id": uuid4().hex, "op": operation, "args": args})
+        assert receipt["error"] is None, receipt
+        return receipt["refs"]
+
+
+    def publish(runtime, root, module, factory):
+        path = Path(module.__file__).resolve()
+        data = path.read_bytes()
+        file = accepted(runtime, "file.reference", {"owner": root, "path": str(path)})["file"]
+        capture = accepted(runtime, "source.capture", {"file": file})["capture"]
+        artifact = runtime.describe()["artifact_sha256"]
+        assert artifact, "Use an installed wheel"
+        code = {"source": capture, "sha256": hashlib.sha256(data).hexdigest(),
+                "artifact_sha256": artifact, "entrypoint": "unused"}
+        ref = accepted(runtime, "definition.put", {"body": factory(code)})["definition"]
+        return {"ref": ref, "revision": runtime.inspect(ref)["revision"]}
+
+
+    def tagged(value):
+        return {"kind": "json", "value": value}
+
+
+    with TemporaryDirectory() as directory:
+        with open_workspace(directory) as runtime:
+            root = accepted(runtime, "composition.create", {"name": "Normalize"})["composition"]
+            definitions = {
+                "text": publish(runtime, root, importlib.import_module("plaina.text"), text_definition),
+                "decode": publish(runtime, root, node_library,
+                    lambda code: node_library.node_definition(code, "decode_json")),
+                "select": publish(runtime, root, node_library,
+                    lambda code: node_library.node_definition(code, "select")),
+                "number": publish(runtime, root, value_adapters,
+                    lambda code: value_adapters.adapter_definition(code, "json_to_number")),
+                "map": publish(runtime, root, numeric_interpolate,
+                    numeric_interpolate.interpolation_definition),
+                "compare": publish(runtime, root, math_nodes,
+                    lambda code: math_nodes.math_definition(code, "greater_than")),
+            }
+            children = [{"key": key, "definition": definition, "settings": {}}
+                        for key, definition in definitions.items()]
+            children[0]["initial_state"] = {"text": '{"measurement":25}'}
+            children[2]["settings"] = {"path": tagged(["measurement"])}
+            children[4]["settings"] = {"input_start": tagged(0), "input_end": tagged(100),
+                "output_start": tagged(0), "output_end": tagged(1), "clamp": tagged(True)}
+            children[5]["settings"] = {"right": tagged(0.2)}
+            edits = [{"kind": "add", "child": child} for child in children]
+            for source, target, port in (("text", "decode", "input"),
+                    ("decode", "select", "input"), ("select", "number", "input"),
+                    ("number", "map", "input"), ("map", "compare", "left")):
+                edits.append({"kind": "connect", "binding": {
+                    "source": {"child": source, "port": "value"},
+                    "target": {"child": target, "port": port}, "order": 0, "read": "current"}})
+            nodes = accepted(runtime, "graph.edit", {"composition": root,
+                "expected_revision": runtime.inspect(root)["body"]["graph_revision"], "edits": edits})
+            assert runtime.evaluate({"node": nodes["map"], "port": "value"})["value"] == tagged(0.25)
+            request = {"id": "retain-decision", "op": "execution.submit", "args": {
+                "target": {"node": nodes["compare"], "port": "run"}, "inputs": {}, "parent": None,
+                "expected_definition": definitions["compare"]["revision"]}}
+            receipt = runtime.invoke(request)
+            assert receipt["error"] is None
+            output_request = {"kind": "execution_output", "execution": receipt["refs"]["execution"],
+                              "port": "value"}
+            original = runtime.read(output_request)
+            assert original["value"] == tagged(True)
+
+            # Equal input endpoints fail even when clamped. Run the mapping leaf
+            # directly to retain this semantic failure with null outputs.
+            failed_request = {"id": "equal-endpoints", "op": "execution.submit", "args": {
+                "target": {"node": nodes["map"], "port": "run"},
+                "inputs": {"input_end": tagged(0)}, "parent": None,
+                "expected_definition": definitions["map"]["revision"]}}
+            failed_receipt = runtime.invoke(failed_request)
+            assert failed_receipt["disposition"] == "accepted"
+            failed = runtime.inspect(failed_receipt["refs"]["execution"])["body"]
+            assert failed["status"] == "failed" and failed["outputs"] is None
+            assert failed["error"]["code"] == "invalid_selection"
+
+            accepted(runtime, "state.compare_set", {"instance": nodes["text"],
+                "expected_revision": runtime.inspect(nodes["text"])["body"]["state_revision"],
+                "value": {"text": '{"measurement":10}'}})
+            corrected = runtime.invoke({**request, "id": "corrected-decision"})
+            assert runtime.read({**output_request, "execution": corrected["refs"]["execution"]})["value"] == tagged(False)
+        with open_workspace(directory) as runtime:
+            assert runtime.invoke(request) == receipt
+            assert runtime.invoke(failed_request) == failed_receipt
+            assert runtime.read(output_request) == original
+            assert runtime.inspect(failed_receipt["refs"]["execution"])["body"] == failed
+
+
 def test_documented_public_composition():
     guide = ROOT / "docs/numeric-interpolate.md"
     example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
-    exec(compile(example, str(guide), "exec"), {})
+    source = inspect.getsource(_documented_composition)
+    assert example == dedent(source.split("\n", 1)[1])
+    _documented_composition()
 
 
 if INSTALLED_CHILD:
