@@ -267,8 +267,12 @@ def host(tmp_path, installed_candidate):
 def test_detached_pure_definitions_use_exact_existing_schemas(host, monkeypatch):
     runtime, _, codes = host
     code = deepcopy(codes["fields"])
+    assert code["entrypoint"] == "unused"
+    missing_entrypoint = {key: value for key, value in code.items() if key != "entrypoint"}
     for operation in ("extract", "replace"):
         before = rows(runtime)
+        rejects("invalid_declaration", fields.field_definition, missing_entrypoint, operation)
+        rejects("invalid_declaration", fields.field_definition, {**code, "entrypoint": ""}, operation)
         with monkeypatch.context() as guard:
             guard.setattr(Path, "read_bytes", lambda *args: pytest.fail("Factory read source"))
             body = fields.field_definition(code, operation)
@@ -318,11 +322,37 @@ def test_source_artifact_mismatch_and_pre_admission_refusals(host):
         ({}, "missing_port"), ({**valid, "input": {"kind": "text", "value": "b26c"}}, "invalid_command"),
         ({**valid, "input": tagged([178, 108, True])}, "invalid_command"),
         ({**valid, "input": tagged([178, 108, 256])}, "invalid_command"),
+        ({**valid, "input": tagged([178, 108, 1.5])}, "invalid_command"),
         ({**valid, "replacement": tagged(False)}, "invalid_command")]):
         receipt = runtime.invoke(request(runtime, node, "refused-" + str(index), overrides))
         assert receipt["disposition"] == "rejected" and receipt["error"]["code"] == error
         assert receipt["refs"] == {}
     assert rows(runtime)["executions"] == []
+
+
+def test_integral_float_in_unselected_suffix_retains_failure_after_correction(host):
+    runtime, root, codes = host
+    definition = put(runtime, fields.field_definition(codes["fields"], "replace"))
+    node = edit(runtime, root, [add("replace", definition)])["refs"]["replace"]
+    supplied = {"input": tagged([178, 108, 1.0]), "offset": tagged(3),
+                "width": tagged(7), "replacement": tagged(0)}
+    original = request(runtime, node, "float-suffix", supplied)
+    receipt = runtime.invoke(original)
+    assert receipt["disposition"] == "accepted" and receipt["error"] is None
+    failed = runtime.inspect(receipt["refs"]["execution"])["body"]
+    assert failed["status"] == "failed" and failed["outputs"] is None
+    assert failed["error"]["code"] == "invalid_command"
+    assert failed["inputs"] == inputs([178, 108, 1.0], 3, 7, replacement=0)
+    assert type(failed["inputs"]["input"]["value"]["value"][2]) is float
+    assert saved(runtime, receipt)["error"]["code"] == "execution_unsuccessful"
+    assert len(rows(runtime)["executions"]) == 1
+
+    corrected = {**supplied, "input": tagged([178, 108, 1])}
+    fresh = runtime.invoke(request(runtime, node, "integer-suffix", corrected))
+    assert saved(runtime, fresh)["value"] == tagged([160, 44, 1])
+    assert runtime.invoke(original) == receipt
+    assert runtime.inspect(receipt["refs"]["execution"])["body"] == failed
+    assert len(rows(runtime)["executions"]) == 2
 
 
 @contextmanager

@@ -34,10 +34,28 @@ selectors or replacement ranges raise `invalid_selection`. Invalid Unicode is
 
 ## Declare and compose
 
-Capture the installed `plaina.octet_fields` module through `file.reference` and
-`source.capture`. Code contains that capture reference, its SHA-256 digest and
-the installed Runtime's `artifact_sha256`. `field_definition(code, "extract")`
-or `field_definition(code, "replace")` creates a detached ordinary Python leaf.
+Capture the entire installed `plaina.octet_fields` module through `file.reference`
+and `source.capture`. Use the successful capture receipt's `refs["capture"]` as
+`capture_ref` and supply all four fields of the `Code` record.
+
+```python
+from plaina.octet_fields import field_definition
+
+capture = runtime.read({"kind": "capture", "capture": capture_ref})
+field_code = {
+    "source": capture_ref,
+    "sha256": capture["sources"][-1]["sha256"],
+    "artifact_sha256": runtime.describe()["artifact_sha256"],
+    "entrypoint": "unused",
+}
+extract = field_definition(field_code, "extract")
+replace = field_definition(field_code, "replace")
+```
+
+`field_definition` validates `Code` before choosing the operation's entrypoint.
+A missing or empty `entrypoint` raises `invalid_declaration`. The factory
+replaces `"unused"` with `execute_extract` or `execute_replace` in its detached
+copy, so both declarations can share the original `field_code`.
 Construction and `definition.put` perform no field transformation. Publication
 validates the source and artifact identities; mismatches are refused.
 
@@ -47,7 +65,7 @@ action and a `value` output. Replace also requires `replacement`. Input and
 replacement output use exactly the existing [Hex](hex-nodes.md) octet schema;
 extract output and replacement input use the [Math](math-nodes.md) number schema.
 Selectors use the generic tagged JSON schema and enforce strict integers when
-consumed. The fixed entrypoints are `execute_extract` and `execute_replace`.
+consumed.
 
 The installed-candidate test constructs and exercises these editable branches:
 
@@ -87,11 +105,19 @@ Read with `runtime.read({"kind":"execution_output","execution":execution,
 Changing Text to `ff` through revision-checked `state.compare_set` makes this
 field exceed the packet. Preview returns `invalid_selection`. A fresh Run is
 admitted but retains `status="failed"`, the consumed inputs, `outputs=null` and
-the error. Saved-output reads then return `execution_unsuccessful`. Missing
-inputs, wrong tags and malformed octets instead refuse admission and create
-no occurrence. A malformed later unselected octet also refuses the whole request.
+the error. Saved-output reads then return `execution_unsuccessful`. Correct
+Text to `ffff` and submit a new command ID to get `[224,63]`.
 
-Correct Text to `ffff` and submit a new command ID: replacement returns `[224,63]`.
+For literal Replace inputs, check both the receipt and the execution status.
+
+- Missing required inputs, wrong tags and octets such as `true`, `256` or `1.5`
+  fail admission. Runtime rejects the command and creates no occurrence.
+- The octet schema accepts `1.0` as an integer. With `[178,108,1.0]`, offset 3,
+  width 7 and replacement 0, Runtime accepts the command. Replace requires a
+  built-in `int` even in the unselected suffix, so Runtime retains one failed
+  execution with `invalid_command` and `outputs=null`. Submit `[178,108,1]`
+  with a fresh command ID to get `[160,44,1]`.
+
 Earlier success/failure records retain their original inputs and outcomes.
 SQLite close/reopen preserves outputs, provenance and captured source bytes.
 Replaying the exact original command returns its receipt without reevaluation
