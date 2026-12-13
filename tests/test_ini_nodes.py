@@ -285,7 +285,7 @@ def test_installed_ini_composition_retains_revisions_failures_correction_and_reo
         assert codes["ini"]["artifact_sha256"] == origin["archive_info"]["hashes"]["sha256"]
         # Compare the real installed source capture to the exact installed module.
         assert runtime.read({"kind": "capture", "capture": codes["ini"]["source"]})["value"] == tagged(
-            "text", Path(ini.__file__).read_text(encoding="utf-8"))
+            "text", Path(ini.__file__).read_bytes().decode("utf-8"))
         definitions = {"text": put(runtime, text_definition(codes["text"])),
                        "ini": put(runtime, ini.ini_definition(codes["ini"])),
                        "select": put(runtime, library.node_definition(codes["library"], "select")),
