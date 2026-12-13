@@ -18,6 +18,28 @@ JobStatus = Literal["queued", "running", "completed", "failed", "unknown", "canc
 _TERMINAL = frozenset(("completed", "failed", "unknown", "cancelled"))
 
 
+def _validate_timeout(timeout: int | float | None) -> None:
+    if timeout is None:
+        return
+    if type(timeout) is int and timeout >= 0:
+        return
+    if type(timeout) is float and isfinite(timeout) and timeout >= 0:
+        return
+    raise ValueError("timeout must be None or a finite nonnegative number")
+
+
+def _remaining_timeout(timeout: int | float | None, started: float) -> float | None:
+    """Cap each native wait before subtracting elapsed time from huge integers."""
+    if timeout is None:
+        return None
+    elapsed = monotonic() - started
+    if elapsed >= timeout:
+        return 0.0
+    if timeout > elapsed + TIMEOUT_MAX:
+        return TIMEOUT_MAX
+    return timeout - elapsed
+
+
 class ExecutorClosed(RuntimeError):
     """Submission was refused because shutdown has begun."""
 
@@ -153,10 +175,7 @@ class JobExecutor:
     def _wait(self, selected: tuple[str, ...], timeout: int | float | None,
               timeout_message: str) -> JobResult:
         """Observe retained records under one validated monotonic budget."""
-        if timeout is not None and (
-                type(timeout) not in (int, float) or timeout < 0 or
-                (type(timeout) is float and not isfinite(timeout))):
-            raise ValueError("timeout must be None or a finite nonnegative number")
+        _validate_timeout(timeout)
         started = monotonic()
         with self._condition:
             while True:
@@ -167,23 +186,15 @@ class JobExecutor:
                         return result
                 if current_thread() in self._threads:
                     raise RuntimeError("A callback cannot wait for its own executor")
-                remaining = None
-                if timeout is not None:
-                    elapsed = monotonic() - started
-                    if elapsed >= timeout:
-                        raise TimeoutError(timeout_message)
-                    # Respect the platform wait limit, even for very large ints.
-                    remaining = (TIMEOUT_MAX if timeout > elapsed + TIMEOUT_MAX
-                                 else timeout - elapsed)
+                remaining = _remaining_timeout(timeout, started)
+                if remaining == 0:
+                    raise TimeoutError(timeout_message)
                 self._condition.wait(remaining)
 
     def _wait_all(self, selected: tuple[str, ...],
                   timeout: int | float | None) -> tuple[JobResult, ...]:
         """Observe all retained records under one validated monotonic budget."""
-        if timeout is not None and (
-                type(timeout) not in (int, float) or timeout < 0 or
-                (type(timeout) is float and not isfinite(timeout))):
-            raise ValueError("timeout must be None or a finite nonnegative number")
+        _validate_timeout(timeout)
         started = monotonic()
         with self._condition:
             while True:
@@ -194,14 +205,9 @@ class JobExecutor:
                     return tuple(results)
                 if current_thread() in self._threads:
                     raise RuntimeError("A callback cannot wait for its own executor")
-                remaining = None
-                if timeout is not None:
-                    elapsed = monotonic() - started
-                    if elapsed >= timeout:
-                        raise TimeoutError("Not all selected jobs are terminal")
-                    # Respect the platform wait limit, even for very large ints.
-                    remaining = (TIMEOUT_MAX if timeout > elapsed + TIMEOUT_MAX
-                                 else timeout - elapsed)
+                remaining = _remaining_timeout(timeout, started)
+                if remaining == 0:
+                    raise TimeoutError("Not all selected jobs are terminal")
                 self._condition.wait(remaining)
 
     def cancel(self, job_id: str) -> bool:
@@ -240,10 +246,7 @@ class JobExecutor:
         finite timeout bounds all joins together, without changing job outcomes.
         There is no force kill.
         """
-        if timeout is not None and (
-                type(timeout) not in (int, float) or timeout < 0 or
-                (type(timeout) is float and not isfinite(timeout))):
-            raise ValueError("timeout must be None or a finite nonnegative number")
+        _validate_timeout(timeout)
         if not wait and timeout is not None:
             raise ValueError("timeout requires wait=True")
         if wait and current_thread() in self._threads:
@@ -260,23 +263,12 @@ class JobExecutor:
         discarded.clear()
         if wait:
             for thread in self._threads:
-                if timeout is None:
-                    thread.join()
-                    continue
                 while True:
-                    elapsed = monotonic() - started
-                    # Compare before subtracting to avoid converting huge ints
-                    # to floats, and respect the native platform join limit.
-                    if elapsed >= timeout:
-                        remaining = 0
-                    elif timeout > elapsed + TIMEOUT_MAX:
-                        remaining = TIMEOUT_MAX
-                    else:
-                        remaining = timeout - elapsed
+                    remaining = _remaining_timeout(timeout, started)
                     thread.join(remaining)
                     if not thread.is_alive():
                         break
-                    if elapsed >= timeout:
+                    if remaining == 0:
                         raise TimeoutError("Executor workers have not terminated")
 
     def _work(self):

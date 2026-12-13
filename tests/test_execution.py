@@ -384,6 +384,7 @@ def test_shutdown_poll_retains_work_and_later_joins_original_effects(tmp_path, c
             executor.shutdown(timeout=0, cancel_pending=cancel_pending)
         with pytest.raises(ExecutorClosed):
             executor.submit(callback, "refused")
+        assert original.status == "running"
         assert executor.inspect(running) is original
         assert executor.inspect(pending).status == ("cancelled" if cancel_pending else "queued")
         assert not destination.exists()
@@ -444,10 +445,17 @@ def test_shutdown_finite_timeout_preserves_original_callback_error(error, status
 
 
 def test_shutdown_validates_before_closing_or_cancelling_even_after_termination():
+    class EqualToInt(type):
+        def __eq__(cls, other):
+            return other is int
+
+    class IntLookalike(int, metaclass=EqualToInt):
+        pass
+
     entered, release = Event(), Event()
     effects = []
     invalid = (-1, -0.1, True, False, float("nan"), float("inf"), -float("inf"),
-               "0", [], {}, object(), 1j, IntTimeout(1), FloatTimeout(1))
+               "0", [], {}, object(), 1j, IntTimeout(1), FloatTimeout(1), IntLookalike(0))
 
     def callback():
         entered.set()
@@ -491,7 +499,6 @@ def test_shutdown_uses_one_budget_across_two_real_worker_joins(monkeypatch):
     rendezvous, joining = Barrier(3), Event()
     releases = {}
     effects = []
-    clock_reads = 0
 
     def callback():
         identity = get_ident()
@@ -502,13 +509,9 @@ def test_shutdown_uses_one_budget_across_two_real_worker_joins(monkeypatch):
         return identity
 
     def clock():
-        nonlocal clock_reads
-        clock_reads += 1
-        if clock_reads == 2:
-            joining.set()
-        # The first worker consumes the entire budget. The second must be
-        # polled immediately, rather than receiving a fresh ten seconds.
-        return 0 if clock_reads <= 2 else 10
+        elapsed = 0 if first.is_alive() else 10
+        joining.set()
+        return elapsed
 
     executor = JobExecutor(concurrency=2)
     observer = ThreadPoolExecutor(1)
@@ -585,12 +588,13 @@ def test_shutdown_caps_huge_budgets_at_native_join_limit(monkeypatch, timeout):
 
 
 def test_shutdown_requires_worker_exit_even_with_a_terminal_record():
-    finalizing, release = Event(), Event()
+    submitted, finalizing, release = Event(), Event(), Event()
     effects = []
     payload = object()
 
     class Callback:
         def __call__(self):
+            assert submitted.wait(5)
             effects.append("once")
             return payload
 
@@ -603,6 +607,7 @@ def test_shutdown_requires_worker_exit_even_with_a_terminal_record():
     executor = JobExecutor()
     try:
         job = executor.submit(Callback())
+        submitted.set()
         assert finalizing.wait(5)
         result = executor.inspect(job)
         assert result.status == "completed"
@@ -614,6 +619,7 @@ def test_shutdown_requires_worker_exit_even_with_a_terminal_record():
         assert executor.shutdown(timeout=5) is None
         assert effects == ["once"]
     finally:
+        submitted.set()
         release.set()
         executor.shutdown(timeout=5)
 
