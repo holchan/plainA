@@ -124,9 +124,23 @@ with a fresh command ID. The failed occurrence remains inspectable after reopen;
 no retry or send happens automatically. An invalid upstream preview can instead
 refuse a downstream submission before admission.
 
-Run `python -m pytest tests/test_url_authority.py -q` with an isolated installed
-candidate target on `PYTHONPATH`, following [development](development.md).
-The suite checks installed package bytes against the candidate, the actual wheel
-hash, FileStore/Runtime source pins, exact consumed revisions, failure recovery,
-SQLite reopen and absence of network/process attempts. Source-only imports do
-not satisfy these checks.
+## Verify the installed node
+
+From the checkout root in a fresh PowerShell session with the
+[development dependencies](development.md), use the existing offline wheel
+installer. It copies the candidate into a new scratch directory and installs
+only there. Keep the wheel available for the digest and byte checks.
+
+```powershell
+$scratch = Join-Path $env:TEMP ("authority-" + [guid]::NewGuid())
+python -B tests/test_base32_nodes.py $scratch
+if ($LASTEXITCODE) { throw "Candidate installation failed" }
+$env:PYTHONPATH = Join-Path $scratch "target"
+python -m pytest tests/test_url_authority.py -q
+```
+
+If an import resolves under `src`, replace `PYTHONPATH` with the target alone
+and start a fresh Python process. Clearing pytest's `pythonpath` option leaves
+the environment variable in effect. The suite compares the checkout, installed
+package and wheel bytes, checks FileStore and Runtime pins, and exercises
+revision retention, recovery and replay across workspace reopen.

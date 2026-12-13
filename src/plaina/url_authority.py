@@ -31,10 +31,6 @@ def _inspect(text):
         _reject("invalid_command")
 
     userinfo, separator, hostport = text.rpartition("@")
-    if not separator:
-        hostport = text
-    # Literal brackets are reserved for the single host wrapper, including when
-    # earlier @ characters are retained as part of userinfo.
     if "[" in userinfo or "]" in userinfo:
         _reject("invalid_command")
     bracketed = hostport.startswith("[")

@@ -5,11 +5,12 @@ from copy import deepcopy
 import hashlib
 import importlib.metadata
 import json
-import os
 from pathlib import Path
 import sqlite3
 import sys
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+from zipfile import ZipFile
 
 import pytest
 
@@ -40,23 +41,34 @@ MESSAGE = "Literal authority inspection rejected the request"
 def installed_candidate():
     """Reject source-only imports and require exact candidate package bytes."""
     root = Path(__file__).resolve().parents[1]
+    installed_root = Path(authority.__file__).resolve().parent
+    assert not installed_root.is_relative_to(root / "src"), (
+        f"Imported {installed_root} from the checkout. Set PYTHONPATH to the installed wheel target."
+    )
     metadata = importlib.metadata.distribution("plaina")
+    assert installed_root == Path(metadata.locate_file("plaina")).resolve()
+    for module in (authority, parts, text_module, library, adapters):
+        filename = module.__name__.split(".")[-1] + ".py"
+        assert Path(module.__file__).resolve() == installed_root / filename
     receipt = json.loads(metadata.read_text("direct_url.json"))
     location = urlsplit(receipt["url"])
-    assert location.scheme == "file"
-    path = unquote(location.path)
-    wheel = Path(path.lstrip("/") if os.name == "nt" else path)
+    assert location.scheme == "file" and location.netloc in {"", "localhost"}
+    wheel = Path(url2pathname(location.path))
     artifact = hashlib.sha256(wheel.read_bytes()).hexdigest()
     assert receipt["archive_info"]["hashes"]["sha256"] == artifact
-    installed_root = Path(authority.__file__).resolve().parent
-    assert not installed_root.is_relative_to(root / "src")
-    candidate_files = {p.relative_to(root / "src/plaina"): p.read_bytes()
-                       for p in (root / "src/plaina").rglob("*")
-                       if p.is_file() and "__pycache__" not in p.parts}
-    installed_files = {p.relative_to(installed_root): p.read_bytes()
-                       for p in installed_root.rglob("*")
-                       if p.is_file() and "__pycache__" not in p.parts}
-    assert installed_files == candidate_files
+
+    def members(package):
+        return {path.relative_to(package.parent).as_posix() for path in package.rglob("*")
+                if path.is_file() and "__pycache__" not in path.parts}
+
+    candidate = members(root / "src/plaina")
+    assert members(installed_root) == candidate
+    with ZipFile(wheel) as archive:
+        assert {name for name in archive.namelist() if name.startswith("plaina/")} == candidate
+        for name in candidate:
+            expected = (root / "src" / name).read_bytes()
+            assert archive.read(name) == expected, name
+            assert (installed_root.parent / name).read_bytes() == expected, name
     return artifact
 
 
@@ -322,10 +334,10 @@ def test_installed_graph_retains_literal_host_revisions_and_replay(tmp_path, ins
             "expected_revision": original_state, "value": {"text": "https://New.Example:00080/"}})
         assert evaluate(runtime, nodes["encode"])["value"] == text_value('"New.Example"')
         assert execution_count(runtime) == 2
-        assert "_inspect" in calls
+        assert "execute_inspect" in calls
         assert events == []
         before_reopen = database_image(runtime)
-    with open_workspace(workspace) as runtime, observed_execution() as (events, calls):
+    with observed_execution() as (events, calls), open_workspace(workspace) as runtime:
         assert database_image(runtime) == before_reopen
         for args, identity, receipt, execution, saved in retained:
             assert command(runtime, "execution.submit", args, identity) == receipt
@@ -372,7 +384,7 @@ def test_bad_port_failure_is_retained_and_fresh_correction_recovers(tmp_path):
         assert execution_count(runtime) == 2
         assert events == []
         before = database_image(runtime)
-    with open_workspace(tmp_path) as runtime, observed_execution() as (events, calls):
+    with observed_execution() as (events, calls), open_workspace(tmp_path) as runtime:
         assert command(runtime, "execution.submit", args, "failed") == receipt
         assert runtime.inspect(receipt["refs"]["execution"])["body"] == failed
         assert runtime.read(output_request(corrected))["value"] == json_value(FIELDS)
