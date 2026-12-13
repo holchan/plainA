@@ -145,11 +145,15 @@ producers again.
 
 Build a wheel from a task-owned temporary source copy using the configured
 interpreter and `pip wheel --no-index --no-deps --no-build-isolation`. Install it
-with `pip install --no-index --no-deps --target <isolated-target> <wheel>` and set
-`PYTHONPATH` to that target. Keep source in the checkout and never install the
-project into a shared dependency environment. From the checkout, run:
+with `pip install --no-index --no-deps --target <isolated-target> <wheel>`.
+Keep the wheel available for digest and member checks. Replace any source-tree
+`PYTHONPATH` with the absolute installation target for the test process and its
+children. Pytest's `-o pythonpath=` alone leaves the environment variable in
+effect. From the checkout, check that the printed module path is under the
+installation target before running the suites.
 
 ```powershell
+python -c "import plaina.scaled_decimal as decimal; print(decimal.__file__)"
 python -m pytest tests/test_scaled_decimal.py tests/test_math_nodes.py -q
 python -m pytest tests/test_scaled_decimal_rescale.py tests/test_scaled_decimal.py -q
 ```
@@ -163,5 +167,7 @@ The rescale suite adds literal signed tie/non-tie vectors with independent
 Fraction and local-context Decimal oracles, inclusive coefficient bounds and
 expansion overflow. Its named
 `test_installed_rescale_graph_retains_rounding_failure_correction_and_reopen`
-publishes actual installed module bytes through FileStore, verifies source and
-artifact identity, and exercises the editable Parse/Rescale/Format graph above.
+compares the imported Text and scaled-decimal modules with the installed
+distribution, original wheel members and checkout bytes. It captures the
+installed files through FileStore and checks that replay calls neither Text
+nor any decimal producer.

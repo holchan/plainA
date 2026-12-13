@@ -34,6 +34,8 @@ def _scale(scale):
 
 
 def _coefficient(integer):
+    if type(integer) is not int:
+        raise ApiError("invalid_command", "Decimal coefficient must be a built-in integer")
     # Compare before decimal conversion, including for arbitrarily large inputs.
     if abs(integer) >= _COEFFICIENT_LIMIT:
         raise ApiError("size_limit", "Scaled decimal coefficient exceeds 256 digits")
@@ -68,8 +70,6 @@ def parse_scaled(text: str, scale: int) -> int:
 def format_scaled(integer: int, scale: int) -> str:
     """Render an integer coefficient with exactly scale fractional digits."""
     _scale(scale)
-    if type(integer) is not int:
-        raise ApiError("invalid_command", "Decimal coefficient must be a built-in integer")
     _coefficient(integer)
     _bounded({"input": _tag(integer), "scale": _tag(scale)})
     digits = str(abs(integer)).zfill(scale + 1)
@@ -131,12 +131,16 @@ def rescale_integer(integer: int, from_scale: int, to_scale: int, rounding: str)
     """Change coefficient scale using an explicit, integer-only rounding policy."""
     request = _rescale_copy({"input": _tag(integer), "from_scale": _tag(from_scale),
                              "to_scale": _tag(to_scale), "rounding": _tag(rounding, "text")})
-    integer, from_scale, to_scale, rounding = (
-        request[name]["value"] for name in ("input", "from_scale", "to_scale", "rounding"))
+    return _rescale_output(request)["value"]["value"]
+
+
+def _rescale_output(request):
+    integer = request["input"]["value"]
+    from_scale = request["from_scale"]["value"]
+    to_scale = request["to_scale"]["value"]
+    rounding = request["rounding"]["value"]
     _scale(from_scale)
     _scale(to_scale)
-    if type(integer) is not int:
-        raise ApiError("invalid_command", "Decimal coefficient must be a built-in integer")
     _coefficient(integer)
     if type(rounding) is not str or rounding not in ("reject", "toward_zero", "half_even"):
         raise ApiError("invalid_command", "Unknown scaled decimal rounding policy")
@@ -147,12 +151,12 @@ def rescale_integer(integer: int, from_scale: int, to_scale: int, rounding: str)
         quotient, remainder = divmod(abs(integer), divisor)
         if remainder and rounding == "reject":
             raise ApiError("invalid_command", "Rescale would discard fractional precision")
-        if rounding == "half_even" and (2 * remainder > divisor
-                                       or 2 * remainder == divisor and quotient % 2):
+        halfway = divisor // 2
+        if rounding == "half_even" and (remainder > halfway or (remainder == halfway and quotient % 2)):
             quotient += 1
         result = -quotient if integer < 0 else quotient
     _coefficient(result)
-    return _rescale_copy({"value": _tag(result)})["value"]["value"]
+    return _rescale_copy({"value": _tag(result)})
 
 
 def execute_rescale(context, inputs):
@@ -167,9 +171,7 @@ def execute_rescale(context, inputs):
             raise ApiError("invalid_command", "Scaled decimal rescale observation is malformed") from None
         if observation["value"]["kind"] != ("text" if name == "rounding" else "json"):
             raise ApiError("invalid_command", "Scaled decimal rescale input has an invalid tag")
-    result = rescale_integer(*(inputs[name]["value"]["value"]
-                              for name in ("input", "from_scale", "to_scale", "rounding")))
-    return _rescale_copy({"value": _tag(result)})
+    return _rescale_output({name: observation["value"] for name, observation in inputs.items()})
 
 
 def _schema(kind):

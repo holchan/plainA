@@ -4,19 +4,26 @@ from contextlib import contextmanager
 from copy import deepcopy
 from decimal import Decimal, Inexact, ROUND_DOWN, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
+import importlib
+import importlib.metadata
+import json
 import os
+from pathlib import Path
 import subprocess
 import sys
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+from zipfile import ZipFile
 
 import pytest
 
-from plaina.api import ApiError, validate_record
+from plaina.api import validate_record
 from plaina.definitions import text_definition
 from plaina.math_nodes import math_definition
 from plaina.runtime import open_workspace
 import plaina.scaled_decimal as decimal
 from plaina.serialization import Limits
-from test_runtime import add, binding, command, edit, page, put, saved
+from test_runtime import add, binding, edit, page, put, saved
 from test_scaled_decimal import (
     database_snapshot, occurrences, refused, request, set_text, source_code, tag, wire_bytes,
 )
@@ -41,6 +48,8 @@ def observations(integer=125, from_scale=2, to_scale=1, rounding="half_even"):
     (-134, 2, 1, "half_even", -13),
     (136, 2, 1, "half_even", 14),
     (-136, 2, 1, "half_even", -14),
+    (12501, 4, 1, "half_even", 13),
+    (-13499, 4, 1, "half_even", -13),
     (139, 2, 1, "toward_zero", 13),
     (-139, 2, 1, "toward_zero", -13),
     (-5, 1, 0, "half_even", 0),
@@ -136,6 +145,9 @@ def test_complete_observations_validate_every_source_and_refuse_cycles_without_p
     for name in inputs:
         inputs[name]["sources"] = [source()]
     for name in inputs:
+        later = deepcopy(inputs)
+        later[name]["sources"].append({**source(), "revision": False})
+        refused(lambda: decimal.execute_rescale(None, later), "invalid_command")
         for change in (lambda x: x.pop("sources"), lambda x: x.update(extra="private"),
                        lambda x: x.update(sources=()), lambda x: x.update(sources=[None]),
                        lambda x: x["value"].update(extra="private"),
@@ -248,13 +260,29 @@ def test_detached_definition_reuses_numeric_and_text_port_contracts():
         refused(lambda: decimal.rescale_definition(malformed), "invalid_declaration")
 
 
+def verify_wheel_modules():
+    source_root = Path(__file__).resolve().parents[1] / "src"
+    paths = {f"plaina/{name}.py": Path(importlib.import_module(f"plaina.{name}").__file__).resolve()
+             for name in ("text", "scaled_decimal")}
+    for path in paths.values():
+        assert not path.is_relative_to(source_root), f"Set PYTHONPATH to the installed wheel target, got {path}"
+    distribution = importlib.metadata.distribution("plaina")
+    receipt = json.loads(distribution.read_text("direct_url.json"))
+    location = urlsplit(receipt["url"])
+    assert location.scheme == "file" and location.netloc in ("", "localhost")
+    with ZipFile(url2pathname(location.path)) as wheel:
+        for member, path in paths.items():
+            assert path == Path(distribution.locate_file(member)).resolve()
+            assert wheel.read(member) == path.read_bytes()
+
+
 @contextmanager
-def codec_calls():
+def producer_calls():
     calls = []
     previous = sys.getprofile()
 
     def profile(frame, event, arg):
-        if event == "call" and frame.f_code.co_name in ("execute_rescale", "execute_parse", "execute_format"):
+        if event == "call" and frame.f_code.co_name in ("text", "execute_rescale", "execute_parse", "execute_format"):
             calls.append((frame.f_code.co_name, frame.f_code.co_filename))
 
     sys.setprofile(profile)
@@ -265,14 +293,15 @@ def codec_calls():
 
 
 def test_installed_rescale_graph_retains_rounding_failure_correction_and_reopen(tmp_path):
+    verify_wheel_modules()
     # Retained modules are cached by source/artifact digest for the host lifetime.
     # Use an independent host so another workspace's capture filename cannot
     # substitute for this scenario's exact published-source provenance.
     if os.environ.get("PLAINA_RESCALE_GRAPH_CHILD") != "1":
         result = subprocess.run([
-            sys.executable, "-m", "pytest", __file__ + "::" +
+            sys.executable, "-B", "-m", "pytest", __file__ + "::" +
             "test_installed_rescale_graph_retains_rounding_failure_correction_and_reopen",
-            "-q", "--basetemp", str(tmp_path / "child"),
+            "-q", "-W", "error", "-p", "no:cacheprovider", "--basetemp", str(tmp_path / "child"),
         ], env={**os.environ, "PLAINA_RESCALE_GRAPH_CHILD": "1"},
             capture_output=True, text=True, timeout=90)
         assert result.returncode == 0, result.stdout + result.stderr
@@ -303,16 +332,21 @@ def test_installed_rescale_graph_retains_rounding_failure_correction_and_reopen(
         assert runtime.evaluate({"node": refs["format"], "port": "value"})["value"] == tag("1.2", "text")
         assert occurrences(runtime) == 0 and database_snapshot(runtime) == before
         records = []
+        captures = {name: f"capture:{code['source']['object']}:{code['sha256']}"
+                    for name, code in codes.items()}
 
         def run(name, identity):
             command_request = request(runtime, refs[name], identity)
-            with codec_calls() as calls:
+            with producer_calls() as calls:
                 receipt = runtime.invoke(command_request)
             assert receipt["error"] is None and receipt["disposition"] == "accepted"
-            filename = "capture:" + codes["scaled_decimal"]["source"]["object"] + ":" + codes["scaled_decimal"]["sha256"]
-            assert ("execute_" + name, filename) in calls
-            assert all(path == filename for _, path in calls)
+            assert ("text", captures["text"]) in calls
+            assert ("execute_parse", captures["scaled_decimal"]) in calls
+            assert ("execute_" + name, captures["scaled_decimal"]) in calls
+            assert all(path == captures["text" if function == "text" else "scaled_decimal"]
+                       for function, path in calls)
             body = runtime.inspect(receipt["refs"]["execution"])["body"]
+            assert body["dispatch"] == "not_dispatched"
             records.append((command_request, receipt, body, saved(runtime, receipt)))
             return body, records[-1][3]
 
@@ -362,7 +396,7 @@ def test_installed_rescale_graph_retains_rounding_failure_correction_and_reopen(
         assert database_snapshot(runtime) == before and occurrences(runtime) == 4
     with open_workspace(workspace) as runtime:
         before = database_snapshot(runtime)
-        with codec_calls() as calls:
+        with producer_calls() as calls:
             for command_request, receipt, body, output in records:
                 assert runtime.inspect(receipt["refs"]["execution"])["body"] == body
                 assert saved(runtime, receipt) == output
