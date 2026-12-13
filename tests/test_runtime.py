@@ -409,13 +409,20 @@ with open_workspace(sys.argv[1]) as runtime:
     assert json.loads(lines[0]) == receipt
     assert json.loads(lines[1])["value"]["value"] == "alphabeta"
     assert sink.read_text() == "alphabeta\n"
-    with sqlite_transaction(database) as db:
-        executions = [json.loads(row[0]) for row in db.execute("SELECT body FROM objects WHERE kind='execution'")]
-        assert len(executions) == 1
-        assert executions[0]["inputs"]["input"]["value"]["value"] == "alphabeta"
-        state_sources = [s for s in executions[0]["inputs"]["input"]["sources"] if s["kind"] == "state"]
-        assert {s["ref"]["object"] for s in state_sources} == {refs["a"]["object"], refs["b"]["object"]}
-        assert {s["revision"] for s in state_sources} == {"s0"}
+    db = None
+    try:
+        with sqlite3.connect(database) as db:
+            executions = [json.loads(row[0]) for row in db.execute("SELECT body FROM objects WHERE kind='execution'")]
+            assert len(executions) == 1
+            assert executions[0]["inputs"]["input"]["value"]["value"] == "alphabeta"
+            state_sources = [s for s in executions[0]["inputs"]["input"]["sources"] if s["kind"] == "state"]
+            assert {s["ref"]["object"] for s in state_sources} == {refs["a"]["object"], refs["b"]["object"]}
+            assert {s["revision"] for s in state_sources} == {"s0"}
+    finally:
+        if db is not None:
+            db.close()
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        db.execute("SELECT 1")
     with open_workspace(tmp_path / "workspace") as runtime:
         receipt2 = submit(runtime, refs["output"], "p2")
         assert saved(runtime, receipt2)["value"]["value"] == "new draftbeta"
@@ -506,8 +513,13 @@ def test_repeat_bounds_stop_before_excess_leaf_work(tmp_path, limits, code, coun
         assert execution["status"] == "failed", execution
         assert execution["error"]["code"] == code
         assert (sink.read_text().count("body\n") if sink.exists() else 0) == count
-        with sqlite_transaction(runtime.workspace.database) as db:
-            assert db.execute("SELECT count(*) FROM slots WHERE parent=?", (receipt["refs"]["execution"]["object"],)).fetchone()[0] <= 2
+        db = None
+        try:
+            with sqlite3.connect(runtime.workspace.database) as db:
+                assert db.execute("SELECT count(*) FROM slots WHERE parent=?", (receipt["refs"]["execution"]["object"],)).fetchone()[0] <= 2
+        finally:
+            if db is not None:
+                db.close()
 
 
 def test_repeat_direct_done_uses_one_body_and_persists_result(tmp_path):
@@ -518,8 +530,13 @@ def test_repeat_direct_done_uses_one_body_and_persists_result(tmp_path):
         receipt = submit(runtime, node, "direct", {"seed": {"kind": "json", "value": {}}})
         assert saved(runtime, receipt, "result")["value"] == {"kind": "text", "value": "finished"}
         assert sink.read_text() == "body\n"
-        with sqlite_transaction(runtime.workspace.database) as db:
-            assert db.execute("SELECT count(*) FROM slots").fetchone()[0] == 2
+        db = None
+        try:
+            with sqlite3.connect(runtime.workspace.database) as db:
+                assert db.execute("SELECT count(*) FROM slots").fetchone()[0] == 2
+        finally:
+            if db is not None:
+                db.close()
 
 
 def test_child_slot_dedupe_conflict_frame_and_deadline(tmp_path, monkeypatch):
@@ -1047,8 +1064,13 @@ def test_retained_input_admission_stops_before_leaf(tmp_path):
             "inputs": {"seed": {"kind": "json", "value": "x" * 512}}, "parent": None}})
         assert result["error"]["code"] == "size_limit"
         assert not sink.exists()
-        with sqlite_transaction(runtime.workspace.database) as db:
-            assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 0
+        db = None
+        try:
+            with sqlite3.connect(runtime.workspace.database) as db:
+                assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 0
+        finally:
+            if db is not None:
+                db.close()
 
 
 def test_generic_gated_read_body_uses_current_state_and_retained_results(tmp_path, monkeypatch):
@@ -1179,7 +1201,12 @@ def record_final(context, inputs):
         assert request_execution["inputs"]["request"]["value"]["value"].encode() == requests[0]
         tool_execution = runtime.inspect(records[0]["tool_execution"])["body"]
         assert tool_execution["inputs"]["request_execution"]["value"]["value"] == records[0]["request_execution"]
-        with sqlite_transaction(runtime.workspace.database) as db:
-            assert db.execute("SELECT count(*) FROM slots").fetchone()[0] == 7
+        db = None
+        try:
+            with sqlite3.connect(runtime.workspace.database) as db:
+                assert db.execute("SELECT count(*) FROM slots").fetchone()[0] == 7
+        finally:
+            if db is not None:
+                db.close()
         assert submit(runtime, node, "read-turn", seed) == receipt
         assert len(requests) == 2 and reads == ["source_opened"]
