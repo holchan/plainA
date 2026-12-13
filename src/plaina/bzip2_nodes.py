@@ -20,7 +20,7 @@ def _copy(value):
     try:
         return decode_json(encode_json(value, limits=_LIMITS), limits=_LIMITS)
     except SerializationError as error:
-        if error.code in {"byte_limit", "depth_limit", "value_limit"}:
+        if error.code in {"byte_limit", "depth_limit", "number_limit", "value_limit"}:
             code = "size_limit"
         elif error.code in {"invalid_unicode", "invalid_utf8"}:
             code = "invalid_utf8"

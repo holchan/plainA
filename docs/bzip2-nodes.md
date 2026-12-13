@@ -54,9 +54,11 @@ Raw input and output arrays each have an inclusive 16384-octet ceiling. Complete
 helper requests, tagged helper results, complete leaf Observation maps including
 sources, and complete output maps pass through the public JSON codec with
 `Limits(max_bytes=65536,max_depth=16,max_values=32768)`. Wrapper punctuation
-counts. Invalid Unicode in metadata raises `invalid_utf8`; resource limits raise
-`size_limit`; other malformed inputs raise `invalid_command`. Errors contain no
-supplied data. Successful data is never truncated.
+counts. Resource limits raise `size_limit`, including Python's decimal digit
+limit for integers in source metadata such as capture selection offsets.
+Invalid Unicode in metadata raises `invalid_utf8`. Other malformed inputs raise
+`invalid_command`. Errors contain no supplied data. Successful data is never
+truncated.
 
 For example, `[255]*16383+[10]` occupies exactly 65536 compact JSON bytes;
 replacing 10 with 100 exceeds the helper input budget. Tagged expanded output

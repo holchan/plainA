@@ -317,6 +317,22 @@ def test_complete_metadata_validation_and_public_value_count_boundary():
     rejects(codec._copy, [0] * 32768, "size_limit")
 
 
+@pytest.mark.parametrize("execute,octets,expected", [
+    (codec.execute_compress, list(b"hello"), independent_member(b"hello")),
+    (codec.execute_decompress, independent_member(b"hello", level=1), list(b"hello")),
+])
+def test_capture_selection_decimal_limit(execute, octets, expected):
+    digits = sys.get_int_max_str_digits()
+    assert digits > 0
+    source = {"kind": "capture", "ref": {"workspace": "w", "object": "o"}, "revision": "r",
+              "selection": {"start": 0, "end": 10 ** (digits - 1)}}
+    request = leaf_input(octets, [source])
+    assert execute(None, request) == {"value": tagged("json", expected)}
+    source["selection"]["end"] = 10 ** digits
+    rejects(lambda value: execute(None, value), request, "size_limit")
+    assert sys.get_int_max_str_digits() == digits
+
+
 @pytest.mark.parametrize("operation", ["compress", "decompress"])
 def test_detached_declarations_match_existing_octet_ports(operation, monkeypatch):
     code = {"source": {"workspace": "not-opened", "object": "not-read"}, "sha256": "a" * 64,
