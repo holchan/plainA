@@ -83,6 +83,14 @@ def test_duplicate_later_options_sections_and_malformed_suffix_refuse_whole_docu
         {"name": "__ini_no_defaults__", "values": {"x": "1"}}]
 
 
+def test_long_comment_cannot_reserve_a_section_name():
+    comment = "# __ini_no_defaults__".ljust(65000, "_")
+    supplied = comment + "\n[DEFAULT]\nMode=base\n[__ini_no_defaults__]\n"
+    assert ini.decode_ini(supplied) == {"defaults": {"Mode": "base"}, "sections": [
+        {"name": "__ini_no_defaults__", "values": {"Mode": "base"}}]}
+    rejects(ini.decode_ini, supplied + "[DEFAULT]\nx=1\n")
+
+
 class StringSubclass(str):
     pass
 
@@ -105,6 +113,27 @@ def test_strict_text_types_and_complete_malformed_unicode():
     for value in ["\ud800", "[a]\nx=private-payload\udfff", "#" * 65536 + "\ud800"]:
         rejects(ini.decode_ini, value, "invalid_utf8")
         rejects(run_leaf, leaf_input(value), "invalid_utf8")
+
+
+@pytest.mark.parametrize("path, field", [
+    ((), "input"), (("input",), "value"), (("input", "value"), "kind"),
+])
+def test_envelope_keys_are_validated_before_lookup(path, field):
+    class RaisingKey(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            raise ValueError("private-payload")
+
+    request = leaf_input(LITERAL)
+    envelope = request
+    for name in path:
+        envelope = envelope[name]
+    envelope["\ud800"] = None
+    rejects(run_leaf, request, "invalid_utf8")
+    del envelope["\ud800"]
+    envelope[RaisingKey(field)] = envelope.pop(field)
+    rejects(run_leaf, request)
 
 
 def test_explicit_section_and_effective_option_limits_include_inherited_copies():

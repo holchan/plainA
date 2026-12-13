@@ -44,9 +44,11 @@ There is no numeric inference, interpolation, environment expansion or Unicode
 normalization. Duplicate sections/options, including later duplicate defaults,
 and malformed later lines reject the complete document. A syntax-only parser
 pass treats `DEFAULT` as an ordinary section to reject repeated headers, which
-configparser's strict mode otherwise permits. Effective values still come from
-the standard `DEFAULT` parser. Original spelling,
-comments and whitespace belong to the retained Text input, not the decoded map.
+configparser's strict mode otherwise permits. This pass uses an empty default
+section name because section headers require a nonempty name. Every valid
+section name remains available without searching the input for a spare name.
+The standard `DEFAULT` parser supplies effective values. The retained Text
+preserves original spelling, comments and whitespace.
 
 ## Compose and retain
 
@@ -109,7 +111,8 @@ input fits. Any overflow refuses the entire result. Runtime budgets are unchange
 
 Failures use fixed messages without supplied values or parser diagnostics:
 `invalid_command` for unsupported values, malformed envelopes or INI syntax;
-`invalid_utf8` for malformed Unicode; `size_limit` for budget overflow.
+`invalid_utf8` for malformed Unicode, including invalid envelope keys or a
+malformed Text suffix beyond the byte limit; `size_limit` for budget overflow.
 
 Build and install a wheel in an isolated temporary target as described in
 [development](development.md), then set `PYTHONPATH` to that target and run from

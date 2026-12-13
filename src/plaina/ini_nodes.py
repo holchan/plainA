@@ -52,11 +52,8 @@ def decode_ini(text):
     try:
         # strict=True exempts repeated DEFAULT headers. A syntax-only pass with
         # an absent default name makes DEFAULT an ordinary strict section too.
-        absent = "__ini_no_defaults__"
-        while absent in text:
-            absent += "_"
         syntax = ConfigParser(interpolation=None, strict=True, allow_no_value=False,
-                              inline_comment_prefixes=None, default_section=absent)
+                              inline_comment_prefixes=None, default_section="")
         syntax.optionxform = str
         syntax.read_string(text)
         parser.read_string(text)
@@ -96,18 +93,23 @@ def ini_definition(code):
         "implementation": {"kind": "python", "code": code}})
 
 
+def _check_input_text(value):
+    """Check keys before lookup and the complete Text before byte limits apply."""
+    for field in ("input", "value", "value"):
+        if type(value) is not dict:
+            raise ApiError("invalid_command", _MESSAGE)
+        for key in value:
+            _text(key)
+        value = value.get(field)
+    _text(value)
+
+
 def execute_decode(context, inputs):
     """Consume complete Observations; Runtime owns occurrences and evidence."""
-    if type(inputs) is not dict or set(inputs) != {"input"}:
-        raise ApiError("invalid_command", _MESSAGE)
-    observation = inputs["input"]
-    if type(observation) is not dict or set(observation) != {"value", "sources"}:
-        raise ApiError("invalid_command", _MESSAGE)
-    value = observation["value"]
-    if type(value) is not dict or set(value) != {"kind", "value"}:
-        raise ApiError("invalid_command", _MESSAGE)
-    _text(value["value"])
+    _check_input_text(inputs)
     request = _copy(inputs)
+    if set(request) != {"input"}:
+        raise ApiError("invalid_command", _MESSAGE)
     try:
         validate_record("Observation", request["input"])
         validate_schema(_TEXT, request["input"]["value"])
