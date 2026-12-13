@@ -1,14 +1,17 @@
 """Calendar oracles and installed-source composition across real SQLite reopen."""
 
+import builtins
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib
+import inspect
 import json
 import locale
 from pathlib import Path
 import subprocess
 import sys
+from textwrap import dedent
 import time
 
 
@@ -33,6 +36,7 @@ if __name__ == "__main__":
 
 import pytest
 
+import plaina
 from plaina.api import ApiError
 from plaina.definitions import text_definition
 import plaina.math_nodes as math_nodes
@@ -176,17 +180,21 @@ def test_no_clock_locale_timezone_or_import_and_construction_io(monkeypatch):
     for name in ("time", "time_ns", "localtime", "gmtime", "mktime", "strftime"):
         monkeypatch.setattr(time, name, forbidden)
     monkeypatch.setattr(locale, "localeconv", forbidden)
-    # Python's loader must read module bytes; forbid I/O from the executed body.
-    source = Path(calendar.__file__).read_bytes()
-    import builtins
     with monkeypatch.context() as guard:
+        guard.delitem(sys.modules, "plaina.timestamp_calendar")
+        guard.delattr(plaina, "timestamp_calendar")
         guard.setattr(builtins, "open", forbidden)
+        guard.setattr(Path, "open", forbidden)
         guard.setattr(Path, "read_bytes", forbidden)
-        exec(compile(source, "<calendar-import>", "exec"), {})
+        import plaina.timestamp_calendar as fresh
+
+        assert fresh is not calendar and fresh.__file__ == calendar.__file__
+        fresh.calendar_definition(code_record())
         calendar.calendar_definition(code_record())
         for zone in ("UTC", "Pacific/Honolulu", "Asia/Kathmandu"):
             guard.setenv("TZ", zone)
             assert calendar.calendar_fields(0) == EPOCH
+            assert fresh.calendar_fields(0) == EPOCH
 
 
 def code_record():
@@ -376,7 +384,22 @@ def test_definition_put_refuses_wrong_source_and_artifact_pins(host):
         assert receipt["refs"] == {}
 
 
+def documented_helper_example():
+    from plaina.timestamp_calendar import calendar_fields
+    from plaina.timestamp_nodes import parse_timestamp
+
+    assert calendar_fields(0) == {
+        "year": 1970, "month": 1, "day": 1, "hour": 0, "minute": 0, "second": 0,
+        "millisecond": 0, "weekday": 3, "day_of_year": 1,
+        "iso_year": 1970, "iso_week": 1, "iso_weekday": 4,
+    }
+    assert calendar_fields(-1)["millisecond"] == 999
+    assert calendar_fields(parse_timestamp("2000-02-29T00:00:00Z"))["day_of_year"] == 60
+    assert calendar_fields(parse_timestamp("2021-01-01T00:00:00Z"))["iso_year"] == 2020
+
+
 def test_documented_helper_example():
     guide = ROOT / "docs/timestamp-calendar.md"
     example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
-    exec(compile(example, str(guide), "exec"), {})
+    assert example == dedent(inspect.getsource(documented_helper_example).split("\n", 1)[1])
+    documented_helper_example()

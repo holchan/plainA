@@ -93,10 +93,12 @@ refused before admission instead. A new ID is a deliberate new occurrence.
 
 ## Verify the isolated installed candidate
 
-From the checkout, choose a new owned scratch directory for each build:
+From the checkout with development dependencies in `.venv`, choose a new owned
+scratch directory for each build. The tests exercise a fresh import under I/O
+guards and check that the Python example matches the tested helper calls.
 
 ```powershell
-$python = 'C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe'
+$python = '.venv/Scripts/python.exe'
 & $python -B tests/test_timestamp_calendar.py C:/tmp/plaina-calendar-candidate
 $env:PYTHONPATH = 'C:/tmp/plaina-calendar-candidate/target'
 $env:TEMP = 'C:/tmp/plaina-calendar-candidate/temporary'
