@@ -6,11 +6,13 @@ from decimal import Decimal, localcontext
 from fractions import Fraction
 import hashlib
 import importlib
+import inspect
 import json
 import math
 from pathlib import Path
 import sqlite3
 import sys
+from textwrap import dedent
 from uuid import uuid4
 
 import pytest
@@ -508,7 +510,110 @@ def test_retained_precision_and_semantic_failures(tmp_path, left, right, expecte
             assert result == expected and type(result) is type(expected)
 
 
+def _documented_public_graph():
+    import hashlib
+    import importlib
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from uuid import uuid4
+
+    from plaina.definitions import text_definition
+    from plaina import math_nodes, node_library, numeric_covariance
+    from plaina.runtime import open_workspace
+
+
+    def accepted(runtime, operation, args):
+        receipt = runtime.invoke({"id": uuid4().hex, "op": operation, "args": args})
+        assert receipt["error"] is None, receipt
+        return receipt["refs"]
+
+
+    def publish(runtime, root, module, factory):
+        path = Path(module.__file__).resolve()
+        data = path.read_bytes()
+        file = accepted(runtime, "file.reference", {"owner": root, "path": str(path)})["file"]
+        capture = accepted(runtime, "source.capture", {"file": file})["capture"]
+        artifact = runtime.describe()["artifact_sha256"]
+        assert artifact, "Use an installed wheel"
+        code = {"source": capture, "sha256": hashlib.sha256(data).hexdigest(),
+                "artifact_sha256": artifact, "entrypoint": "unused"}
+        ref = accepted(runtime, "definition.put", {"body": factory(code)})["definition"]
+        return {"ref": ref, "revision": runtime.inspect(ref)["revision"]}
+
+
+    with TemporaryDirectory() as directory:
+        with open_workspace(directory) as runtime:
+            root = accepted(runtime, "composition.create", {"name": "Paired measurements"})["composition"]
+            definitions = {
+                "text": publish(runtime, root, importlib.import_module("plaina.text"), text_definition),
+                "decode": publish(runtime, root, node_library,
+                    lambda code: node_library.node_definition(code, "decode_json")),
+                "covariance": publish(runtime, root, numeric_covariance,
+                    numeric_covariance.covariance_definition),
+                "compare": publish(runtime, root, math_nodes,
+                    lambda code: math_nodes.math_definition(code, "greater_than")),
+            }
+            children = [
+                {"key": name + "_text", "definition": definitions["text"], "settings": {},
+                 "initial_state": {"text": literal}}
+                for name, literal in (("left", "[1,2]"), ("right", "[3,5]"))]
+            children += [{"key": name + "_decode", "definition": definitions["decode"], "settings": {}}
+                         for name in ("left", "right")]
+            children += [{"key": "covariance", "definition": definitions["covariance"], "settings": {}},
+                         {"key": "compare", "definition": definitions["compare"],
+                          "settings": {"right": {"kind": "json", "value": 0}}}]
+            edits = [{"kind": "add", "child": child} for child in children]
+            for source, target, port in (("left_text", "left_decode", "input"),
+                    ("right_text", "right_decode", "input"), ("left_decode", "covariance", "left"),
+                    ("right_decode", "covariance", "right"), ("covariance", "compare", "left")):
+                edits.append({"kind": "connect", "binding": {
+                    "source": {"child": source, "port": "value"},
+                    "target": {"child": target, "port": port}, "order": 0, "read": "current"}})
+            nodes = accepted(runtime, "graph.edit", {"composition": root,
+                "expected_revision": runtime.inspect(root)["body"]["graph_revision"], "edits": edits})
+
+            def change_right(literal):
+                accepted(runtime, "state.compare_set", {"instance": nodes["right_text"],
+                    "expected_revision": runtime.inspect(nodes["right_text"])["body"]["state_revision"],
+                    "value": {"text": literal}})
+
+            def submit(identity):
+                request = {"id": identity, "op": "execution.submit", "args": {
+                    "target": {"node": nodes["covariance"], "port": "run"}, "inputs": {}, "parent": None,
+                    "expected_definition": definitions["covariance"]["revision"]}}
+                receipt = runtime.invoke(request)
+                assert receipt["error"] is None, receipt
+                return request, receipt
+
+            def output(receipt):
+                return runtime.read({"kind": "execution_output", "execution": receipt["refs"]["execution"],
+                                     "port": "value"})
+
+            assert runtime.evaluate({"node": nodes["compare"], "port": "value"})["value"]["value"] is True
+            request, receipt = submit("original")
+            original = output(receipt)
+            assert original["value"] == {"kind": "json", "value": 0.5}
+            change_right("[5,3]")
+            _, revised = submit("revised")
+            assert output(revised)["value"] == {"kind": "json", "value": -0.5}
+            assert runtime.evaluate({"node": nodes["compare"], "port": "value"})["value"]["value"] is False
+            change_right("[5,3,1]")
+            failed_request, failed_receipt = submit("unequal")
+            failed = runtime.inspect(failed_receipt["refs"]["execution"])["body"]
+            assert failed["status"] == "failed" and failed["outputs"] is None
+            assert failed["error"]["code"] == "invalid_selection"
+        with open_workspace(directory) as runtime:
+            assert runtime.invoke(request) == receipt and output(receipt) == original
+            assert runtime.invoke(failed_request) == failed_receipt
+            change_right("[3,5]")
+            _, corrected = submit("corrected")
+            assert output(corrected)["value"] == {"kind": "json", "value": 0.5}
+            assert runtime.inspect(failed_receipt["refs"]["execution"])["body"] == failed
+
+
 def test_documented_public_graph():
     guide = ROOT / "docs/numeric-covariance.md"
     example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
-    exec(compile(example, str(guide), "exec"), {})
+    body = inspect.getsource(_documented_public_graph).partition("\n")[2]
+    assert example == dedent(body)
+    _documented_public_graph()
