@@ -43,8 +43,9 @@ complete request (`{"octets": ...}` or `{"text": ...}`), and the complete output
 map `{"value":{"kind":...,"value":...}}`. Leaf entrypoints also validate and
 detach the full input map, each Observation and every Source. A supplied Source
 digest must contain exactly 64 lowercase hexadecimal characters. Selection
-offsets must satisfy `0 <= start <= end`. The codec checks these fields without
-reading the referenced content.
+offsets must be built-in integers satisfying `0 <= start <= end`. Even `0.0`
+and `1.0` are invalid offsets. The codec checks these fields without reading
+the referenced content.
 
 The raw octet count has an additional inclusive limit of 16384 in both
 directions. JSON syntax, escaped characters, provenance and tags count toward

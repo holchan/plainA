@@ -214,6 +214,8 @@ def test_both_leaves_validate_later_capture_digests_and_selections(host):
     assert codec.execute_encode(None, inputs("json", [65], [first, last])) == {"value": tagged("text", "A")}
     assert codec.execute_decode(None, inputs("text", "A", [first, last])) == {"value": tagged("json", [65])}
     for malformed in [{**last, "sha256": last["sha256"] + "\n"},
+                      {**last, "selection": {"start": 0.0, "end": 1}},
+                      {**last, "selection": {"start": 0, "end": 1.0}},
                       {**last, "selection": {"start": 2, "end": 1}}]:
         rejects("invalid_command", codec.execute_encode, None, inputs("json", [65], [first, malformed]))
         rejects("invalid_command", codec.execute_decode, None, inputs("text", "A", [first, malformed]))

@@ -155,8 +155,10 @@ def _execute(inputs, operation, incoming, outgoing):
         if "sha256" in source and len(source["sha256"]) != 64:
             _reject("invalid_command")
         selection = source.get("selection")
-        if selection is not None and selection["start"] > selection["end"]:
-            _reject("invalid_command")
+        if selection is not None:
+            start, end = selection["start"], selection["end"]
+            if type(start) is not int or type(end) is not int or not 0 <= start <= end:
+                _reject("invalid_command")
     return _output(outgoing, operation(observation["value"]["value"]))
 
 
