@@ -268,6 +268,7 @@ def test_favicon_has_no_content_and_preserves_request_boundaries(server):
         assert status == 204 and data == b""
         assert "Content-Type" not in headers
         assert "Content-Length" not in headers
+        assert "Transfer-Encoding" not in headers
         assert headers["X-Content-Type-Options"] == "nosniff"
         assert headers["Cache-Control"] == "no-store"
     assert api(server, path="/favicon.ico?icon=other", expected=400)["error"]["code"] == "invalid_query"
@@ -279,7 +280,8 @@ def test_favicon_has_no_content_and_preserves_request_boundaries(server):
         status, _, data = request(server, path="/favicon.ico", headers=headers)
         assert status == 403 and json.loads(data)["error"]["code"] == error
     assert api(server, path="/favicon.ico#fragment", expected=400)["error"]["code"] == "invalid_path"
-    for path in ("/favicon.png", "/favicon.ico/", "/%66avicon.ico", "/unknown.ico"):
+    for path in ("/favicon.png", "/favicon.ico/", "/%66avicon.ico", "/unknown.ico",
+                 "//favicon.ico", "/favicon.ico?", "/favicon.ico#"):
         assert api(server, path=path, expected=404)["error"]["code"] == "not_found"
     assert api(server, "POST", "/favicon.ico", {}, expected=404)["error"]["code"] == "not_found"
     assert durable_rows(server.runtime.workspace.database) == before

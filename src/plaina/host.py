@@ -354,7 +354,7 @@ class _Handler(BaseHTTPRequestHandler):
                 raise _HTTPError(400, "invalid_query", "This route accepts no query")
             if path == "/api/describe":
                 return runtime.describe()
-            if path == "/favicon.ico":
+            if path == "/favicon.ico" and self.requestline.split()[1] == path:
                 return 204, b"", None
             asset = "/index.html" if path == "/" else path
             if asset in ASSETS:
