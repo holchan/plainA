@@ -105,10 +105,13 @@ The helper request, complete direct-ABI observation map and complete tagged outp
 port map are validated and detached using public
 `Limits(max_bytes=65536, max_depth=16, max_values=16384)`. Compact UTF-8 JSON
 envelopes, map keys and escaping count toward inclusive limits. Output overhead
-can reject an input that fits its request envelope. Later source metadata is
-checked before selecting the payload; unsupported types, subclasses, cycles and
-nonfinite numbers are refused even in unused data. Runtime's enclosing
-Observation and cumulative execution budgets also apply.
+can reject an input that fits its request envelope. Unsupported types, subclasses,
+cycles and nonfinite numbers are refused even in unused data. `execute_inspect`
+checks the detached `Observation` against the public record schema before reading
+Text. Every source needs a `kind`, a `ref` and a nonempty string `revision`.
+A missing revision on even the last capture rejects the whole request with
+`invalid_command`. Runtime's enclosing Observation and cumulative execution
+budgets also apply.
 
 Errors contain fixed payload-free messages: `invalid_command` for malformed
 syntax/types, `invalid_utf8` for malformed Unicode, and `size_limit` for byte,

@@ -1,6 +1,6 @@
 """Bounded literal authority inspection through the ordinary pure leaf ABI."""
 
-from plaina.api import ApiError, detached
+from plaina.api import ApiError, detached, validate_record
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
 __all__ = ["inspect_authority", "authority_definition", "execute_inspect"]
@@ -95,17 +95,14 @@ def authority_definition(code):
 
 def execute_inspect(context, inputs):
     """Inspect one resolved Text Observation; Runtime owns retained evidence."""
-    # Check all data before selecting the payload, including later source data
-    # supplied by direct ABI callers. Runtime separately validates its records.
     inputs = _copy(inputs)
     if type(inputs) is not dict or set(inputs) != {"input"}:
         _reject("invalid_command")
-    observation = inputs["input"]
-    if (type(observation) is not dict or set(observation) != {"value", "sources"}
-            or type(observation["sources"]) is not list):
-        _reject("invalid_command")
+    try:
+        observation = validate_record("Observation", inputs["input"])
+    except ApiError as error:
+        _reject(error.error["code"])
     value = observation["value"]
-    if (type(value) is not dict or set(value) != {"kind", "value"}
-            or value["kind"] != "text"):
+    if value["kind"] != "text":
         _reject("invalid_command")
     return _inspect(value["value"])

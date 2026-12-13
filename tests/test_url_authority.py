@@ -126,6 +126,26 @@ def observation(text):
     return {"input": {"value": text_value(text), "sources": []}}
 
 
+def sourced_observation(later):
+    inputs = observation(AUTHORITY)
+    first = {"kind": "state", "ref": {"workspace": "demo", "object": "text"}, "revision": "v1"}
+    inputs["input"]["sources"] = [first, later]
+    return inputs
+
+
+def test_later_capture_requires_a_revision():
+    capture = {"kind": "capture", "ref": {"workspace": "demo", "object": "capture"},
+               "revision": "v2"}
+    valid = sourced_observation(capture)
+    assert authority.execute_inspect(None, valid) == {"value": json_value(FIELDS)}
+    incomplete = deepcopy(valid)
+    del incomplete["input"]["sources"][-1]["revision"]
+    rejected("invalid_command", authority.execute_inspect, None, incomplete)
+    rejected("invalid_command", authority.execute_inspect, None,
+             sourced_observation({**capture, "revision": True}))
+    assert authority.execute_inspect(None, valid) == {"value": json_value(FIELDS)}
+
+
 def test_strict_types_unicode_and_complete_later_observation_data():
     for value in (None, True, 1, float("nan"), b"host", [], {}, StringSubclass("host")):
         rejected("invalid_command", authority.inspect_authority, value)
@@ -133,13 +153,10 @@ def test_strict_types_unicode_and_complete_later_observation_data():
         rejected("invalid_utf8", authority.inspect_authority, text)
     cycle = []
     cycle.append(cycle)
-    for later in (float("inf"), float("nan"), cycle, DictSubclass(), StringSubclass("x"), b"x"):
-        inputs = observation(AUTHORITY)
-        inputs["input"]["sources"] = [{"valid": 1}, later]
-        rejected("invalid_command", authority.execute_inspect, None, inputs)
-    inputs = observation(AUTHORITY)
-    inputs["input"]["sources"] = [{"valid": 1}, {"later": "\ud800"}]
-    rejected("invalid_utf8", authority.execute_inspect, None, inputs)
+    for later in (None, float("inf"), float("nan"), cycle, DictSubclass(), StringSubclass("x"), b"x"):
+        rejected("invalid_command", authority.execute_inspect, None, sourced_observation(later))
+    rejected("invalid_utf8", authority.execute_inspect, None,
+             sourced_observation({"revision": "\ud800"}))
 
 
 def test_whole_request_and_tagged_output_envelope_budgets():
@@ -158,9 +175,7 @@ def test_whole_request_and_tagged_output_envelope_budgets():
     for _ in range(16):
         deep = [deep]
     for later in ([0] * 16384, deep, "x" * 65536):
-        inputs = observation(AUTHORITY)
-        inputs["input"]["sources"] = [{"valid": 1}, later]
-        rejected("size_limit", authority.execute_inspect, None, inputs)
+        rejected("size_limit", authority.execute_inspect, None, sourced_observation(later))
 
 
 def test_exact_text_observation_and_detached_output():
