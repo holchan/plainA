@@ -2,10 +2,12 @@
 
 from contextlib import closing
 from copy import deepcopy
+from inspect import getsource
 import json
 from pathlib import Path
 import sqlite3
 import sys
+from textwrap import dedent
 import tomllib
 
 import pytest
@@ -350,7 +352,20 @@ def test_missing_and_wrong_tag_inputs_are_refused_before_admission(tmp_path):
             assert result["refs"] == {} and executions(runtime) == 0
 
 
+def _documented_example():
+    from plaina.toml_nodes import decode_toml
+
+    configuration = '# request\n[request]\nname = "Ada"\nretries = 2\nenabled = true\ntags = ["x", "y"]\n'
+    assert decode_toml(configuration) == {
+        "request": {"name": "Ada", "retries": 2, "enabled": True, "tags": ["x", "y"]}}
+    assert decode_toml('# only a comment\n') == {}
+    assert decode_toml("path = '${HOME}/~'\n") == {"path": "${HOME}/~"}
+
+
 def test_documented_example():
     guide = ROOT / "docs/toml-nodes.md"
-    example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
-    exec(compile(example, str(guide), "exec"), {})
+    block = guide.read_text(encoding="utf-8").split("```python\n", 1)[1]
+    example, closing_fence, _ = block.partition("```")
+    assert closing_fence
+    assert example == dedent(getsource(_documented_example).split("\n", 1)[1])
+    _documented_example()
