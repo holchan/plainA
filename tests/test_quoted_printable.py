@@ -6,12 +6,14 @@ with the installed target on PYTHONPATH, as documented in quoted-printable.md.
 
 import hashlib
 import importlib.metadata
+import inspect
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from textwrap import dedent
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -397,7 +399,20 @@ def test_runtime_refuses_missing_inputs_wrong_tags_and_unpinned_code(host):
     assert occurrence_rows(runtime) == []
 
 
+def _helper_example():
+    from plaina.quoted_printable import encode_quoted_printable, decode_quoted_printable
+
+    octets = [65, 32, 61, 0, 255, 13, 10]
+    assert encode_quoted_printable(octets) == "A=20=3D=00=FF=0D=0A"
+    assert decode_quoted_printable("A=20=3D=00=FF=0D=0A") == octets
+    assert encode_quoted_printable([]) == ""
+    assert decode_quoted_printable("") == []
+    assert decode_quoted_printable("a_b") == [97, 95, 98]
+    assert decode_quoted_printable("=ff=\r\nA\r\n") == [255, 65, 13, 10]
+
+
 def test_documented_helper_example():
     guide = ROOT / "docs/quoted-printable.md"
     example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
-    exec(compile(example, str(guide), "exec"), {})
+    assert example == dedent(inspect.getsource(_helper_example).split("\n", 1)[1])
+    _helper_example()
