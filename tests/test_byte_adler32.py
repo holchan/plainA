@@ -2,7 +2,9 @@
 
 from copy import deepcopy
 import importlib
+import importlib.metadata
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,8 +17,9 @@ from plaina.math_nodes import math_definition
 from plaina.node_library import node_definition
 from plaina.runtime import open_workspace
 from plaina.serialization import Limits, encode_json
+from test_base32_nodes import install_candidate
 from test_byte_digest import (
-    ROOT, assert_only_refusal_recorded, executions, request, retain_module, rows, set_text,
+    ROOT, assert_only_refusal_recorded, executions, request, retain_module, rows, run_python, set_text,
 )
 from test_runtime import add, binding, definition, edit, page, port, put, saved, submit
 
@@ -40,11 +43,20 @@ def source():
     return {"kind": "state", "ref": {"workspace": "example", "object": "text"}, "revision": "s0"}
 
 
-@pytest.fixture(autouse=True)
-def installed_candidate():
+@pytest.fixture(scope="module", autouse=True)
+def installed_candidate(tmp_path_factory):
+    """Keep source checks local and run retained scenarios only in a matching wheel."""
+    module = importlib.import_module("plaina.byte_adler32")
+    if Path(module.__file__).resolve().is_relative_to(ROOT / "src"):
+        assert "PLAINA_ADLER_TARGET" not in os.environ, "Child imported the checkout"
+        return install_candidate(tmp_path_factory.mktemp("adler") / "wheel")
+    distribution = importlib.metadata.distribution("plaina")
     for name in MODULES:
         installed = Path(importlib.import_module("plaina." + name).__file__).resolve()
-        assert not installed.is_relative_to(ROOT / "src"), "Use an isolated wheel target on PYTHONPATH"
+        assert not installed.is_relative_to(ROOT / "src")
+        assert installed == Path(distribution.locate_file(f"plaina/{name}.py")).resolve()
+        if "PLAINA_ADLER_TARGET" in os.environ:
+            assert installed.is_relative_to(Path(os.environ["PLAINA_ADLER_TARGET"]).resolve())
         assert installed.read_bytes() == (ROOT / "src/plaina" / (name + ".py")).read_bytes()
 
 
@@ -84,6 +96,10 @@ class ListSubclass(list):
 
 
 class IntegerSubclass(int):
+    pass
+
+
+class PortSubclass(str):
     pass
 
 
@@ -151,6 +167,7 @@ def test_inclusive_count_and_helper_tagged_byte_limits(monkeypatch):
     assert calls == [(bytes(16384), 1), (bytes(16384), 1), (b"\x19" + b"\xff" * 16377, 1)]
     for octets in (excess, [0] * 16385):
         refused(lambda: adler32_octets(octets), "size_limit")
+        refused(lambda: execute_adler32(None, observed(octets)), "size_limit")
     assert len(calls) == 3
 
 
@@ -174,7 +191,8 @@ def test_entire_direct_request_byte_boundary_includes_every_source(monkeypatch):
 def test_observation_families_sources_unicode_cycles_and_resource_limits(monkeypatch):
     calls = checksum_calls(monkeypatch)
     valid = observed(CHECK, [source()])
-    bad_requests = [None, {}, {"other": valid["input"]}, {**valid, "extra": valid["input"]},
+    bad_requests = [None, {}, {PortSubclass("input"): valid["input"]},
+                    {"other": valid["input"]}, {**valid, "extra": valid["input"]},
                     {"input": {}}, {"input": {"value": tagged(CHECK)}},
                     observed(CHECK, (source(),)), observed(CHECK, [source(), {}])]
     for field, bad in (("kind", "unknown"), ("ref", {"workspace": "example"}),
@@ -191,6 +209,7 @@ def test_observation_families_sources_unicode_cycles_and_resource_limits(monkeyp
     for bad in bad_requests:
         refused(lambda: execute_adler32(None, bad), "invalid_command")
     for malformed in ("\ud800", "\udfff"):
+        refused(lambda: execute_adler32(None, {malformed: valid["input"]}), "invalid_utf8")
         metadata = {**source(), "revision": malformed}
         refused(lambda: execute_adler32(None, observed(CHECK, [source(), metadata])), "invalid_utf8")
     nested = []
@@ -339,7 +358,7 @@ def definition_source(declaration):
     return {"kind": "definition", **declaration}
 
 
-def test_editable_composition_retains_original_numeric_evidence_after_reopen(tmp_path, monkeypatch):
+def editable_composition_retains_original_numeric_evidence_after_reopen(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     sink = tmp_path / "sink.bin"
     sink.write_bytes(b"sentinel|")
@@ -415,7 +434,7 @@ def test_editable_composition_retains_original_numeric_evidence_after_reopen(tmp
         assert sink.read_bytes() == b"sentinel|False"
 
 
-def test_admitted_size_failure_fresh_correction_and_sqlite_reopen(tmp_path, monkeypatch):
+def admitted_size_failure_fresh_correction_and_sqlite_reopen(tmp_path, monkeypatch):
     octets = [0] * 16385
     workspace = tmp_path / "workspace"
     sink = tmp_path / "sink.bin"
@@ -456,7 +475,7 @@ def test_admitted_size_failure_fresh_correction_and_sqlite_reopen(tmp_path, monk
         assert len(executions(runtime)) == 2 and sink.read_bytes() == b"sentinel|"
 
 
-def test_pre_admission_malformed_later_octet_and_code_identity_refusals(tmp_path, monkeypatch):
+def pre_admission_malformed_later_octet_and_code_identity_refusals(tmp_path, monkeypatch):
     calls = evaluations(monkeypatch)
     with open_workspace(tmp_path / "workspace") as runtime:
         root = page(runtime)
@@ -487,3 +506,19 @@ def test_pre_admission_malformed_later_octet_and_code_identity_refusals(tmp_path
             assert "private-payload" not in json.dumps(receipt)
             assert_only_refusal_recorded(runtime, before, submitted, receipt)
         assert executions(runtime) == [] and calls == []
+
+
+@pytest.mark.parametrize("scenario", [
+    editable_composition_retains_original_numeric_evidence_after_reopen,
+    admitted_size_failure_fresh_correction_and_sqlite_reopen,
+    pre_admission_malformed_later_octet_and_code_identity_refusals,
+], ids=lambda scenario: scenario.__name__)
+def test_installed_workspace(scenario, installed_candidate, request, tmp_path, monkeypatch):
+    if installed_candidate is None:
+        scenario(tmp_path, monkeypatch)
+        return
+    environment = dict(os.environ, PYTHONPATH=str(installed_candidate),
+                       PLAINA_ADLER_TARGET=str(installed_candidate), PYTHONNOUSERSITE="1")
+    result = run_python(["-m", "pytest", request.node.nodeid, "-q", "-o", "pythonpath=",
+                         "-o", "addopts=", "-p", "no:cacheprovider", "-W", "error"], ROOT, environment)
+    assert "1 passed" in result, result

@@ -23,8 +23,9 @@ identities, CRC32 and compression operations have separate contracts.
 
 Supply a built-in list of at most 16,384 built-in integers in 0..255. Booleans,
 floats, subclasses, bytes objects and arbitrary iterables are refused. The leaf
-copies the list before checking its count and members, then converts only the
-checked snapshot. An invalid last member produces no checksum.
+snapshots up to 16,385 entries before checking the count and members. Seeing
+the extra entry rejects the entire request. Only a complete, checked snapshot
+reaches byte conversion. An invalid last member produces no checksum.
 
 The complete helper request `{"kind":"json","value":[...]}` and tagged helper
 result use public `Limits(max_bytes=65536,max_depth=16,max_values=32768)`.
@@ -108,15 +109,27 @@ SQLite reopen; replaying the failed command preserves its original failure.
 Missing inputs, wrong tags and schema-invalid octets are refused before admission.
 Trusted direct leaf calls also enforce the stricter built-in integer requirement.
 
-With an isolated candidate wheel target on `PYTHONPATH`, run from the repository
-root using the configured Python dependency interpreter:
+## Verify the installed candidate
+
+From the repository root, use the development interpreter and a fresh scratch
+path. The existing Base32 test script builds the whole package from a scratch
+copy and installs the wheel into its own target. In PowerShell, replace any
+source `PYTHONPATH` for the test session so the wheel supplies both code and
+distribution metadata.
 
 ```powershell
+$scratch = Join-Path $env:TEMP ("adler-" + [guid]::NewGuid())
+python -B tests/test_base32_nodes.py $scratch
+if ($LASTEXITCODE) { throw "Candidate installation failed" }
+$env:PYTHONPATH = Join-Path $scratch "target"
 python -m pytest tests/test_byte_adler32.py -q
 ```
 
-The suite checks installed source identity, fixed vectors, strict complete
-boundaries, real captures, retained provenance, effects, correction and reopen.
-Install the candidate only into an owned temporary target or environment.
+Keep the wheel and target together during verification. Pytest's `-o pythonpath=`
+does not clear an inherited `PYTHONPATH`. When started from checkout source,
+the Adler suite runs direct checks locally, builds a temporary wheel and runs
+the three workspace scenarios in separate processes against that installation.
+Each scenario checks module paths and bytes before publishing captured Code.
+Full installed-package qualification remains required.
 See [Runtime](runtime.md), [Files](files.md), [math nodes](math-nodes.md) and
 [serialization](serialization.md).

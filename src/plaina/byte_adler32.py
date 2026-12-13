@@ -10,6 +10,7 @@ from plaina.serialization import Limits, SerializationError, decode_json, encode
 __all__ = ["adler32_octets", "adler32_definition", "execute_adler32"]
 
 _LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=32768)
+_MAX_OCTETS = 16384
 
 
 def _reject(code):
@@ -32,9 +33,8 @@ def _bounded(value):
 def _octets(octets):
     if type(octets) is not list:
         _reject("invalid_command")
-    # Copy before checking members so conversion consumes exactly what was checked.
-    octets = octets.copy()
-    if len(octets) > 16384:
+    octets = octets[:_MAX_OCTETS + 1]
+    if len(octets) > _MAX_OCTETS:
         _reject("size_limit")
     if any(type(item) is not int or not 0 <= item <= 255 for item in octets):
         _reject("invalid_command")
@@ -73,22 +73,22 @@ def adler32_definition(code):
 
 def execute_adler32(context, inputs):
     """Consume full bounded Observations; Runtime owns provenance and retention."""
-    if type(inputs) is not dict or set(inputs) != {"input"}:
+    if type(inputs) is not dict or len(inputs) != 1:
         _reject("invalid_command")
-    observation = inputs["input"]
-    if type(observation) is not dict:
+    port, observation = next(iter(inputs.items()))
+    tagged = observation.get("value") if type(observation) is dict else None
+    if type(port) is not str or type(tagged) is not dict:
         _reject("invalid_command")
-    tagged = observation.get("value")
-    if (type(tagged) is not dict or set(tagged) != {"kind", "value"}
-            or type(tagged["kind"]) is not str or tagged["kind"] != "json"):
+    snapshot = _octets(tagged.get("value"))
+    request = _bounded({port: {**observation, "value": {**tagged, "value": snapshot}}})
+    if port != "input":
         _reject("invalid_command")
-    # Preserve the complete request, including every Source, while replacing the
-    # caller-owned octets with the snapshot that was actually checked.
-    request = {"input": {**observation, "value": {**tagged, "value": _octets(tagged["value"])}}}
-    request = _bounded(request)
     try:
         validate_record("Observation", request["input"])
     except ApiError:
         raise ApiError("invalid_command", "Adler-32 rejected") from None
-    result = _checksum(request["input"]["value"]["value"])
+    tagged = request["input"]["value"]
+    if tagged["kind"] != "json":
+        _reject("invalid_command")
+    result = _checksum(tagged["value"])
     return _bounded({"value": {"kind": "json", "value": result}})
