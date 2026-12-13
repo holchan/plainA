@@ -3,8 +3,10 @@
 from copy import deepcopy
 import importlib
 import importlib.metadata
+import inspect
 import json
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -301,6 +303,7 @@ def test_installed_ini_composition_retains_revisions_failures_correction_and_reo
                 original_revision = sources[0]["revision"]
         bad = "[build]\nMode=ok\nMode=private-payload\n"
         change_state(runtime, nodes["text"], {"text": bad})
+        bad_revision = runtime.inspect(nodes["text"])["body"]["state_revision"]
         before = rows(runtime)
         assert evaluate(runtime, nodes["ini"])["error"]["code"] == "invalid_command"
         assert rows(runtime) == before
@@ -311,9 +314,15 @@ def test_installed_ini_composition_retains_revisions_failures_correction_and_reo
         assert failure["error"] == {"code": "invalid_command", "message": "INI decoding rejected",
                                     "refs": [], "evidence": []}
         assert failure["inputs"]["input"]["value"] == tagged("text", bad)
+        assert failure["inputs"]["input"]["sources"] == [
+            {"kind": "state", "ref": nodes["text"], "revision": bad_revision},
+            definition_source(definitions["text"]),
+            retained_text_source(runtime, failure["inputs"]["input"], bad)]
         assert runtime.read(output_request(failed))["error"]["code"] == "execution_unsuccessful"
         failed_request = {"id": "bad-document", "op": "execution.submit", "args": args}
-        change_state(runtime, nodes["text"], {"text": "[build]\nMode=corrected\n"})
+        corrected_text = "[build]\nMode=corrected\n"
+        change_state(runtime, nodes["text"], {"text": corrected_text})
+        corrected_revision = runtime.inspect(nodes["text"])["body"]["state_revision"]
         before, count = rows(runtime), len(calls)
         assert runtime.invoke(failed_request) == failed
         for request, receipt, evidence, output in retained:
@@ -321,10 +330,15 @@ def test_installed_ini_composition_retains_revisions_failures_correction_and_reo
             assert runtime.inspect(receipt["refs"]["execution"])["body"] == evidence
             assert runtime.read(output_request(receipt)) == output
         assert rows(runtime) == before and len(calls) == count
-        corrected = command(runtime, "execution.submit", submission(runtime, nodes["ini"]), "corrected")
+        corrected_args = submission(runtime, nodes["ini"])
+        corrected = command(runtime, "execution.submit", corrected_args, "corrected")
         correction = runtime.inspect(corrected["refs"]["execution"])["body"]
         assert correction["status"] == "succeeded"
         assert correction["inputs"]["input"]["sources"][0]["revision"] != original_revision
+        assert correction["inputs"]["input"] == {"value": tagged("text", corrected_text), "sources": [
+            {"kind": "state", "ref": nodes["text"], "revision": corrected_revision},
+            definition_source(definitions["text"]),
+            retained_text_source(runtime, correction["inputs"]["input"], corrected_text)]}
         corrected_output = runtime.read(output_request(corrected))
         assert corrected_output["value"] == tagged("json", {"defaults": {}, "sections": [
             {"name": "build", "values": {"Mode": "corrected"}}]})
@@ -341,11 +355,28 @@ def test_installed_ini_composition_retains_revisions_failures_correction_and_reo
         assert runtime.read(output_request(failed))["error"]["code"] == "execution_unsuccessful"
         assert runtime.read(output_request(corrected)) == corrected_output
         assert runtime.inspect(corrected["refs"]["execution"])["body"] == correction
+        assert runtime.invoke({"id": "corrected", "op": "execution.submit", "args": corrected_args}) == corrected
         assert calls == [] and rows(runtime) == before
         assert len(occurrence_rows(runtime)) == 5 and sentinel.read_bytes() == b"unchanged"
 
 
+def documented_example():
+    from plaina.ini_nodes import decode_ini
+
+    supplied = "[DEFAULT]\nMode=base\n[build]\nMode=fast\nPath=%(HOME)s\n[other]\nx=01\n"
+    assert decode_ini(supplied) == {
+        "defaults": {"Mode": "base"},
+        "sections": [
+            {"name": "build", "values": {"Mode": "fast", "Path": "%(HOME)s"}},
+            {"name": "other", "values": {"Mode": "base", "x": "01"}},
+        ],
+    }
+    assert decode_ini("") == {"defaults": {}, "sections": []}
+
+
 def test_documented_example():
     guide = Path(__file__).resolve().parents[1] / "docs/ini-nodes.md"
-    example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
-    exec(compile(example, str(guide), "exec"), {})
+    example, = guide.read_text(encoding="utf-8").split("```python\n")[1:]
+    body = inspect.getsource(documented_example).split("\n", 1)[1]
+    assert example.split("```", 1)[0] == dedent(body)
+    documented_example()
