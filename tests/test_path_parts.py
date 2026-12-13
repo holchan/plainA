@@ -177,7 +177,6 @@ def test_combined_observation_codec_limits():
 
 
 def test_import_construction_and_nonexistent_inspection_do_no_native_io(monkeypatch, tmp_path):
-    data = Path(parts.__file__).read_bytes()
     missing = str(tmp_path / "nonexistent" / "report.tar.gz")
     code = {"source": {"workspace": "w", "object": "capture"}, "sha256": "a" * 64,
             "artifact_sha256": "b" * 64, "entrypoint": "unused"}
@@ -193,10 +192,13 @@ def test_import_construction_and_nonexistent_inspection_do_no_native_io(monkeypa
                             (os.path, ("abspath", "realpath", "normpath", "expandvars", "expanduser"))):
             for key in keys:
                 patch.setattr(owner, key, forbidden)
-        # Dependencies are already imported; execute the installed module body
-        # to distinguish its initialization from Python's source-loader reads.
-        namespace = {}
-        exec(compile(data, "installed-path-parts", "exec"), namespace)
+        patch.delitem(sys.modules, parts.__name__)
+        patch.delattr(sys.modules["plaina"], "path_parts")
+        import plaina.path_parts as fresh_parts
+
+        assert fresh_parts is not parts
+        assert fresh_parts.__file__ == parts.__file__
+        namespace = vars(fresh_parts)
         namespace["path_parts_definition"](code)
         assert namespace["path_parts"](missing)["name"] == "report.tar.gz"
         assert namespace["execute_parts"](None, observation(missing))["value"]["value"]["suffix"] == ".gz"
@@ -205,6 +207,8 @@ def test_import_construction_and_nonexistent_inspection_do_no_native_io(monkeypa
             assert namespace["path_parts"](path)["name"] == expected
             assert namespace["execute_parts"](None, observation(path))["value"]["value"]["name"] == expected
     assert reads == []
+    assert sys.modules[parts.__name__] is parts
+    assert sys.modules["plaina"].path_parts is parts
     assert not (tmp_path / "nonexistent").exists()
 
 
