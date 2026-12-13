@@ -43,7 +43,8 @@ def test_sqlite_transaction_closes_after_commit_and_rollback(tmp_path):
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         failed.execute("SELECT 1")
 
-    with closing(sqlite3.connect(database)) as reader:
+    reopened = database.rename(tmp_path / "reopened.db")
+    with closing(sqlite3.connect(reopened)) as reader:
         assert reader.execute("SELECT id FROM entries").fetchall() == [(1,)]
 
 
