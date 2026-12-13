@@ -2,6 +2,7 @@
 
 from fractions import Fraction
 import math
+import sys
 
 from plaina.api import ApiError, validate_record
 from plaina.node_library import node_definition
@@ -44,6 +45,8 @@ def _covariance(left, right):
     exact = sum(((x[i] - mean_x) * (y[i] - mean_y) for i in range(count)), Fraction()) / count
     if exact.denominator == 1:
         return exact.numerator
+    if abs(exact) > int(sys.float_info.max):
+        _refuse("invalid_result")
     try:
         result = float(exact)
     except OverflowError:

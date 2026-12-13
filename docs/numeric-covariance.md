@@ -16,8 +16,10 @@ JSON-shaped references remain literal data and are never fetched.
 
 Population covariance is `sum((x-mean(x))*(y-mean(y)))/n`. Integers and the exact
 binary rational values of floats are accumulated exactly before the final
-conversion. An integral result stays a built-in integer, including exact zero.
-Other results round once to a finite float, with ordinary signed underflow.
+conversion. An integral result stays a built-in integer, including exact zero
+and serializable integers larger than the maximum finite float. For other
+results, Covariance checks the exact magnitude before rounding once to a float.
+Ordinary signed underflow applies.
 `[1,2,3]` with `[2,4,6]` gives `1.3333333333333333`; reversing the second series
 gives `-1.3333333333333333`. A single pair or constant series gives integer `0`.
 `[10**400,10**400+2]` with `[10**400,10**400+4]` gives integer `2` without
@@ -151,8 +153,9 @@ return `invalid_selection`. Non-list inputs, unsupported types/subclasses, cycle
 and nonfinite numbers return `invalid_command`. Invalid Unicode anywhere in the
 request returns `invalid_utf8`; collection or serialization excess returns
 `size_limit`. A nonintegral result beyond finite float range returns
-`invalid_result`. Errors contain only `Numeric covariance rejected: <code>`;
-there is no partial result, coercion, truncation or reference resolution.
+`invalid_result` even if rounding would bring it back into range.
+Errors contain only `Numeric covariance rejected: <code>`.
+There is no partial result, coercion, truncation or reference resolution.
 
 Missing required inputs and wrong tags are refused before admission and create no
 occurrence. An admitted semantic failure retains failed status, consumed inputs

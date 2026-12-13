@@ -27,6 +27,7 @@ from plaina.sources import FileStore
 
 ROOT = Path(__file__).resolve().parents[1]
 LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
+MAX_FLOAT_INTEGER = int(sys.float_info.max)
 
 
 def tagged(value):
@@ -61,6 +62,14 @@ def test_literal_covariance_preserves_types_and_inputs(left, right, expected):
     assert (left, right) == original
 
 
+@pytest.mark.parametrize("sign", [1, -1])
+def test_nonintegral_range_is_checked_before_rounding(sign):
+    left = [0, sign * (4 * MAX_FLOAT_INTEGER + 1)]
+    right = [0, 1]
+    refuses(covariance.population_covariance, (left, right), "invalid_result")
+    refuses(covariance.execute_covariance, (None, observations(left, right)), "invalid_result")
+
+
 def test_independent_pairwise_rational_and_decimal_oracles():
     fixtures = [
         ([0.1, 0.2, 0.7], [0.3, -0.2, 0.9]),
@@ -70,6 +79,8 @@ def test_independent_pairwise_rational_and_decimal_oracles():
         ([1, math.nextafter(1.0, math.inf), 1.0], [3, 1, 2]),
         ([0, 5e-324], [0, 1]), ([0, 5e-324], [1, 0]),
         ([0, 10**400], [0, 1e308]),
+        ([0, 4 * MAX_FLOAT_INTEGER - 1], [0, 1]),
+        ([0, 4 * (MAX_FLOAT_INTEGER + 1)], [0, 1]),
     ]
     for left, right in fixtures:
         # Independent pairwise identity avoids the leaf's mean-centered algorithm.
@@ -483,6 +494,10 @@ def test_admission_refusals_and_source_artifact_mismatch(tmp_path):
     ([10**400, 10**400 + 2], [10**400, 10**400 + 4], 2, None),
     ([1, 2, 3], [6, 4, 2], -1.3333333333333333, None),
     ([0, 1e308, 1], [0, 1e308, 1], None, "invalid_result"),
+    ([0, 4 * MAX_FLOAT_INTEGER + 1], [0, 1], None, "invalid_result"),
+    ([0, -(4 * MAX_FLOAT_INTEGER + 1)], [0, 1], None, "invalid_result"),
+    ([0, 4 * MAX_FLOAT_INTEGER - 1], [0, 1], sys.float_info.max, None),
+    ([0, 4 * (MAX_FLOAT_INTEGER + 1)], [0, 1], MAX_FLOAT_INTEGER + 1, None),
     ([1, 2], [3, "private-payload"], None, "invalid_selection"),
 ])
 def test_retained_precision_and_semantic_failures(tmp_path, left, right, expected, error):
