@@ -206,6 +206,19 @@ def test_complete_observations_sources_detachment_and_envelope_limits():
     rejects("size_limit", codec.execute_encode, None, inputs("json", [None] * 32768))
 
 
+def test_both_leaves_validate_later_capture_digests_and_selections(host):
+    runtime, _, codes = host
+    first, = runtime.read({"kind": "capture", "capture": codes["text"]["source"]})["sources"]
+    last, = runtime.read({"kind": "capture", "capture": codes["codec"]["source"],
+                          "selection": {"start": 1, "end": 1}})["sources"]
+    assert codec.execute_encode(None, inputs("json", [65], [first, last])) == {"value": tagged("text", "A")}
+    assert codec.execute_decode(None, inputs("text", "A", [first, last])) == {"value": tagged("json", [65])}
+    for malformed in [{**last, "sha256": last["sha256"] + "\n"},
+                      {**last, "selection": {"start": 2, "end": 1}}]:
+        rejects("invalid_command", codec.execute_encode, None, inputs("json", [65], [first, malformed]))
+        rejects("invalid_command", codec.execute_decode, None, inputs("text", "A", [first, malformed]))
+
+
 def test_detached_factory_reuses_utf8_schemas_without_source_access(monkeypatch):
     code = {"source": {"workspace": "not-opened", "object": "not-read"}, "sha256": "a" * 64,
             "artifact_sha256": "b" * 64, "entrypoint": "unused"}
