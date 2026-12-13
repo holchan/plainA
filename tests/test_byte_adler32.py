@@ -188,6 +188,34 @@ def test_entire_direct_request_byte_boundary_includes_every_source(monkeypatch):
     assert calls == [(b"abc", 1)]
 
 
+@pytest.mark.parametrize("record", ["observation", "tagged"])
+def test_value_key_subclasses_are_rejected_without_comparison(record):
+    class CallerKey(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            raise TypeError("private-payload")
+
+    supplied = observed(CHECK)
+    observation = supplied["input"]
+    fields = observation if record == "observation" else observation["value"]
+    fields[CallerKey("value")] = fields.pop("value")
+    refused(lambda: execute_adler32(None, supplied), "invalid_command")
+
+
+@pytest.mark.parametrize("record", ["observation", "tagged"])
+def test_oversized_records_exhaust_the_budget_before_octet_validation(record, monkeypatch):
+    calls = checksum_calls(monkeypatch)
+    supplied = observed([0])
+    observation = supplied["input"]
+    fields = observation if record == "observation" else observation["value"]
+    fields.update((str(index), None) for index in range(20000))
+    refused(lambda: execute_adler32(None, supplied), "size_limit")
+    observation["value"]["value"] = [False]
+    refused(lambda: execute_adler32(None, supplied), "size_limit")
+    assert calls == []
+
+
 def test_observation_families_sources_unicode_cycles_and_resource_limits(monkeypatch):
     calls = checksum_calls(monkeypatch)
     valid = observed(CHECK, [source()])

@@ -71,15 +71,25 @@ def adler32_definition(code):
         "implementation": {"kind": "python", "code": code}})
 
 
+def _value_field(record, inputs):
+    """Only look up and copy two-field records with built-in string keys."""
+    if type(record) is not dict or len(record) != 2:
+        _bounded(inputs)
+        _reject("invalid_command")
+    if any(type(key) is not str for key in record):
+        _reject("invalid_command")
+    return record.get("value")
+
+
 def execute_adler32(context, inputs):
     """Consume full bounded Observations; Runtime owns provenance and retention."""
     if type(inputs) is not dict or len(inputs) != 1:
         _reject("invalid_command")
     port, observation = next(iter(inputs.items()))
-    tagged = observation.get("value") if type(observation) is dict else None
-    if type(port) is not str or type(tagged) is not dict:
+    if type(port) is not str:
         _reject("invalid_command")
-    snapshot = _octets(tagged.get("value"))
+    tagged = _value_field(observation, inputs)
+    snapshot = _octets(_value_field(tagged, inputs))
     request = _bounded({port: {**observation, "value": {**tagged, "value": snapshot}}})
     if port != "input":
         _reject("invalid_command")

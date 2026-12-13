@@ -35,6 +35,12 @@ and bounds and detaches the complete tagged output map. Metadata consumes the
 same direct-call budget; it cannot bypass validation by being unused. Runtime's
 existing observation and cumulative execution limits remain unchanged.
 
+The Observation (`value`, `sources`) and tagged value (`kind`, `value`) each
+require two built-in string keys. The leaf checks key types before lookup.
+If the field count is wrong, the public codec checks the original input map
+for resource and encoding errors before the leaf rejects it. The leaf never
+copies extra fields into the octet snapshot.
+
 All budgets are inclusive. Count and encoded size apply independently: 16,384
 zeroes fit, whereas 16,385 do not. For the helper, `[25] + [255] * 16377` has
 exactly 65,536 tagged JSON bytes; `[255] * 16378` has 65,537 and is refused.
