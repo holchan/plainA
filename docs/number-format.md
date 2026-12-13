@@ -84,13 +84,13 @@ with TemporaryDirectory() as directory:
         definitions = {}
         for key, module, factory in [
             ("text", text, text_definition),
-            ("decode", node_library, lambda c: node_library.node_definition(c, "decode_json")),
+            ("decode", node_library, lambda code: node_library.node_definition(code, "decode_json")),
             ("mean", numeric_mean, numeric_mean.mean_definition),
             ("format", number_format, number_format.format_definition),
-            ("bridge", value_adapters, lambda c: value_adapters.adapter_definition(c, "text_to_json")),
-            ("object", node_library, lambda c: node_library.node_definition(c, "object")),
-            ("map", value_adapters, lambda c: value_adapters.adapter_definition(c, "json_to_string_map")),
-            ("template", text, lambda c: text_definition(c, "template")),
+            ("bridge", value_adapters, lambda code: value_adapters.adapter_definition(code, "text_to_json")),
+            ("object", node_library, lambda code: node_library.node_definition(code, "object")),
+            ("map", value_adapters, lambda code: value_adapters.adapter_definition(code, "json_to_string_map")),
+            ("template", text, lambda code: text_definition(code, "template")),
         ]:
             definitions[key] = publish(runtime, root, module, factory, key)
         settings = {
@@ -155,5 +155,6 @@ publication; capture matching candidate bytes and use the current host artifact.
 
 Verify from the checkout with `python -m pytest tests/test_number_format.py -q`,
 using the configured dependency interpreter and an isolated installed wheel target
-on `PYTHONPATH`. The focused suite executes this example and compares installed
-and captured module bytes with the candidate source.
+on `PYTHONPATH`. The focused suite checks that this example matches the Python
+function it runs and compares installed and captured module bytes with the
+candidate source.

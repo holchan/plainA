@@ -5,10 +5,12 @@ from copy import deepcopy
 from decimal import Decimal, ROUND_UP, localcontext
 import hashlib
 import importlib
+import inspect
 import json
 from pathlib import Path
 import sqlite3
 import sys
+from textwrap import dedent
 from uuid import uuid4
 
 import pytest
@@ -416,7 +418,99 @@ def test_pre_admission_refusals_and_source_artifact_integrity(tmp_path):
                                                "retained_bytes": 1048576, "deadline_ms": 30000}
 
 
+def _installed_example():
+    from hashlib import sha256
+    from importlib import import_module
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from uuid import uuid4
+
+    from plaina import node_library, numeric_mean, number_format, value_adapters
+    from plaina.definitions import text_definition
+    from plaina.runtime import open_workspace
+
+
+    def accepted(runtime, op, args):
+        result = runtime.invoke({"id": uuid4().hex, "op": op, "args": args})
+        assert result["error"] is None, result
+        return result["refs"]
+
+
+    def publish(runtime, root, module, factory, name):
+        data = Path(module.__file__).read_bytes()
+        artifact = runtime.describe()["artifact_sha256"]
+        assert artifact, "Use an installed wheel"
+        file = accepted(runtime, "file.create", {"owner": root,
+            "relative_path": name + "-" + Path(module.__file__).name, "content": data.decode("utf-8"),
+            "encoding": "utf-8", "immutable": True})["file"]
+        capture = accepted(runtime, "source.capture", {"file": file})["capture"]
+        code = {"source": capture, "sha256": sha256(data).hexdigest(),
+                "artifact_sha256": artifact, "entrypoint": "unused"}
+        ref = accepted(runtime, "definition.put", {"body": factory(code)})["definition"]
+        return {"ref": ref, "revision": runtime.inspect(ref)["revision"]}
+
+
+    with TemporaryDirectory() as directory:
+        with open_workspace(directory) as runtime:
+            root = accepted(runtime, "composition.create", {"name": "Measurement report"})["composition"]
+            text = import_module("plaina.text")
+            definitions = {}
+            for key, module, factory in [
+                ("text", text, text_definition),
+                ("decode", node_library, lambda code: node_library.node_definition(code, "decode_json")),
+                ("mean", numeric_mean, numeric_mean.mean_definition),
+                ("format", number_format, number_format.format_definition),
+                ("bridge", value_adapters, lambda code: value_adapters.adapter_definition(code, "text_to_json")),
+                ("object", node_library, lambda code: node_library.node_definition(code, "object")),
+                ("map", value_adapters, lambda code: value_adapters.adapter_definition(code, "json_to_string_map")),
+                ("template", text, lambda code: text_definition(code, "template")),
+            ]:
+                definitions[key] = publish(runtime, root, module, factory, key)
+            settings = {
+                "format": {"mode": {"kind": "json", "value": "fixed"},
+                           "precision": {"kind": "json", "value": 2}},
+                "object": {"key": {"kind": "text", "value": "mean"}},
+                "template": {"pattern": {"kind": "text", "value": "Mean: ${mean}"}},
+            }
+            edits = []
+            for key, definition in definitions.items():
+                child = {"key": key, "definition": definition, "settings": settings.get(key, {})}
+                if key == "text":
+                    child["initial_state"] = {"text": "[2,3]"}
+                edits.append({"kind": "add", "child": child})
+            for source, target, port in [("text", "decode", "input"), ("decode", "mean", "input"),
+                    ("mean", "format", "input"), ("format", "bridge", "input"),
+                    ("bridge", "object", "input"), ("object", "map", "input"),
+                    ("map", "template", "values")]:
+                edits.append({"kind": "connect", "binding": {
+                    "source": {"child": source, "port": "value"},
+                    "target": {"child": target, "port": port}, "order": 0, "read": "current"}})
+            nodes = accepted(runtime, "graph.edit", {"composition": root,
+                "expected_revision": runtime.inspect(root)["body"]["graph_revision"], "edits": edits})
+            assert runtime.evaluate({"node": nodes["template"], "port": "value"})["value"] == {
+                "kind": "text", "value": "Mean: 2.50"}
+            request = {"id": "retain-report", "op": "execution.submit", "args": {
+                "target": {"node": nodes["template"], "port": "run"}, "inputs": {}, "parent": None,
+                "expected_definition": definitions["template"]["revision"]}}
+            receipt = runtime.invoke(request)
+            assert receipt["error"] is None
+            output = {"kind": "execution_output", "execution": receipt["refs"]["execution"], "port": "value"}
+            original = runtime.read(output)
+            assert original["value"] == {"kind": "text", "value": "Mean: 2.50"}
+            accepted(runtime, "state.compare_set", {"instance": nodes["text"],
+                "expected_revision": runtime.inspect(nodes["text"])["body"]["state_revision"],
+                "value": {"text": "[3,4]"}})
+            fresh = runtime.invoke({**request, "id": "retain-corrected-report"})
+            assert fresh["error"] is None
+        with open_workspace(directory) as runtime:
+            assert runtime.invoke(request) == receipt
+            assert runtime.read(output) == original
+            assert runtime.read({**output, "execution": fresh["refs"]["execution"]})["value"] == {
+                "kind": "text", "value": "Mean: 3.50"}
+
+
 def test_documented_installed_example():
     guide = ROOT / "docs/number-format.md"
     example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
-    exec(compile(example, str(guide), "exec"), {})
+    assert example == dedent(inspect.getsource(_installed_example).split("\n", 1)[1])
+    _installed_example()
