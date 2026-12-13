@@ -115,10 +115,12 @@ SQLite close/reopen. A fresh Run alone retains the correction.
 From the checkout, choose a new scratch directory for each build:
 
 ```powershell
-$python = 'C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe'
-& $python -B tests/test_duration_nodes.py C:/tmp/plaina-duration-candidate
-$env:PYTHONPATH = 'C:/tmp/plaina-duration-candidate/target'
-$env:TEMP = 'C:/tmp/plaina-duration-candidate/temporary'
+$python = '.venv/Scripts/python.exe'
+$scratch = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+& $python -B tests/test_duration_nodes.py $scratch
+if ($LASTEXITCODE -ne 0) { throw 'Candidate build failed' }
+$env:PYTHONPATH = Join-Path $scratch 'target'
+$env:TEMP = Join-Path $scratch 'temporary'
 $env:TMP = $env:TEMP
 & $python -m pytest tests/test_duration_nodes.py -q -p no:cacheprovider
 ```

@@ -4,6 +4,7 @@ from contextlib import closing
 from copy import deepcopy
 import hashlib
 import importlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from textwrap import dedent
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -317,6 +319,9 @@ def test_timestamp_subtract_duration_template_and_retained_parse_survive_edits_r
     assert report["value"] == tagged("text", "report duration 25:01:01.002")
     report_evidence = runtime.inspect(report_receipt["refs"]["execution"])["body"]
     assert report_evidence["inputs"]["values"]["value"] == tagged("json", {"duration": "25:01:01.002"})
+    report_nodes = runtime.inspect(report_evidence["closure"])["body"]["nodes"]
+    assert report_nodes[refs["format"]["object"]]["definition"]["implementation"]["code"] == {
+        **codes["duration"], "entrypoint": "execute_format"}
     for key in ("text", "timestamp", "subtract", "format", "object", "template"):
         assert {"kind": "definition", **definitions[key]} in report["sources"]
     for key in ("later", "earlier"):
@@ -348,6 +353,8 @@ def test_timestamp_subtract_duration_template_and_retained_parse_survive_edits_r
         before = rows(reopened)
         snapshot = reopened.inspect(original["refs"]["execution"])
         assert snapshot["body"] == evidence["body"] and snapshot["revision"] == evidence["revision"]
+        assert reopened.inspect(report_receipt["refs"]["execution"])["body"] == report_evidence
+        assert reopened.inspect(report_evidence["closure"])["body"]["nodes"] == report_nodes
         assert saved(reopened, original) == result and saved(reopened, report_receipt) == report
         assert command(reopened, "execution.submit", args, "retain-duration") == original
         assert command(reopened, "execution.submit", report_args, "retain-report") == report_receipt
@@ -415,7 +422,24 @@ def test_number_schema_admits_float_but_format_refuses_without_truncation(host):
     assert evidence["error"]["code"] == "invalid_command"
 
 
+def _duration_example():
+    from plaina.duration_nodes import parse_duration, format_duration
+    from plaina.timestamp_nodes import parse_timestamp
+    from plaina.math_nodes import calculate
+    from plaina.text import template
+
+    assert parse_duration("25:01:01.002") == 90061002
+    assert format_duration(0) == "0:00:00.000"
+    assert format_duration(-1) == "-0:00:00.001"
+    assert format_duration(360000000) == "100:00:00.000"
+    difference = calculate("subtract", parse_timestamp("1970-01-02T01:01:01.002Z"),
+                           parse_timestamp("1970-01-01T00:00:00Z"))
+    assert template("report duration $duration", {"duration": format_duration(difference)}) == (
+        "report duration 25:01:01.002")
+
+
 def test_documented_helper_example():
     guide = ROOT / "docs/duration-nodes.md"
     example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
-    exec(compile(example, str(guide), "exec"), {})
+    assert example == dedent(inspect.getsource(_duration_example).split("\n", 1)[1])
+    _duration_example()
