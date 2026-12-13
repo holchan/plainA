@@ -180,8 +180,9 @@ class _Handler(BaseHTTPRequestHandler):
     def _send(self, status, data, content_type="application/json; charset=utf-8"):
         self.close_connection = True
         self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
+        if status != 204:
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
         self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -353,6 +354,8 @@ class _Handler(BaseHTTPRequestHandler):
                 raise _HTTPError(400, "invalid_query", "This route accepts no query")
             if path == "/api/describe":
                 return runtime.describe()
+            if path == "/favicon.ico":
+                return 204, b"", None
             asset = "/index.html" if path == "/" else path
             if asset in ASSETS:
                 try:
