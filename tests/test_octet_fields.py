@@ -8,12 +8,14 @@ from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import importlib.metadata
+import inspect
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from textwrap import dedent
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -476,7 +478,22 @@ def test_installed_hex_compositions_retention_correction_and_sqlite_reopen(host,
         assert sentinel.read_bytes() == b"sentinel\nEFFECT\n"
 
 
+def documented_literal_example():
+    from plaina.octet_fields import extract_field, replace_field
+    from plaina.hex_nodes import decode_hex, encode_hex
+    from plaina.math_nodes import calculate
+
+    packet = decode_hex("b26c")
+    assert extract_field(packet, 3, 7) == 73
+    assert calculate("equal", extract_field(packet, 3, 7), 73) is True
+    assert replace_field(packet, 3, 7, 0) == [160, 44]
+    assert encode_hex(replace_field(packet, 3, 7, 0)) == "a02c"
+    assert packet == [178, 108]
+
+
 def test_documented_literal_example():
     guide = ROOT / "docs/octet-fields.md"
     example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
-    exec(compile(example, str(guide), "exec"), {})
+    body = inspect.getsource(documented_literal_example).split("\n", 1)[1]
+    assert example == dedent(body)
+    documented_literal_example()

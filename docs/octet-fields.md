@@ -4,12 +4,15 @@
 Offset zero is the most significant bit of octet zero; selected bits are read
 most significant first. These pure operations perform no I/O or encoding.
 
+In `b26c` (`10110010 01101100`), the seven bits starting at offset 3 are
+`1001001` (73). Clearing them leaves `a02c`.
+
 ```python
 from plaina.octet_fields import extract_field, replace_field
 from plaina.hex_nodes import decode_hex, encode_hex
 from plaina.math_nodes import calculate
 
-packet = decode_hex("b26c")  # 10110010 01101100
+packet = decode_hex("b26c")
 assert extract_field(packet, 3, 7) == 73
 assert calculate("equal", extract_field(packet, 3, 7), 73) is True
 assert replace_field(packet, 3, 7, 0) == [160, 44]
