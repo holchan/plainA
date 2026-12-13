@@ -4,9 +4,11 @@ from contextlib import closing
 from copy import deepcopy
 import hashlib
 from importlib.metadata import distribution
+from inspect import getsource
 import json
 from pathlib import Path
 import sqlite3
+from textwrap import dedent
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 import zipfile
@@ -147,6 +149,7 @@ def test_invalid_unused_data_and_later_sources_are_never_normalized():
         rejected(lambda: execute(request(), [source, bad]))
     rejected(lambda: execute(request(), [source, {**source, "revision": "\ud800"}]), "invalid_utf8")
     for inputs in (None, {}, {"request": None}, {"request": {"value": tagged(request())}},
+                   {Text("request"): {"value": tagged(request()), "sources": []}},
                    {"request": {"value": tagged(request()), "sources": [], "extra": None}},
                    {"request": {"value": {"kind": "text", "value": "private-marker"}, "sources": []}},
                    {"request": {"value": tagged(request()), "sources": []}, "extra": None}):
@@ -446,9 +449,25 @@ def execute(context, inputs):
         assert {key: value for key, value in rows(runtime).items() if key != "deliberate-effect"} == retained_rows
 
 
+def documented_direct_example():
+    from plaina.graph_bounds import selection_bounds
+
+    graph = {"nodes": [
+        {"id": identity, "label": identity, "x": origin_x, "y": origin_y, "ports": []}
+        for identity, origin_x, origin_y in (("c", 30, -2), ("a", 0, 8), ("b", 4, 3), ("u", 99, 99))
+    ], "edges": []}
+    assert selection_bounds(graph, ["b", "c", "a"]) == {
+        "node_ids": ["c", "a", "b"], "bounds": {
+            "min_x": 0, "min_y": -2, "max_x": 30, "max_y": 8,
+            "width": 30, "height": 10}}
+    assert selection_bounds(graph, []) == {"node_ids": [], "bounds": None}
+
+
 def test_documented_direct_example_and_request():
     guide = (ROOT / "docs/graph-bounds.md").read_text(encoding="utf-8")
     example = guide.split("```python\n", 1)[1].split("```", 1)[0]
-    exec(compile(example, "docs/graph-bounds.md", "exec"), {})
+    assert example == dedent(getsource(documented_direct_example).split("\n", 1)[1])
+    documented_direct_example()
     value = json.loads(guide.split("```json\n", 1)[1].split("```", 1)[0])
+    assert value == tagged(value["value"])
     assert execute(value["value"]) == {"value": tagged(EXPECTED)}

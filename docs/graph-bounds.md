@@ -9,8 +9,8 @@ a graph. IDs follow stored graph order, regardless of selection order.
 from plaina.graph_bounds import selection_bounds
 
 graph = {"nodes": [
-    {"id": identity, "label": identity, "x": x, "y": y, "ports": []}
-    for identity, x, y in (("c", 30, -2), ("a", 0, 8), ("b", 4, 3), ("u", 99, 99))
+    {"id": identity, "label": identity, "x": origin_x, "y": origin_y, "ports": []}
+    for identity, origin_x, origin_y in (("c", 30, -2), ("a", 0, 8), ("b", 4, 3), ("u", 99, 99))
 ], "edges": []}
 assert selection_bounds(graph, ["b", "c", "a"]) == {
     "node_ids": ["c", "a", "b"], "bounds": {

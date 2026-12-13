@@ -86,7 +86,8 @@ def bounds_definition(code):
 
 def execute_bounds(context, inputs):
     """Validate the complete Observation; Runtime owns occurrence retention."""
-    if type(inputs) is not dict or inputs.keys() != {"request"}:
+    if (type(inputs) is not dict or len(inputs) != 1
+            or type(next(iter(inputs))) is not str or "request" not in inputs):
         _refuse()
     observation = _copy(inputs["request"])
     try:
