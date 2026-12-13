@@ -7,11 +7,13 @@ from fractions import Fraction
 import hashlib
 import importlib
 import importlib.metadata
+from inspect import getsource
 import json
 import math
 from pathlib import Path
 import sqlite3
 import sys
+from textwrap import dedent
 from uuid import uuid4
 
 import pytest
@@ -336,6 +338,7 @@ def test_installed_graph_retains_exact_inputs_closure_revisions_and_replays_afte
                                       "percentile": {"value": tagged(95), "sources": []}}
         retained = saved(runtime, receipt)
         assert retained == original["outputs"]["value"] and retained["value"] == tagged(40)
+        assert type(retained["value"]["value"]) is int
         assert len(rows(runtime)) == 1
         closure = runtime.inspect(original["closure"])["body"]
         captured = closure["nodes"][nodes["percentile"]["object"]]
@@ -348,16 +351,20 @@ def test_installed_graph_retains_exact_inputs_closure_revisions_and_replays_afte
             body = database.execute("SELECT body FROM objects WHERE id=?", (receipt["refs"]["execution"]["object"],)).fetchone()[0]
             assert json.loads(body) == original
         change_text(runtime, nodes["text"], "[4,1,3,2]")
+        revised = runtime.inspect(nodes["text"])["body"]["state_revision"]
         edit(runtime, root, [{"kind": "settings", "child": "percentile", "settings": {"percentile": tagged(50)}}])
         baseline = rows(runtime)
+        assert len(baseline) == 1
         assert runtime.evaluate({"node": nodes["compare"], "port": "value"})["value"] == tagged(False)
         assert rows(runtime) == baseline
         fresh_request = request(runtime, nodes["percentile"], "fresh")
         fresh = runtime.invoke(fresh_request)
         assert fresh["error"] is None and saved(runtime, fresh)["value"] == tagged(2)
         new_saved = saved(runtime, fresh)
+        assert type(new_saved["value"]["value"]) is int
         new_inputs = evidence(runtime, fresh)["inputs"]
         assert new_inputs["input"]["value"] == tagged([4, 1, 3, 2])
+        assert new_inputs["input"]["sources"] == [{**upstream[0], "revision": revised}, *upstream[1:]]
         assert new_inputs["percentile"]["value"] == tagged(50)
         assert upstream[0] not in new_saved["sources"]
         assert evidence(runtime, receipt) == original and len(rows(runtime)) == 2
@@ -486,7 +493,17 @@ def test_saved_operand_type_precision_and_zero_sign_survive_reopen(tmp_path, val
             assert math.copysign(1, result) == -1
 
 
+def documented_abi_example():
+    from plaina.numeric_percentile import execute_percentile
+
+    assert execute_percentile(None, {
+        "input": {"value": {"kind": "json", "value": [40,10,30,20]}, "sources": []},
+        "percentile": {"value": {"kind": "json", "value": 95}, "sources": []},
+    }) == {"value": {"kind": "json", "value": 40}}
+
+
 def test_documented_abi_example():
     guide = ROOT / "docs/numeric-percentile.md"
     example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
-    exec(compile(example, str(guide), "exec"), {})
+    assert example == dedent(getsource(documented_abi_example).partition("\n")[2])
+    documented_abi_example()
