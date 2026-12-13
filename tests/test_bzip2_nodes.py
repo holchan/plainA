@@ -58,7 +58,9 @@ import base64
 from copy import deepcopy
 import bz2
 import importlib
+import inspect
 import random
+from textwrap import dedent
 import tracemalloc
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
@@ -429,10 +431,15 @@ def test_request_body_composition_retains_exact_evidence_and_reopens(host, tmp_p
             definition_source(definitions["unbase64"])]}}
     decoded_closure = runtime.inspect(decoded_evidence["closure"])["body"]["nodes"]
     assert decoded_closure == closure
+    assert decoded_closure[refs["unbzip2"]["object"]]["definition"]["implementation"]["code"] == {
+        **codes["codec"], "entrypoint": "execute_decompress"}
     assert len(occurrence_rows(runtime)) == 2 and source_rows(runtime) == sources_before
     change_state(runtime, refs["text"], {"text": "caf\u00e9 / \u6771\u4eac\r\nnext\r\n"})
     before = rows(runtime)
     assert independent_decode(bytes(evaluate(runtime, refs["bzip2"])["value"]["value"])) == "caf\u00e9 / \u6771\u4eac\r\nnext\r\n".encode("utf-8")
+    revised_transport = evaluate(runtime, refs["base64"])["value"]["value"]
+    assert independent_decode(base64.b64decode(revised_transport, validate=True)) == (
+        "caf\u00e9 / \u6771\u4eac\r\nnext\r\n".encode("utf-8"))
     assert evaluate(runtime, refs["decoded"])["value"] == tagged("text", "caf\u00e9 / \u6771\u4eac\r\nnext\r\n")
     assert rows(runtime) == before and len(occurrence_rows(runtime)) == 2
     counts.clear()
@@ -615,9 +622,100 @@ def execute(context, inputs):
     assert calls.read_bytes() == b"produced once\n"
 
 
+def _helper_example():
+    import bz2
+    from plaina.bzip2_nodes import compress_octets, decompress_octets
+
+    hello = list(bytes.fromhex(
+        "425a68363141592653591931653d00000081000244a000219a68334d07338bb9229c28480c98b29e80"))
+    assert decompress_octets(hello) == [104, 101, 108, 108, 111]
+    compressed = compress_octets([104, 101, 108, 108, 111])
+    decoder = bz2.BZ2Decompressor()
+    assert decoder.decompress(bytes(compressed), max_length=16385) == b"hello"
+    assert decoder.eof and not decoder.unused_data
+    assert compress_octets([104, 101, 108, 108, 111]) == compressed
+    assert compress_octets([]) and decompress_octets(compress_octets([])) == []
+
+
+def _composition_example():
+    import hashlib
+    import importlib
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from uuid import uuid4
+
+    from plaina.definitions import text_definition
+    from plaina.runtime import open_workspace
+    import plaina.base64_nodes as base64
+    import plaina.bzip2_nodes as bzip2
+    import plaina.node_library as library
+
+    with TemporaryDirectory() as scratch:
+        path = Path(scratch) / "workspace"
+        with open_workspace(path) as runtime:
+            def command(op, args, identity=None):
+                receipt = runtime.invoke({"id": identity or uuid4().hex, "op": op, "args": args})
+                assert receipt["error"] is None, receipt
+                return receipt
+
+            root = command("composition.create", {"name": "Bzip2 transport"})["refs"]["composition"]
+
+            def code(module):
+                source = Path(module.__file__).resolve()
+                file = command("file.reference", {"owner": root, "path": str(source)})["refs"]["file"]
+                capture = command("source.capture", {"file": file})["refs"]["capture"]
+                return {"source": capture, "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                        "artifact_sha256": runtime.describe()["artifact_sha256"], "entrypoint": "unused"}
+
+            text_code = code(importlib.import_module("plaina.text"))
+            library_code, bzip2_code, base64_code = code(library), code(bzip2), code(base64)
+            bodies = {
+                "text": text_definition(text_code),
+                "utf8": library.node_definition(library_code, "encode_text"),
+                "compress": bzip2.bzip2_definition(bzip2_code, "compress"),
+                "encode64": base64.base64_definition(base64_code, "encode"),
+                "decode64": base64.base64_definition(base64_code, "decode"),
+                "decompress": bzip2.bzip2_definition(bzip2_code, "decompress"),
+                "decoded": library.node_definition(library_code, "decode_text"),
+            }
+            definitions, edits = {}, []
+            for key, body in bodies.items():
+                ref = command("definition.put", {"body": body})["refs"]["definition"]
+                definitions[key] = {"ref": ref, "revision": runtime.inspect(ref)["revision"]}
+                child = {"key": key, "definition": definitions[key], "settings": {}}
+                if key == "text":
+                    child["initial_state"] = {"text": "hello"}
+                edits.append({"kind": "add", "child": child})
+            keys = list(bodies)
+            for source, target in zip(keys, keys[1:]):
+                edits.append({"kind": "connect", "binding": {
+                    "source": {"child": source, "port": "value"},
+                    "target": {"child": target, "port": "input"}, "order": 0, "read": "current"}})
+            refs = command("graph.edit", {"composition": root,
+                "expected_revision": runtime.inspect(root)["body"]["graph_revision"], "edits": edits})["refs"]
+            assert runtime.evaluate({"node": refs["decoded"], "port": "value"})["value"] == {
+                "kind": "text", "value": "hello"}
+
+            args = {"target": {"node": refs["decompress"], "port": "run"},
+                    "expected_definition": definitions["decompress"]["revision"], "inputs": {}, "parent": None}
+            receipt = command("execution.submit", args, "retain-decoded-1")
+            execution = receipt["refs"]["execution"]
+            assert runtime.inspect(execution)["body"]["status"] == "succeeded"
+            request = {"kind": "execution_output", "execution": execution, "port": "value"}
+            saved = runtime.read(request)
+            assert saved["value"] == {"kind": "json", "value": [104,101,108,108,111]}
+        with open_workspace(path) as reopened:
+            assert reopened.read(request) == saved
+            assert reopened.invoke({"id": "retain-decoded-1", "op": "execution.submit", "args": args}) == receipt
+
+
 def test_documented_helper_example():
     guide = ROOT / "docs/bzip2-nodes.md"
     examples = guide.read_text(encoding="utf-8").split("```python\n")[1:]
     assert len(examples) == 2
-    for example in examples:
-        exec(compile(example.split("```", 1)[0], str(guide), "exec"), {})
+    for example, function in zip(examples, (_helper_example, _composition_example), strict=True):
+        source, fence, _ = example.partition("```")
+        assert fence
+        assert source == dedent(inspect.getsource(function).split("\n", 1)[1])
+    _helper_example()
+    _composition_example()
