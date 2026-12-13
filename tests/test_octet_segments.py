@@ -2,9 +2,11 @@
 
 from copy import deepcopy
 import importlib
+from inspect import getsource
 from pathlib import Path
 import subprocess
 import sys
+from textwrap import dedent
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -425,9 +427,145 @@ def test_wrong_tags_missing_inputs_and_empty_many_before_admission(host):
     assert evaluate(runtime, refs["concat"])["value"] == tagged("json", [])
 
 
+def documented_helpers():
+    from plaina.octet_segments import extract_octets, concat_octets
+    from plaina.hex_nodes import encode_hex
+
+    assert extract_octets([170, 187, 0, 255, 16, 204], 2, 3) == [0, 255, 16]
+    assert encode_hex(extract_octets([170, 187, 0, 255, 16, 204], 2, 3)) == "00ff10"
+    assert extract_octets([170] + [7] * 4096 + [187], 1, 4096) == [7] * 4096
+    assert extract_octets([], 0, 0) == []
+    assert concat_octets([[170, 187], [], [0, 255, 16]]) == [170, 187, 0, 255, 16]
+    assert encode_hex(concat_octets([[170, 187], [], [0, 255, 16]])) == "aabb00ff10"
+    assert concat_octets([]) == []
+
+
+def documented_workspace():
+    from copy import deepcopy
+    import hashlib
+    import importlib
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    import uuid
+
+    from plaina.definitions import text_definition
+    from plaina.hex_nodes import hex_definition
+    from plaina.node_library import node_definition
+    from plaina.octet_segments import segments_definition
+    from plaina.runtime import open_workspace
+
+
+    def call(runtime, op, args, identity=None):
+        receipt = runtime.invoke({"id": identity or uuid.uuid4().hex, "op": op, "args": args})
+        assert receipt["error"] is None, receipt
+        return receipt
+
+
+    def retain(runtime, root, module):
+        path = Path(importlib.import_module("plaina." + module).__file__).resolve()
+        file = call(runtime, "file.reference", {"owner": root, "path": str(path)})["refs"]["file"]
+        capture = call(runtime, "source.capture", {"file": file})["refs"]["capture"]
+        artifact = runtime.describe()["artifact_sha256"]
+        assert artifact is not None, "Use an installed wheel"
+        return {"source": capture, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "artifact_sha256": artifact, "entrypoint": "unused"}
+
+
+    def publish(runtime, body):
+        ref = call(runtime, "definition.put", {"body": body})["refs"]["definition"]
+        return {"ref": ref, "revision": runtime.inspect(ref)["revision"]}
+
+
+    def add(key, definition, settings=None, state=None):
+        child = {"key": key, "definition": definition, "settings": settings or {}}
+        if state is not None:
+            child["initial_state"] = state
+        return {"kind": "add", "child": child}
+
+
+    def wire(source, target, port="input", order=0):
+        return {"kind": "connect", "binding": {
+            "source": {"child": source, "port": "value"},
+            "target": {"child": target, "port": port}, "order": order, "read": "current"}}
+
+
+    def preview(runtime, node):
+        return runtime.evaluate({"node": node, "port": "value"})
+
+
+    def output(runtime, receipt):
+        return runtime.read({"kind": "execution_output", "execution": receipt["refs"]["execution"],
+                             "port": "value"})
+
+
+    def run_args(runtime, node):
+        return {"target": {"node": node, "port": "run"}, "inputs": {}, "parent": None,
+                "expected_definition": runtime.inspect(node)["body"]["definition"]["revision"]}
+
+
+    with TemporaryDirectory() as scratch:
+        workspace = Path(scratch) / "workspace"
+        with open_workspace(workspace) as runtime:
+            root = call(runtime, "composition.create", {"name": "Binary fields"})["refs"]["composition"]
+            codes = {name: retain(runtime, root, name)
+                     for name in ("text", "node_library", "hex_nodes", "octet_segments")}
+            definitions = {
+                "text": publish(runtime, text_definition(codes["text"])),
+                "json": publish(runtime, node_definition(codes["node_library"], "decode_json")),
+                "decode": publish(runtime, hex_definition(codes["hex_nodes"], "decode")),
+                "encode": publish(runtime, hex_definition(codes["hex_nodes"], "encode")),
+                "extract": publish(runtime, segments_definition(codes["octet_segments"], "extract")),
+                "concat": publish(runtime, segments_definition(codes["octet_segments"], "concat"))}
+            edits = [
+                add("frame", definitions["text"], state={"text": "aabb00ff10cc"}),
+                add("frame_decode", definitions["decode"]),
+                add("selector", definitions["text"], state={"text": "5"}),
+                add("selector_json", definitions["json"]),
+                add("extract", definitions["extract"], {"count": {"kind": "json", "value": 3}}),
+                add("field_hex", definitions["encode"]),
+                add("late", definitions["text"], state={"text": "00ff10"}),
+                add("late_decode", definitions["decode"]),
+                add("early", definitions["text"], state={"text": "aabb"}),
+                add("early_decode", definitions["decode"]),
+                add("concat", definitions["concat"]), add("joined_hex", definitions["encode"]),
+                wire("frame", "frame_decode"), wire("frame_decode", "extract"),
+                wire("selector", "selector_json"), wire("selector_json", "extract", "start"),
+                wire("extract", "field_hex"), wire("late", "late_decode"),
+                wire("early", "early_decode"), wire("late_decode", "concat", "parts", 20),
+                wire("early_decode", "concat", "parts", 5), wire("concat", "joined_hex")]
+            refs = call(runtime, "graph.edit", {"composition": root,
+                "expected_revision": runtime.inspect(root)["body"]["graph_revision"], "edits": edits})["refs"]
+            assert preview(runtime, refs["joined_hex"])["value"] == {"kind": "text", "value": "aabb00ff10"}
+            assert preview(runtime, refs["extract"])["error"]["code"] == "invalid_selection"
+            args = run_args(runtime, refs["extract"])
+            failed = call(runtime, "execution.submit", args, "failed-field")
+            failed_body = runtime.inspect(failed["refs"]["execution"])["body"]
+            assert failed_body["status"] == "failed" and failed_body["outputs"] is None
+            assert output(runtime, failed)["error"]["code"] == "execution_unsuccessful"
+            call(runtime, "state.compare_set", {"instance": refs["selector"],
+                "expected_revision": runtime.inspect(refs["selector"])["body"]["state_revision"],
+                "value": {"text": "2"}})
+            assert call(runtime, "execution.submit", args, "failed-field") == failed
+            assert preview(runtime, refs["field_hex"])["value"] == {"kind": "text", "value": "00ff10"}
+            success = call(runtime, "execution.submit", args, "corrected-field")
+            saved = deepcopy(output(runtime, success))
+            assert saved["value"] == {"kind": "json", "value": [0, 255, 16]}
+            joined = call(runtime, "execution.submit", run_args(runtime, refs["concat"]), "joined-segments")
+            assert output(runtime, joined)["value"] == {"kind": "json", "value": [170, 187, 0, 255, 16]}
+        with open_workspace(workspace) as runtime:
+            assert output(runtime, success) == saved
+            assert runtime.inspect(failed["refs"]["execution"])["body"] == failed_body
+            assert call(runtime, "execution.submit", args, "failed-field") == failed
+
+
 def test_documented_public_composition(tmp_path, monkeypatch):
     guide = ROOT / "docs/octet-segments.md"
     blocks = guide.read_text(encoding="utf-8").split("```python\n")[1:]
     monkeypatch.chdir(tmp_path)
-    for block in blocks:
-        exec(compile(block.split("```", 1)[0], str(guide), "exec"), {})
+    assert len(blocks) == 2
+    for block, example in zip(blocks, (documented_helpers, documented_workspace), strict=True):
+        source, fence, _ = block.partition("```")
+        assert fence == "```"
+        assert source == dedent(getsource(example).split("\n", 1)[1])
+    documented_helpers()
+    documented_workspace()
