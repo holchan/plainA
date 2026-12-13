@@ -53,11 +53,14 @@ if __name__ == "__main__":
 
 from copy import deepcopy
 import importlib
+import inspect
 import socket
+from textwrap import dedent
 import urllib.parse
 
 import pytest
 
+import plaina
 from plaina.api import ApiError, MAX_BYTES, MAX_DEPTH
 from plaina.byte_crc32 import crc32_definition
 from plaina.byte_digest import digest_definition
@@ -136,9 +139,17 @@ def test_strict_grammar_types_and_complete_later_octets(monkeypatch):
     rejects(ip.format_address, [0] * 15 + [256])
 
 
-def test_import_factory_and_conversion_do_not_consult_network_environment_or_files(monkeypatch):
-    source = compile(Path(ip.__file__).read_text(encoding="utf-8"), str(ip.__file__), "exec")
+def test_non_address_syntax_is_refused_before_numeric_parsing(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Only numeric address candidates may reach ip_address")
 
+    monkeypatch.setattr(ip, "ip_address", forbidden)
+    for value in ["cafe.de", "a.b.c.d", "fe80::1%eth0", "[::1]", "::1 ", "1.2.3.4/24",
+                  "192.0.2.1:80", "::ffff:192.0.2.1:80"]:
+        rejects(ip.address_octets, value)
+
+
+def test_import_factory_and_conversion_do_not_consult_network_environment_or_files(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("Numeric address conversion must use only supplied data")
 
@@ -150,12 +161,16 @@ def test_import_factory_and_conversion_do_not_consult_network_environment_or_fil
         guard.setattr(urllib.parse, "urlparse", forbidden)
         guard.setattr(Path, "read_bytes", forbidden)
         guard.setattr("builtins.open", forbidden)
-        namespace = {}
-        exec(source, namespace)
-        namespace["ip_definition"](code_record(), "parse")
-        assert namespace["address_octets"](AUTHORED) == V6
-        assert namespace["format_address"](V6) == "2001:db8::1"
-        rejects(namespace["address_octets"], "localhost")
+        guard.delattr(plaina, "ip_nodes")
+        guard.delitem(sys.modules, "plaina.ip_nodes")
+        import plaina.ip_nodes as fresh
+
+        assert fresh is not ip and fresh.__file__ == ip.__file__
+        fresh.ip_definition(code_record(), "parse")
+        fresh.ip_definition(code_record(), "format")
+        assert fresh.address_octets(AUTHORED) == V6
+        assert fresh.format_address(V6) == "2001:db8::1"
+        rejects(fresh.address_octets, "localhost")
 
 
 def test_complete_observation_validation_detachment_and_resource_limits():
@@ -402,7 +417,22 @@ def test_wrong_source_and_artifact_pins_remain_refused(host):
         assert source_rows(runtime) == before and occurrence_rows(runtime) == []
 
 
+def documented_helper_example():
+    from plaina.ip_nodes import address_octets, format_address
+    from plaina.hex_nodes import encode_hex
+
+    assert address_octets("192.0.2.1") == [192, 0, 2, 1]
+    assert format_address([192, 0, 2, 1]) == "192.0.2.1"
+    assert address_octets("::1") == [0] * 15 + [1]
+    octets = address_octets("2001:0DB8:0:0:0:0:0:1")
+    assert octets == [32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert encode_hex(octets) == "20010db8000000000000000000000001"
+    assert format_address(octets) == "2001:db8::1"
+
+
 def test_documented_helper_example():
     guide = ROOT / "docs/ip-nodes.md"
     example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
-    exec(compile(example, str(guide), "exec"), {})
+    body = inspect.getsource(documented_helper_example).split("\n", 1)[1]
+    assert example == dedent(body)
+    documented_helper_example()

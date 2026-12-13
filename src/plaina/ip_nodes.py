@@ -34,11 +34,15 @@ def address_octets(text: str) -> list[int]:
     if type(text) is not str:
         raise ApiError("invalid_command", _MESSAGE)
     text = _copy(text)
-    # Only address characters reach ip_address: refuse scopes, brackets, CIDR,
-    # whitespace, URL syntax and names. A dotted IPv4 address cannot carry a port.
-    if (not text or not (":" in text or "." in text)
-            or any(character not in "0123456789abcdefABCDEF:." for character in text)
-            or ("." in text and text.count(":") == 1)):
+    if ":" in text:
+        if text.count(":") < 2 or ("." in text and text.rfind(":") > text.find(".")):
+            raise ApiError("invalid_command", _MESSAGE)
+        alphabet = "0123456789abcdefABCDEF:."
+    else:
+        if text.count(".") != 3:
+            raise ApiError("invalid_command", _MESSAGE)
+        alphabet = "0123456789."
+    if any(character not in alphabet for character in text):
         raise ApiError("invalid_command", _MESSAGE)
     try:
         result = list(ip_address(text).packed)

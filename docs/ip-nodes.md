@@ -24,8 +24,9 @@ An IPv4-mapped IPv6 address remains 16 octets. `format_address(octets)` requires
 a built-in list of exactly 4 or 16 built-in integers from 0 through 255; booleans,
 subclasses and invalid later members are refused before byte conversion. Its
 result is standard-library canonical compressed lowercase Text, including
-`::ffff:192.0.2.1` for mapped IPv6 on the supported Python runtime. Neither operation trims, coerces,
-accepts a partial prefix or interprets an appended port on valid bare IPv6.
+`::ffff:192.0.2.1` for mapped IPv6 on the supported Python runtime. The parser
+rejects `192.0.2.1:80` and `[::1]:80`. In a valid bare IPv6 address such as
+`2001:db8::1:80`, the final `80` is part of the address.
 
 Malformed data raises a payload-free `ApiError` with code `invalid_command`;
 invalid Unicode raises `invalid_utf8`. Codec byte, nesting and value-count excess
@@ -115,13 +116,16 @@ retries it. Missing or schema-invalid inputs are refused before admission.
 
 ## Verify an isolated installed candidate
 
-From the checkout, use a fresh task-owned scratch path:
+From the checkout, use a Python environment with the [development dependencies](development.md)
+and a fresh scratch directory:
 
 ```powershell
-$python = 'C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe'
-& $python -B tests/test_ip_nodes.py C:/tmp/plaina-ip-candidate
-$env:PYTHONPATH = 'C:/tmp/plaina-ip-candidate/target'
-$env:TEMP = 'C:/tmp/plaina-ip-candidate/temporary'
+$python = '.venv/Scripts/python.exe'
+$scratch = "C:/tmp/plaina-ip-$([guid]::NewGuid())"
+& $python -B tests/test_ip_nodes.py $scratch
+if ($LASTEXITCODE -ne 0) { throw 'Candidate installation failed' }
+$env:PYTHONPATH = "$scratch/target"
+$env:TEMP = "$scratch/temporary"
 $env:TMP = $env:TEMP
 & $python -B -m pytest tests/test_ip_nodes.py tests/test_hex_nodes.py -q -p no:cacheprovider
 ```
