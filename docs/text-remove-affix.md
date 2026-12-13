@@ -95,15 +95,22 @@ and failure, including after reopen, without retrying any work.
 
 ## Verification
 
-Build a wheel from a scratch copy of this candidate, install it with `pip install
---no-index --no-deps --target <task-target> <wheel>` outside the checkout and shared
-dependency environment, then set `PYTHONPATH` to that target. From the checkout,
-using the assigned Python interpreter:
+Run the four suites from the checkout with the development dependencies and a
+fresh scratch directory outside the checkout and shared Python environment.
+The existing wheel builder copies the candidate, builds offline and installs
+only into its own `target` directory. Keep the wheel available for validation.
 
 ```powershell
+$scratch = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+python -B tests/test_base32_nodes.py $scratch
+if ($LASTEXITCODE) { throw "Candidate installation failed" }
+$env:PYTHONPATH = Join-Path $scratch 'target'
 python -m pytest tests/test_text_remove_affix.py tests/test_text_affixes.py tests/test_text_replace.py tests/test_text_range.py -q -p no:cacheprovider
 ```
 
-The tests require installed module bytes equal to candidate source and non-null
-artifact identity. They exercise real FileStore captures, public Runtime commands,
-SQLite readback, a filesystem sink sentinel, correction, reopen and replay.
+The removal tests compare imported modules with both the candidate and wheel
+bytes, and compare Runtime's artifact identity with the wheel's SHA-256. When
+pytest imports the checkout source, this suite builds a temporary wheel and runs
+its Runtime scenarios in fresh Python processes using that installation. This
+leaves the parent process and other suites' import paths unchanged. For the
+combined run, put the installed target on `PYTHONPATH` before starting pytest.

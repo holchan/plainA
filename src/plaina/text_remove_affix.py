@@ -28,14 +28,9 @@ def _remove(value, affix, operation):
         raise ApiError("invalid_command", _INVALID)
     request = {"input": {"kind": "text", "value": value},
                operation: {"kind": "text", "value": affix}}
-    # Validate and detach both complete tagged operands before any matching.
     request = _serialize(decode_json, _serialize(encode_json, request))
     value, affix = request["input"]["value"], request[operation]["value"]
-    if operation == "prefix":
-        result = value[len(affix):] if value.startswith(affix) else value
-    else:
-        # An empty suffix must not turn a native [:-0] slice into empty Text.
-        result = value[:-len(affix)] if affix and value.endswith(affix) else value
+    result = value.removeprefix(affix) if operation == "prefix" else value.removesuffix(affix)
     _serialize(encode_json, {"kind": "text", "value": result})
     return result
 

@@ -4,9 +4,14 @@ from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import importlib
+from importlib.metadata import distribution
 import json
+import os
 from pathlib import Path
 import sys
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+from zipfile import ZipFile
 
 import pytest
 
@@ -19,7 +24,7 @@ from plaina.text_remove_affix import (
 )
 from test_runtime import add, binding, definition, edit, page, port, put, saved, submit
 from test_text_replace import (
-    assert_only_refusal_recorded, execution_rows, request, retain_module, rows, set_text, tagged,
+    assert_only_refusal_recorded, execution_rows, request, retain_module, rows, run_python, set_text, tagged,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,12 +32,37 @@ LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 OPERATIONS = [("prefix", remove_prefix, execute_prefix), ("suffix", remove_suffix, execute_suffix)]
 
 
-@pytest.fixture(autouse=True)
-def installed_candidate():
-    for name in ("text_remove_affix", "text", "definitions", "runtime", "serialization"):
-        installed = Path(importlib.import_module("plaina." + name).__file__).resolve()
-        assert not installed.is_relative_to(ROOT / "src"), "Use an isolated wheel on PYTHONPATH"
-        assert installed.read_bytes() == (ROOT / "src/plaina" / (name + ".py")).read_bytes()
+def check_installation(workspace):
+    package = distribution("plaina")
+    receipt = json.loads(package.read_text("direct_url.json"))
+    location = urlsplit(receipt["url"])
+    assert location.scheme == "file" and location.netloc in ("", "localhost")
+    wheel = Path(url2pathname(location.path)).resolve()
+    assert wheel.suffix == ".whl" and not wheel.is_relative_to(ROOT)
+    artifact = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    assert receipt["archive_info"]["hashes"]["sha256"] == artifact
+    with open_workspace(workspace) as runtime:
+        assert runtime.describe()["artifact_sha256"] == artifact
+    with ZipFile(wheel) as archive:
+        for name in ("text_remove_affix", "text", "definitions", "runtime", "serialization"):
+            member = f"plaina/{name}.py"
+            installed = Path(importlib.import_module("plaina." + name).__file__).resolve()
+            assert not installed.is_relative_to(ROOT)
+            assert installed == Path(package.locate_file(member)).resolve()
+            assert installed.read_bytes() == archive.read(member) == (ROOT / "src" / member).read_bytes()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def installed_candidate(tmp_path_factory):
+    """Keep source-mode pytest isolated from the wheel used for retained work."""
+    scratch = tmp_path_factory.mktemp("removal")
+    if not Path(importlib.import_module("plaina").__file__).resolve().is_relative_to(ROOT / "src"):
+        check_installation(scratch / "identity")
+        return None
+    assert not scratch.is_relative_to(ROOT)
+    build = scratch / "build"
+    run_python([str(ROOT / "tests/test_base32_nodes.py"), str(build)], scratch)
+    return build / "target"
 
 
 def observations(operation, value, affix):
@@ -220,7 +250,7 @@ def definition_source(declaration):
     return {"kind": "definition", **declaration}
 
 
-def test_editable_composition_retains_only_suffix_and_reopens_without_work(tmp_path):
+def editable_composition_retains_only_suffix_and_reopens_without_work(tmp_path):
     workspace, sink = tmp_path / "workspace", tmp_path / "sink.txt"
     sink.write_bytes(b"untouched\x00\r\n")
     with open_workspace(workspace) as runtime:
@@ -283,14 +313,19 @@ def test_editable_composition_retains_only_suffix_and_reopens_without_work(tmp_p
         set_text(runtime, refs["source"], "<payload>corrected</payload>")
         set_text(runtime, refs["suffix_text"], "payload>")
         current_state = state_source(runtime, refs["source"])
+        current_suffix = state_source(runtime, refs["suffix_text"])
         before = rows(runtime)
-        assert runtime.evaluate({"node": refs["consumer"], "port": "value"})["value"] == tagged("corrected</")
+        preview = runtime.evaluate({"node": refs["consumer"], "port": "value"})
+        assert preview["value"] == tagged("corrected</")
+        assert current_state in preview["sources"] and current_suffix in preview["sources"]
+        assert definition_source(new_text) in preview["sources"]
         assert rows(runtime) == before
         later_request = request(runtime, refs["suffix"], "retain-correction")
         later = runtime.invoke(later_request)
         latest = saved(runtime, later)
         assert latest["value"] == tagged("corrected</")
         assert current_state in latest["sources"] and source not in latest["sources"]
+        assert current_suffix in latest["sources"] and suffix_state not in latest["sources"]
         assert definition_source(new_text) in latest["sources"]
         assert runtime.inspect(receipt["refs"]["execution"])["body"] == evidence
         assert saved(runtime, receipt) == original and len(execution_rows(runtime)) == 2
@@ -310,8 +345,7 @@ def test_editable_composition_retains_only_suffix_and_reopens_without_work(tmp_p
         assert sink.read_bytes() == b"untouched\x00\r\n"
 
 
-@pytest.mark.parametrize("operation,helper,execute", OPERATIONS)
-def test_wrong_tags_refuse_admission_without_occurrences(tmp_path, operation, helper, execute):
+def wrong_tags_refuse_admission_without_occurrences(tmp_path, operation):
     with open_workspace(tmp_path / "workspace") as runtime:
         root = page(runtime)
         declaration = put(runtime, removal_definition(retain_module(runtime, root, "text_remove_affix"), operation))
@@ -330,8 +364,7 @@ def test_wrong_tags_refuse_admission_without_occurrences(tmp_path, operation, he
             assert execution_rows(runtime) == [] and calls == []
 
 
-@pytest.mark.parametrize("operation,helper,execute", OPERATIONS)
-def test_budget_failure_is_retained_and_correction_requires_fresh_command(tmp_path, operation, helper, execute):
+def budget_failure_is_retained_and_correction_requires_fresh_command(tmp_path, operation):
     workspace = tmp_path / "workspace"
     value = "private" + "a" * 33000
     affix = "a" * 33000
@@ -383,3 +416,28 @@ def test_budget_failure_is_retained_and_correction_requires_fresh_command(tmp_pa
             assert saved(runtime, corrected) == result
         assert calls == [] and rows(runtime) == before
         assert len(execution_rows(runtime)) == 2
+
+
+@pytest.mark.parametrize("scenario,operation", [
+    (editable_composition_retains_only_suffix_and_reopens_without_work, None),
+    (wrong_tags_refuse_admission_without_occurrences, "prefix"),
+    (wrong_tags_refuse_admission_without_occurrences, "suffix"),
+    (budget_failure_is_retained_and_correction_requires_fresh_command, "prefix"),
+    (budget_failure_is_retained_and_correction_requires_fresh_command, "suffix"),
+])
+def test_installed_workflow(tmp_path, installed_candidate, scenario, operation):
+    arguments = () if operation is None else (operation,)
+    if installed_candidate is None:
+        scenario(tmp_path, *arguments)
+    else:
+        run_python(["-W", "error", "-c", """
+import sys
+from pathlib import Path
+import plaina
+assert Path(plaina.__file__).resolve().is_relative_to(Path(sys.argv[1]))
+sys.path.append(sys.argv[2])
+import test_text_remove_affix as scenarios
+scenarios.check_installation(Path('identity'))
+getattr(scenarios, sys.argv[3])(Path.cwd(), *sys.argv[4:])
+""", str(installed_candidate), str(ROOT / "tests"), scenario.__name__, *arguments], tmp_path,
+            {**os.environ, "PYTHONPATH": str(installed_candidate), "PYTHONNOUSERSITE": "1"})
