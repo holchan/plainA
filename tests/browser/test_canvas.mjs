@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 const assets = process.env.PLAINA_COMPONENT_ASSETS || fileURLToPath(new URL('../../src/plaina/web/', import.meta.url));
 const scratch = resolve(process.env.PLAINA_TEST_TMPDIR || (process.platform === 'win32' ? 'C:/tmp' : tmpdir()));
@@ -34,6 +35,7 @@ before(async () => {
   console.log(`Canvas assets: ${resolve(assets)}; canvas.js sha256=${createHash('sha256').update(source).digest('hex')}; canvas.css sha256=${createHash('sha256').update(css).digest('hex')}`);
   server = createServer((request, response) => {
     const files = {'/canvas.js': [source, 'text/javascript'], '/canvas.css': [css, 'text/css']};
+    files[selectionPath] = [selectionPage, 'text/html'];
     if (files[request.url]) { response.writeHead(200, {'Content-Type': files[request.url][1]}); response.end(files[request.url][0]); }
     else if (request.url === '/') {
       response.writeHead(200, {'Content-Type': 'text/html'});
@@ -800,6 +802,7 @@ test('Run is the only execution gesture and uses current selection or all nodes'
   await click('.plaina-canvas-run');
   assert.deepEqual(await cdp.evaluate('runs.at(-1)'), ['source']);
   await cdp.evaluate('view.setState({nodes:[],edges:[]})');
+  await assertFitSelectionEnabled(false);
   assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-run').disabled`), false);
   await click('.plaina-canvas-run');
   assert.deepEqual(await cdp.evaluate('runs.at(-1)'), []);
@@ -1088,7 +1091,9 @@ test('invalid replacement preserves recovery while authoritative replacement sup
   await assertVisibleGraph(reportMoved); await assertReporting(true);
   await click('.plaina-canvas-retry');
   assert.deepEqual(await cdp.evaluate('changes'), [reportMoved,reportMoved]);
+  await assertFitSelectionEnabled(true);
   await cdp.evaluate(`window.oldRetry=document.querySelector('.plaina-canvas-retry');window.replacement=${JSON.stringify(reportReplacement)};view.setState(replacement);replacement.nodes[0].x=999;oldRetry.click()`);
+  await assertFitSelectionEnabled(false);
   await assertVisibleGraph(reportReplacement); await assertReporting(false);
   assert.deepEqual(await cdp.evaluate('changes'), [reportMoved,reportMoved]);
   await assertPresentationOnly();
@@ -1460,6 +1465,9 @@ test('Fit graph retains a failed proposal and selected Run IDs without retrying 
   const expected=structuredClone(guardedGraph);expected.nodes[0].x=110;expected.nodes[0].y=140;
   await assertReporting(true);
   await click('.plaina-canvas-fit'); await assertFitted(); await assertReporting(true);
+  await click('.plaina-canvas-fit-selection');
+  assert.equal(await canvasText('.plaina-canvas-status'),'Selection fitted.');
+  await assertReporting(true);
   await assertVisibleGraph(expected);
   assert.deepEqual(await cdp.evaluate('changes'),[expected]);
   await assertPresentationOnly(guardedGraph);
@@ -1841,6 +1849,7 @@ test('invalid group setState retains gesture and retry while valid replacement k
   const expected={nodes:[{...groupMoved.nodes[0],x:65,y:40},{...groupMoved.nodes[1],x:165,y:90},groupGraph.nodes[2]],edges:groupGraph.edges};
   assert.deepEqual(await cdp.evaluate('changes'),[groupMoved,expected]);
   await cdp.evaluate('view.setState(input)');await assertGroup(['a'],'a');
+  await assertFitSelectionEnabled(true);
   assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-retry').hidden`),true);
   await click('.plaina-canvas-run');assert.deepEqual(await cdp.evaluate('runs'),[['a']]);
 });
@@ -1941,6 +1950,7 @@ test('explicit edge activation and background clearing remain exclusive with a s
   await assertGroup(['a','b']);
   await key('Enter');await assertGroup([]);
   assert.equal(await cdp.evaluate(`document.querySelector('[data-edge="internal"]').classList.contains('is-selected')`),true);
+  await assertFitSelectionEnabled(false);
   await key('Delete');
   assert.deepEqual(await cdp.evaluate('changes'),[{nodes:groupGraph.nodes,edges:[groupGraph.edges[1],groupGraph.edges[2]]}]);
   assert.deepEqual(await cdp.evaluate('runs'),[]);
@@ -1950,4 +1960,191 @@ test('explicit edge activation and background clearing remain exclusive with a s
   await assertGroup([]);
   assert.equal(await cdp.evaluate(`document.querySelector('.plaina-canvas-delete').disabled`),true);
   assert.equal(await cdp.evaluate('changes.length'),1);
+});
+
+const oversizedGraph = {
+  nodes: [
+    {...graph.nodes[0],x:0,y:0},
+    {...graph.nodes[1],x:320,y:0},
+    {id:'far',label:'Distant note',x:10000,y:0,ports:[]},
+  ],
+  edges:savedGraph.edges,
+};
+
+const selectionPath = '/selection.html?state=' + encodeURIComponent(JSON.stringify(oversizedGraph));
+const selectionPage = `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/canvas.css">
+  <form><main id="one" style="width:900px;height:600px"></main></form>
+  <output></output>
+  <script type="module">
+    import {mountCanvas} from '/canvas.js';
+    const state = JSON.parse(new URLSearchParams(location.search).get('state'));
+    const changes = [], runs = [];
+    function report() {
+      document.querySelector('output').value = JSON.stringify({changes,runs,state});
+    }
+    mountCanvas({container:document.querySelector('#one'),state,
+      onChange(value) { changes.push(structuredClone(value)); report(); },
+      onRun(ids) { runs.push([...ids]); report(); }
+    });
+    report();
+    const viewport = document.querySelector('.plaina-canvas-viewport');
+    let pointerId;
+    viewport.addEventListener('pointerdown',event => { pointerId = event.pointerId; });
+    document.addEventListener('keydown',() => {
+      document.querySelector('output').dataset.captured = viewport.hasPointerCapture(pointerId);
+    });
+    document.querySelector('.plaina-canvas-fit-selection').addEventListener('click',() => {
+      document.querySelector('output').dataset.captured = viewport.hasPointerCapture(pointerId);
+    });
+  </script>`;
+
+async function canvasElement(selector) {
+  const {root} = await cdp.call('DOM.getDocument');
+  const {nodeId} = await cdp.call('DOM.querySelector',{nodeId:root.nodeId,selector});
+  assert.ok(nodeId,selector);
+  return nodeId;
+}
+
+async function canvasText(selector) {
+  const {node} = await cdp.call('DOM.describeNode',{nodeId:await canvasElement(selector),depth:1});
+  return node.children.map(child=>child.nodeValue).join('');
+}
+
+async function loadOversizedGraph() {
+  await cdp.call('Page.enable');
+  await cdp.call('Page.setLifecycleEventsEnabled',{enabled:true});
+  const loaded = new Set();
+  function observeLoad(event) {
+    const {method,params} = JSON.parse(event.data);
+    if (method === 'Page.lifecycleEvent' && params.name === 'load') loaded.add(params.loaderId);
+  }
+  cdp.socket.addEventListener('message',observeLoad);
+  try {
+    const {loaderId,errorText} = await cdp.call('Page.navigate',{url:origin+selectionPath});
+    assert.ok(loaderId,errorText);
+    await waitFor(() => loaded.has(loaderId));
+  } finally {
+    cdp.socket.removeEventListener('message',observeLoad);
+    await cdp.call('Page.setLifecycleEventsEnabled',{enabled:false});
+    await cdp.call('Page.disable');
+  }
+  assert.deepEqual(JSON.parse(await canvasText('output')),{changes:[],runs:[],state:oversizedGraph});
+}
+
+async function assertFitSelectionEnabled(enabled) {
+  const selector = 'button.plaina-canvas-fit-selection[type="button"]';
+  assert.equal(await canvasText(selector + (enabled ? ':enabled' : ':disabled')),'Fit selection');
+}
+
+async function renderedRect(selector) {
+  const {model} = await cdp.call('DOM.getBoxModel',{nodeId:await canvasElement(selector)});
+  const [left,top,right,,,bottom] = model.border;
+  return {left,top,right,bottom,width:right-left,height:bottom-top};
+}
+
+async function assertSelectionFitted(ids,original) {
+  const status = await canvasText('.plaina-canvas-status');
+  assert.equal(status,'Selection fitted.');
+  await assertGroup(ids);
+  await assertVisibleGraph(oversizedGraph);
+  await assertWireEndpoints();
+  const viewport = await renderedRect('.plaina-canvas-viewport');
+  const selected = [], visible = [];
+  const cards = [];
+  for (const node of oversizedGraph.nodes) {
+    const selector = 'article[data-node="'+node.id+'"]';
+    const card = await renderedRect(selector);
+    if (card.left < viewport.right && card.right > viewport.left && card.top < viewport.bottom && card.bottom > viewport.top) {
+      visible.push(node.id);
+    }
+    const {attributes} = await cdp.call('DOM.getAttributes',{nodeId:await canvasElement(selector)});
+    if (attributes[attributes.indexOf('aria-pressed')+1] === 'true') {
+      selected.push(attributes[attributes.indexOf('data-node')+1]);
+      cards.push(card);
+    }
+  }
+  assert.deepEqual(selected,ids);
+  const left = Math.min(...cards.map(card=>card.left)), right = Math.max(...cards.map(card=>card.right));
+  const top = Math.min(...cards.map(card=>card.top)), bottom = Math.max(...cards.map(card=>card.bottom));
+  assert.ok(left >= viewport.left+23.999 && right <= viewport.right-23.999);
+  assert.ok(top >= viewport.top+23.999 && bottom <= viewport.bottom-23.999);
+  assert.ok(Math.abs(left+right-viewport.left-viewport.right) < 0.01);
+  assert.ok(Math.abs(top+bottom-viewport.top-viewport.bottom) < 0.01);
+  const current = await camera();
+  assert.deepEqual(current.scroll,[0,0]);
+  const zoom = Math.min(2.5,(viewport.width-48)/(original.at(-1).right-original[0].left),
+    (viewport.height-48)/Math.max(...original.map(card=>card.height)));
+  assert.ok(zoom >= 0.35 && Math.abs(current.zoom-zoom) < 0.000001);
+  for (const [index,card] of cards.entries()) {
+    assert.ok(Math.abs(card.width-original[index].width*zoom) < 0.001);
+    assert.ok(Math.abs(card.height-original[index].height*zoom) < 0.001);
+  }
+  const log = JSON.parse(await canvasText('output'));
+  assert.deepEqual(log,{changes:[],runs:[],state:oversizedGraph});
+  return {status,visible,selected,edits:log.changes.length,runs:log.runs.length};
+}
+
+test('Fit selection frames connected cards', async () => {
+  await loadOversizedGraph();
+  await assertFitSelectionEnabled(false);
+  await shiftClickCard('sink'); await shiftClickCard('source');
+  await assertGroup(['source','sink'],'source'); await assertFitSelectionEnabled(true);
+  const original = [await renderedRect('article[data-node="source"]'),await renderedRect('article[data-node="sink"]')];
+  await tabToCard('far',6);
+  const before = await camera();
+  assert.ok(before.scroll[0] > 0);
+  await click('.plaina-canvas-fit');
+  assert.match(await canvasText('.plaina-canvas-status'),/Graph is too large.*35%/);
+  assert.deepEqual(await camera(),before);
+  await assertGroup(['source','sink']);
+  await key('Tab'); await canvasElement('.plaina-canvas-fit-selection:focus'); await key('Enter');
+  const {status,visible,edits,runs} = await assertSelectionFitted(['source','sink'],original);
+  assert.deepEqual(visible,['source','sink']);
+  assert.deepEqual([edits,runs],[0,0]);
+  console.log('%s visible=%s edits=%d runs=%d',status,visible.join(','),edits,runs);
+  await click('.plaina-canvas-run');
+  assert.deepEqual(JSON.parse(await canvasText('output')),{changes:[],runs:[['source','sink']],state:oversizedGraph});
+});
+
+test('Fit selection recovers after refusal', async () => {
+  await loadOversizedGraph();
+  const original = [await renderedRect('article[data-node="source"]')];
+  await click('.plaina-canvas-zoom-in');
+  await tabToCard('source'); await key(' ','Space',{modifiers:2});
+  await assertFitSelectionEnabled(false);
+  await key(' ','Space',{modifiers:2});
+  await tabToCard('far',6); await key(' ','Space',{modifiers:2});
+  await assertGroup(['source','far'],'far');
+  const before = await camera();
+  assert.ok(before.scroll[0] > 0 && before.zoom > 1);
+  await click('.plaina-canvas-fit-selection');
+  assert.match(await canvasText('.plaina-canvas-status'),/Selection.*35%.*fewer.*Fit selection again/);
+  const afterRefusal = await camera();
+  const cameraRestored = isDeepStrictEqual(afterRefusal,before);
+  assert.deepEqual(afterRefusal,before);
+  await assertGroup(['source','far']); await assertVisibleGraph(oversizedGraph);
+  await tabToCard('far',6); await key(' ','Space',{modifiers:2});
+  await assertGroup(['source'],'far');
+  await click('.plaina-canvas-fit-selection');
+  const {selected,edits,runs} = await assertSelectionFitted(['source'],original);
+  assert.equal((await camera()).zoom,2.5);
+  assert.deepEqual([selected,edits,runs],[['source'],0,0]);
+  console.log('cameraRestored=%s selected=%s edits=%d runs=%d',cameraRestored,selected.join(','),edits,runs);
+});
+
+test('Fit selection cancels a group drag before framing and ignores stale release', async () => {
+  await loadOversizedGraph();
+  await shiftClickCard('sink'); await shiftClickCard('source');
+  const original = [await renderedRect('article[data-node="source"]'),await renderedRect('article[data-node="sink"]')];
+  const start = await point('article[data-node="source"] h3');
+  await pointer('mousePressed',start.x,start.y); await pointer('mouseMoved',start.x+25,start.y+10);
+  assert.deepEqual(await groupPositions(),[['source','25px','10px'],['sink','345px','10px'],['far','10000px','0px']]);
+  await tabToFit(); await key('Tab');
+  await canvasElement('output[data-captured="true"]');
+  await key('Enter');
+  await canvasElement('output[data-captured="false"]');
+  await assertSelectionFitted(['source','sink'],original);
+  await pointer('mouseReleased',start.x+25,start.y+10);
+  await assertSelectionFitted(['source','sink'],original);
 });

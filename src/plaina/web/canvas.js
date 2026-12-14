@@ -118,10 +118,12 @@ export function mountCanvas({ container, state, onChange, onRun }) {
   zoomReset.style.flexShrink = '0'; zoomReset.style.whiteSpace = 'nowrap';
   const fit = makeElement(document, 'button', 'plaina-canvas-fit', 'Fit graph');
   fit.type = 'button';
+  const fitSelection = makeElement(document, 'button', 'plaina-canvas-fit-selection', 'Fit selection');
+  fitSelection.type = 'button';
   const hint = makeElement(document, 'span', 'plaina-canvas-hint', 'Drag nodes · connect ports · Delete removes selection');
   const retry = makeElement(document, 'button', 'plaina-canvas-retry', 'Retry edit');
   retry.type = 'button'; retry.hidden = true; retry.disabled = true;
-  toolbar.append(run, remove, zoomOut, zoomIn, zoomReset, fit, retry, hint);
+  toolbar.append(run, remove, zoomOut, zoomIn, zoomReset, fit, retry, fitSelection, hint);
   const status = makeElement(document, 'span', 'plaina-canvas-status');
   status.setAttribute('role', 'status');
   const reportStatus = makeElement(document, 'span', 'plaina-canvas-report-status');
@@ -266,6 +268,7 @@ export function mountCanvas({ container, state, onChange, onRun }) {
       preview.setAttribute('d', interaction.port.direction === 'out' ? curvePath(anchor, end) : curvePath(end, anchor));
     }
     remove.disabled = !selection;
+    fitSelection.disabled = selection?.kind !== 'node';
     run.setAttribute('aria-label', selection?.kind === 'node'
       ? (selection.ids.size === 1 ? 'Run selected node' : 'Run selected nodes') : 'Run all nodes');
     zoomReset.textContent = `${Math.round(view.zoom * 100)}%`;
@@ -345,12 +348,16 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     paint();
   }
 
-  function fitGraph() {
+  function fitNodes(selectedIds) {
     cancelInteraction();
+    const targets = selectedIds ? snapshot.nodes.filter(node => selectedIds.has(node.id)) : snapshot.nodes;
     const previous = { ...view };
     const scrollLeft = viewport.scrollLeft; const scrollTop = viewport.scrollTop;
-    const geometryMessage = 'Node geometry cannot be fitted. Correct the graph, then choose Fit graph again.';
-    const extentMessage = 'Graph is too large to fit at 35%. Enlarge the canvas or reduce its extent, then choose Fit graph again.';
+    const retryFit = selectedIds ? 'then choose Fit selection again.' : 'then choose Fit graph again.';
+    const geometryMessage = 'Node geometry cannot be fitted. Correct the graph, ' + retryFit;
+    const extentMessage = selectedIds
+      ? 'Selection is too large to fit at 35%. Select fewer nodes or enlarge the canvas, then choose Fit selection again.'
+      : 'Graph is too large to fit at 35%. Enlarge the canvas or reduce its extent, then choose Fit graph again.';
     function refuse(message) {
       Object.assign(view, previous);
       status.textContent = message;
@@ -360,14 +367,14 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     }
     // Status wrapping changes the usable viewport in narrow mounts. Measure
     // with the final success message in place; refusals replace it synchronously.
-    status.textContent = snapshot.nodes.length ? 'Graph fitted.' : 'Empty canvas reset to 100%.';
+    status.textContent = selectedIds ? 'Selection fitted.' : targets.length ? 'Graph fitted.' : 'Empty canvas reset to 100%.';
     // The supplied viewport has no borders or padding. Preserve fractional CSS
     // dimensions: clientWidth/clientHeight round and can lose the 24px margin
     // or reject a graph that fits exactly at minimum zoom.
     const { width, height } = viewport.getBoundingClientRect();
     if (![width, height].every(finiteNumber)) return refuse(geometryMessage);
     if (!viewport.checkVisibility({ visibilityProperty: true }) || width <= 48 || height <= 48) {
-      return refuse('Show or enlarge the canvas, then choose Fit graph again.');
+      return refuse('Show or enlarge the canvas, ' + retryFit);
     }
     let left = Infinity; let top = Infinity; let right = -Infinity; let bottom = -Infinity;
     let supported = true;
@@ -376,7 +383,7 @@ export function mountCanvas({ container, state, onChange, onRun }) {
       // Measure world sizes without the current camera: dividing transformed
       // rectangles by zoom carries browser rounding into the 35% fit boundary.
       scene.style.transform = 'none';
-      for (const node of snapshot.nodes) {
+      for (const node of targets) {
         const card = nodeElements.get(node.id);
         const { width: w, height: h } = card.getBoundingClientRect();
         // CSS layout clamps extreme coordinates. Do not fit a different rectangle
@@ -398,7 +405,7 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     if (!supported) return refuse(geometryMessage);
     const next = { panX: 0, panY: 0, zoom: 1 };
     let minimumCandidate = false;
-    if (snapshot.nodes.length) {
+    if (targets.length) {
       const zoom = Math.min(2.5, (width - 48) / (right - left), (height - 48) / (bottom - top));
       if (!finiteNumber(zoom)) return refuse(geometryMessage);
       // Fractional origins can round an exact 35% fit just below the limit.
@@ -420,8 +427,8 @@ export function mountCanvas({ container, state, onChange, onRun }) {
     const origin = viewport.getBoundingClientRect();
     let visibleLeft = Infinity; let visibleTop = Infinity;
     let visibleRight = -Infinity; let visibleBottom = -Infinity;
-    for (const card of nodeElements.values()) {
-      const rect = card.getBoundingClientRect();
+    for (const node of targets) {
+      const rect = nodeElements.get(node.id).getBoundingClientRect();
       if (![rect.left, rect.top, rect.right, rect.bottom].every(finiteNumber)) {
         return refuse(geometryMessage);
       }
@@ -435,7 +442,7 @@ export function mountCanvas({ container, state, onChange, onRun }) {
       visibleLeft = Math.min(visibleLeft, rect.left); visibleTop = Math.min(visibleTop, rect.top);
       visibleRight = Math.max(visibleRight, rect.right); visibleBottom = Math.max(visibleBottom, rect.bottom);
     }
-    if (snapshot.nodes.length && (
+    if (targets.length && (
       Math.abs((visibleLeft + visibleRight) / 2 - origin.left - origin.width / 2) > 0.1
       || Math.abs((visibleTop + visibleBottom) / 2 - origin.top - origin.height / 2) > 0.1)) {
       return refuse(geometryMessage);
@@ -630,7 +637,10 @@ export function mountCanvas({ container, state, onChange, onRun }) {
   listen(zoomIn, 'click', () => { cancelInteraction(); view.zoom = Math.min(2.5, view.zoom * 1.1); paint(); });
   listen(zoomOut, 'click', () => { cancelInteraction(); view.zoom = Math.max(0.35, view.zoom / 1.1); paint(); });
   listen(zoomReset, 'click', () => { cancelInteraction(); view.zoom = 1; view.panX = 0; view.panY = 0; paint(); });
-  listen(fit, 'click', fitGraph);
+  listen(fit, 'click', () => fitNodes());
+  listen(fitSelection, 'click', () => {
+    if (selection?.kind === 'node') fitNodes(selection.ids);
+  });
   // Hidden tabs have no port layout yet; refresh once shown, resized, or reflowed.
   const layoutObserver = new document.defaultView.ResizeObserver(() => {
     if (!destroyed) paint();
