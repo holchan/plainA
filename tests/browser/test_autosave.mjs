@@ -23,6 +23,7 @@ const browserErrors = [];
 // replace syscall is failed; validation, locking, staging and fsync stay real.
 async function store(operation, value = {}) {
   const script = `
+from contextlib import closing
 import json, pathlib, sqlite3, sys
 sys.path.insert(0, sys.argv[1])
 import plaina.view_state as module
@@ -40,7 +41,7 @@ if operation == 'init':
     workspace.close()
     result = {}
 elif operation == 'audit':
-    with sqlite3.connect(root / '.plaina' / 'workspace.sqlite3') as connection:
+    with closing(sqlite3.connect(root / '.plaina' / 'workspace.sqlite3')) as connection:
         result = {'dump': list(connection.iterdump()),
                   'executions': connection.execute('SELECT count(*) FROM executions').fetchone()[0]}
 else:
@@ -65,8 +66,9 @@ print(json.dumps(result))
   const request = join(scratch, `store-request-${++requestNumber}.json`);
   await writeFile(request, JSON.stringify(value));
   try {
-    const result = await run(python, ['-I', '-B', '-c', script, target, workspace, operation, request],
+    const result = await run(python, ['-I', '-B', '-W', 'error', '-c', script, target, workspace, operation, request],
       { cwd: scratch, windowsHide: true, timeout: 15_000 });
+    assert.equal(result.stderr, '');
     return JSON.parse(result.stdout);
   } finally {
     await rm(request);
