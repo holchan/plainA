@@ -33,3 +33,9 @@ work with [Files](docs/files.md) and [archives](docs/archives.md), or embed the
 [browser components](docs/view-components.md). See [architecture](docs/architecture.md)
 for ownership and limits. A complete browser canvas with tabs, integrated autosave,
 a concurrent background scheduler and telemetry UI remains to be implemented.
+
+## License
+
+Copyright (C) 2026 Holchan Souza Gomes.
+
+plainA is dual-licensed under **GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)** (see [`LICENSE`](LICENSE)) and a **commercial license** for proprietary or closed-source use/SaaS deployment (see [`COMMERCIAL-LICENSE.md`](COMMERCIAL-LICENSE.md), contact `holchan@ufmg.br`). External contributions require agreeing to [`CLA.md`](CLA.md).

@@ -7,6 +7,9 @@ name = "plaina"
 version = "0.1.0"
 description = "Reusable operations for a node-composed workspace"
 readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [{name = "Holchan Souza Gomes", email = "holchan@ufmg.br"}]
 requires-python = ">=3.13"
 dependencies = []
 
