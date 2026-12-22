@@ -5,6 +5,7 @@ from copy import deepcopy
 from decimal import Decimal
 import hashlib
 import importlib
+import importlib.metadata
 import json
 import math
 from pathlib import Path
@@ -13,9 +14,15 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 from uuid import uuid4
 
 import pytest
+
+from plaina import api, definitions, node_library as library, table_melt as melt
+from plaina.runtime import open_workspace
+from plaina.sources import FileStore
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,9 +45,35 @@ def run_process(args, cwd):
     return result.stdout
 
 
-@pytest.fixture(scope="session", autouse=True)
+def installed_identity():
+    distribution = importlib.metadata.distribution("plaina")
+    receipt = json.loads(distribution.read_text("direct_url.json"))
+    wheel = Path(url2pathname(urlsplit(receipt["url"]).path))
+    artifact = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    assert artifact == receipt["archive_info"]["hashes"]["sha256"]
+    return distribution.locate_file("plaina").resolve(), artifact
+
+
+def child_identity(directory, *flags):
+    probe = run_process([sys.executable, "-B", *flags, "-W", "error", "-c", '''
+import importlib.metadata, json
+from pathlib import Path
+from plaina import table_melt
+from plaina.runtime import open_workspace
+package = importlib.metadata.distribution("plaina").locate_file("plaina").resolve()
+assert Path(table_melt.__file__).resolve() == package / "table_melt.py"
+assert table_melt.melt_records([{"q1": 2}], [], ["q1"]) == [{"id": {}, "column": "q1", "value": 2}]
+with open_workspace("probe") as runtime:
+    print(json.dumps([str(package), runtime.describe()["artifact_sha256"]]))
+'''], directory)
+    package, artifact = json.loads(probe)
+    return Path(package), artifact
+
+
+@pytest.fixture(scope="module", autouse=True)
 def installed_candidate():
-    """Run every behavioral check on the wheel built from these exact sources."""
+    """Exercise the suite's installed wheel and probe a fresh build only in a child."""
+    package, original_artifact = installed_identity()
     scratch_root = Path("C:/tmp") if sys.platform == "win32" else ROOT
     scratch_root.mkdir(exist_ok=True)
     with TemporaryDirectory(prefix="plaina-melt-", dir=scratch_root) as directory:
@@ -57,31 +90,29 @@ def installed_candidate():
         wheel, = wheels.glob("*.whl")
         run_process([sys.executable, "-I", "-m", "pip", "install", "--no-index", "--no-deps",
             "--no-compile", "--target", target, wheel], scratch)
-        # Do not replace modules already imported by a broader installed suite.
-        sys.path.insert(0, str(target))
-        try:
-            global melt, api, library, definitions, open_workspace, FileStore
-            melt = importlib.import_module("plaina.table_melt")
-            api = importlib.import_module("plaina.api")
-            library = importlib.import_module("plaina.node_library")
-            definitions = importlib.import_module("plaina.definitions")
-            open_workspace = importlib.import_module("plaina.runtime").open_workspace
-            FileStore = importlib.import_module("plaina.sources").FileStore
-            modules = [importlib.import_module("plaina." + name) for name in (
-                "table_melt", "api", "serialization", "node_library", "definitions",
-                "runtime", "sources", "workspace", "text")]
-            for module in modules:
-                installed = Path(module.__file__).resolve()
-                assert not installed.is_relative_to(ROOT / "src")
-                assert installed.read_bytes() == (ROOT / "src/plaina" / installed.name).read_bytes()
-            with open_workspace(scratch / "probe") as runtime:
-                artifact = runtime.describe()["artifact_sha256"]
-                assert artifact is not None
-                if Path(melt.__file__).is_relative_to(target):
-                    assert artifact == hashlib.sha256(wheel.read_bytes()).hexdigest()
-            yield {"artifact": artifact, "wheel": wheel, "target": target}
-        finally:
-            sys.path.remove(str(target))
+        modules = [importlib.import_module("plaina." + name) for name in (
+            "table_melt", "api", "serialization", "node_library", "definitions",
+            "runtime", "sources", "workspace", "text")]
+        for module in modules:
+            installed = Path(module.__file__).resolve()
+            assert not installed.is_relative_to(ROOT / "src")
+            assert installed.read_bytes() == (ROOT / "src/plaina" / installed.name).read_bytes()
+            assert installed == package / installed.name
+            assert installed.read_bytes() == (target / "plaina" / installed.name).read_bytes()
+        with open_workspace(scratch / "probe") as runtime:
+            artifact = runtime.describe()["artifact_sha256"]
+            assert artifact is not None
+            assert artifact == original_artifact
+        rebuilt_package, artifact = child_identity(target, "-E", "-s")
+        assert rebuilt_package == (target / "plaina").resolve()
+        assert artifact == hashlib.sha256(wheel.read_bytes()).hexdigest()
+        yield package, original_artifact
+    assert installed_identity() == (package, original_artifact)
+
+
+def test_rebuild_preserves_installed_identity_for_parent_and_child(installed_candidate, tmp_path):
+    assert installed_identity() == installed_candidate
+    assert child_identity(tmp_path) == installed_candidate
 
 
 def tagged(value):
