@@ -72,6 +72,26 @@ length and a restored timestamp do not suppress a real read/hash. Replaying an
 accepted command ID returns its original receipt without new resolution or
 effects; changed arguments under that ID give `command_conflict`.
 
+## Publish chosen Text as a File
+
+Place `plaina.capture_nodes.retain_text_definition(code)`. Wire Text, Encode JSON,
+or the `value` of a saved Text reader selecting `out.text` to `content`. Set or wire
+`relative_path` to a [portable name](files.md) such as `reports/answer.txt`.
+Only explicit `run` writes under `.plaina/files/`, preserving UTF-8 and newlines.
+Edits, preview and reopen do not submit. Replay returns the original receipt.
+
+The writer verifies the placement-owned immutable `file` and initial `capture`
+against their metadata, content digest and `retain-text:<execution object>` receipt.
+In another graph, wire a saved `capture` reader's `value` to retained Text.
+
+Preflight refuses missing File support (`unsupported_operation`) or a blocked
+catalog (`conflict`). For `not_dispatched` with `path_collision`, use a fresh ID and this override:
+`"inputs":{"relative_path":{"kind":"text","value":"reports/answer-2.txt"}}`.
+Publication and execution commit separately. A journaled collision can still publish.
+An unverifiable collision or acknowledgement leaves `interrupted/dispatch_unknown`
+without outputs. Preserve staged bytes and obstructions; reconcile the journal,
+receipt and File before resubmitting. The writer never retries.
+
 ## Refusals and durability
 
 The adapter bounds and detaches complete input and output envelopes using
