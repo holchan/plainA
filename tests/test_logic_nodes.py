@@ -258,13 +258,18 @@ def installed_provenance(runtime):
 
 @pytest.fixture
 def host(tmp_path):
+    """Keep the WAL open between commands, closing every handle before reopen."""
     with open_workspace(tmp_path / "workspace") as runtime:
         assert isinstance(runtime.sources, FileStore)
         installed_provenance(runtime)
-        root = page(runtime)
-        codes = {name: capture_code(runtime, root, name + "_nodes.py", Path(module.__file__).read_bytes())
-                 for name, module in (("logic", logic_nodes), ("math", math_nodes))}
-        yield runtime, root, codes
+        with closing(sqlite3.connect(runtime.workspace.database, autocommit=True)) as observer:
+            with closing(observer.execute("PRAGMA journal_mode")) as cursor:
+                assert cursor.fetchone() == ("wal",)
+            assert not observer.in_transaction
+            root = page(runtime)
+            codes = {name: capture_code(runtime, root, name + "_nodes.py", Path(module.__file__).read_bytes())
+                     for name, module in (("logic", logic_nodes), ("math", math_nodes))}
+            yield runtime, root, codes, observer.close
 
 
 def declare(code, ports, state=None, behavior="pure", effects=None):
@@ -289,7 +294,7 @@ def execute(context, inputs):
 
 
 def decision_graph(host, sink_path):
-    runtime, root, codes = host
+    runtime, root, codes, _ = host
     definitions = {operation: put(runtime, logic_definition(codes["logic"], operation))
                    for operation in ("all", "any", "not")}
     definitions.update({operation: put(runtime, math_definition(codes["math"], operation))
@@ -360,7 +365,7 @@ def delegation_counter(runtime, monkeypatch, counts):
 
 
 def test_installed_decisions_capture_exact_order_revisions_and_reopen(host, tmp_path, monkeypatch):
-    runtime, root, _ = host
+    runtime, root, _, close_observer = host
     sink_path = tmp_path / "sentinel.bin"
     sink_path.write_bytes(b"untouched\x00")
     refs, definitions, codes = decision_graph(host, sink_path)
@@ -421,7 +426,11 @@ def test_installed_decisions_capture_exact_order_revisions_and_reopen(host, tmp_
         assert runtime.inspect(receipts[operation]["refs"]["execution"])["body"] == bodies[operation]
     assert sql_image(runtime) == before and counts == evaluations
     workspace = runtime.workspace.path
+    wal = Path(f"{runtime.workspace.database}-wal")
+    assert wal.is_file()
+    close_observer()
     runtime.close()
+    assert not wal.exists()
     with open_workspace(workspace) as reopened:
         delegation_counter(reopened, monkeypatch, counts)
         before = sql_image(reopened)
@@ -471,7 +480,7 @@ def submission(runtime, node, inputs=None):
     ("all", {}, True), ("any", {}, False), ("not", {"input": tagged(False)}, True),
 ])
 def test_empty_and_single_runtime_decisions(host, operation, settings, expected):
-    runtime, root, codes = host
+    runtime, root, codes, _ = host
     definition = put(runtime, logic_definition(codes["logic"], operation))
     node = edit(runtime, root, [add(operation, definition, settings)])["refs"][operation]
     before = sql_image(runtime)
@@ -485,7 +494,7 @@ def test_empty_and_single_runtime_decisions(host, operation, settings, expected)
 
 @pytest.mark.parametrize("operation,expected", [("all", True), ("any", False)])
 def test_runtime_many_submission_is_not_a_larger_graph_or_an_alternate_abi(host, operation, expected):
-    runtime, root, codes = host
+    runtime, root, codes, _ = host
     definition = put(runtime, logic_definition(codes["logic"], operation))
     node = edit(runtime, root, [add(operation, definition)])["refs"][operation]
     args = submission(runtime, node, {"values": tagged([tagged(True)])})
@@ -516,7 +525,7 @@ def without_receipt_inserts(image):
 ])
 def test_runtime_not_refusals_leave_preview_preimages_and_recover(host, settings, inputs,
         preview_code, submit_code):
-    runtime, root, codes = host
+    runtime, root, codes, _ = host
     definition = put(runtime, logic_definition(codes["logic"], "not"))
     node = edit(runtime, root, [add("not", definition, settings)])["refs"]["not"]
     before = sql_image(runtime)
@@ -553,7 +562,7 @@ def test_runtime_not_refusals_leave_preview_preimages_and_recover(host, settings
 ])
 def test_false_boolean_producer_is_refused_before_acceptance_and_corrected_publicly(host,
         tmp_path, monkeypatch, operation, first, invalid, corrected, expected):
-    runtime, root, codes = host
+    runtime, root, codes, close_observer = host
     boolean = logic_definition(codes["logic"], "not")["ports"][-1]["type"]
     producer_code = capture_code(runtime, root, "boolean-producer.py", PRODUCER)
     producer = put(runtime, declare(producer_code, [port("value", schema=boolean)], state={
@@ -606,6 +615,7 @@ def test_false_boolean_producer_is_refused_before_acceptance_and_corrected_publi
     assert len(rows(runtime, "executions")) == 2 and rows(runtime, "slots") == []
     assert sink_path.read_bytes() == b"sentinel"
     workspace = runtime.workspace.path
+    close_observer()
     runtime.close()
     with open_workspace(workspace) as reopened:
         delegation_counter(reopened, monkeypatch, counts)
@@ -623,7 +633,7 @@ def test_false_boolean_producer_is_refused_before_acceptance_and_corrected_publi
                                                  ("artifact_sha256", "invalid_version")])
 def test_digest_and_installed_artifact_mismatch_refuse_publication_without_partial_definition(host,
         field, expected_code):
-    runtime, _, codes = host
+    runtime, _, codes, _ = host
     body = logic_definition(codes["logic"], "all")
     body["implementation"]["code"][field] = "f" * 64
     before = sql_image(runtime)
@@ -642,7 +652,7 @@ def test_digest_and_installed_artifact_mismatch_refuse_publication_without_parti
 
 
 def test_runtime_edge_limit_stays_distinct_from_helper_operand_limit(host):
-    runtime, root, codes = host
+    runtime, root, codes, _ = host
     leaf = put(runtime, logic_definition(codes["logic"], "all"))
     body = logic_definition(codes["logic"], "all")
     body["ports"] = [body["ports"][0], body["ports"][-1]]
@@ -715,7 +725,7 @@ def test_equality_gate_schema_boundary_preserves_only_booleans_and_strings(recor
 
 
 def test_typed_gate_capability_pin_preserves_existing_consumers(host):
-    runtime, _, _ = host
+    runtime, _, _, _ = host
     previous = "7c1edc98da1fc136bb5cba3ecbe0ab5bdb90d8a375cd3cbafbd79aaf20408d51"
     capabilities = runtime.describe()
     assert capabilities["interface_sha256"] == INTERFACE_SHA256
@@ -730,7 +740,7 @@ def test_typed_gate_capability_pin_preserves_existing_consumers(host):
 
 @pytest.mark.parametrize("typed_gate", [True, False], ids=["boolean-equals", "encoded-string-equals"])
 def test_current_all_to_existing_equality_gate_effects(host, tmp_path, monkeypatch, typed_gate):
-    runtime, root, _ = host
+    runtime, root, _, close_observer = host
     sink_path = tmp_path / "gated-append"
     sink_path.write_bytes(b"")
     _, definitions, _ = decision_graph(host, sink_path)
@@ -804,6 +814,7 @@ def test_current_all_to_existing_equality_gate_effects(host, tmp_path, monkeypat
     assert len(rows(runtime, "executions")) == 4 and rows(runtime, "slots") == slots
     assert sink_path.read_bytes() == b"allowed\n"
     workspace = runtime.workspace.path
+    close_observer()
     runtime.close()
     with open_workspace(workspace) as reopened:
         delegation_counter(reopened, monkeypatch, counts)
