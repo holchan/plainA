@@ -1,5 +1,6 @@
 """Deterministic trigger planning against caller-owned time, hints and state."""
 
+from contextlib import closing
 from fractions import Fraction
 from copy import deepcopy
 import hashlib
@@ -578,7 +579,7 @@ def planner_command(runtime, identity, operation, args):
 def workspace_rows(path):
     # Independent SQLite connections observe all rows, not runtime-reported
     # cursors/counts. Explicit publication/submission is accounted separately.
-    with sqlite3.connect(path / ".plaina" / "workspace.sqlite3") as connection:
+    with closing(sqlite3.connect(path / ".plaina" / "workspace.sqlite3")) as connection:
         tables = connection.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()
         return {name: connection.execute('SELECT * FROM "' + name + '" ORDER BY rowid').fetchall()
                 for (name,) in tables}

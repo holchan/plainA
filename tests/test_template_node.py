@@ -1,5 +1,6 @@
 """Template composition through real source captures, Runtime and persistence."""
 
+from contextlib import closing
 import hashlib
 import importlib
 import json
@@ -30,7 +31,7 @@ def retained_text_code(runtime, root):
 
 
 def execution_count(runtime):
-    with sqlite3.connect(runtime.workspace.database) as db:
+    with closing(sqlite3.connect(runtime.workspace.database)) as db:
         return db.execute("SELECT count(*) FROM objects WHERE kind='execution'").fetchone()[0]
 
 

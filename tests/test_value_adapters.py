@@ -1,5 +1,6 @@
 """Independent checks for explicit generic/typed value adaptation."""
 
+from contextlib import closing
 import copy
 import hashlib
 import importlib
@@ -307,14 +308,14 @@ def publish_source(runtime, root, path, data):
 
 def database_image(runtime):
     """Read every SQLite table and row independently, including receipts/events."""
-    with sqlite3.connect(runtime.workspace.database) as db:
+    with closing(sqlite3.connect(runtime.workspace.database)) as db:
         tables = db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()
         return [(name, db.execute('SELECT * FROM "' + name.replace('"', '""') + '" ORDER BY rowid').fetchall())
                 for (name,) in tables]
 
 
 def occurrences(runtime):
-    with sqlite3.connect(runtime.workspace.database) as db:
+    with closing(sqlite3.connect(runtime.workspace.database)) as db:
         return db.execute("SELECT count(*) FROM objects WHERE kind='execution'").fetchone()[0]
 
 

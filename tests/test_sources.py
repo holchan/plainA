@@ -1,6 +1,6 @@
 """Real bounded filesystem/SQLite boundaries, independent literal byte oracles."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
 import os
@@ -45,7 +45,7 @@ def captured(store, capture, **kwargs):
 
 
 def sql(store, query, parameters=()):
-    with sqlite3.connect(store.database) as db:
+    with closing(sqlite3.connect(store.database)) as db, db:
         return db.execute(query, parameters).fetchall()
 
 
@@ -143,7 +143,7 @@ def test_capture_text_verification_refuses_invalid_authority(store, damage, code
         text = "\ud800"
     else:
         digest = sha256(text.encode("utf-8")).hexdigest()
-        with sqlite3.connect(store.database) as db:
+        with closing(sqlite3.connect(store.database)) as db, db:
             rowid = db.execute("SELECT rowid FROM source_bodies WHERE digest=?", (digest,)).fetchone()[0]
             with db.blobopen("source_bodies", "body", rowid) as body:
                 body.write(b"!")
@@ -163,7 +163,7 @@ def test_capture_text_verification_refuses_invalid_authority(store, damage, code
 def test_capture_text_verification_validates_retained_encoding_and_selection(store, data, selection, code):
     # Model malformed retained storage without dropping immutability triggers.
     digest = sha256(data).hexdigest()
-    with sqlite3.connect(store.database) as db:
+    with closing(sqlite3.connect(store.database)) as db, db:
         db.execute("INSERT INTO source_bodies VALUES (?, ?)", (digest, data))
         db.execute("INSERT INTO source_captures VALUES ('invalid', NULL, ?, ?, NULL, '[]')", (digest, selection))
     before = persistent_bytes(store.root)
@@ -631,7 +631,7 @@ def test_missing_or_corrupt_retained_body_never_falls_back_to_latest(store, tmp_
     path.write_bytes(b"alpha\n")
     file = reference(store, path)
     capture = current(store, file)["value"]["value"]
-    with sqlite3.connect(store.database) as db:
+    with closing(sqlite3.connect(store.database)) as db, db:
         if damage == "missing":
             db.execute("DROP TRIGGER source_bodies_no_delete")
             db.execute("DELETE FROM source_bodies")
@@ -655,7 +655,7 @@ def test_retained_records_and_bodies_are_immutable_in_sql(store):
     for table in ("source_captures", "source_bodies"):
         for statement in (f"DELETE FROM {table}",
                           f"UPDATE {table} SET {'derivation' if table == 'source_captures' else 'body'}=?"):
-            with sqlite3.connect(store.database) as db, pytest.raises(sqlite3.IntegrityError):
+            with closing(sqlite3.connect(store.database)) as db, db, pytest.raises(sqlite3.IntegrityError):
                 db.execute(statement, () if statement.startswith("DELETE") else ("changed",))
     assert sql(store, "SELECT body FROM source_bodies") == [(b"original",)]
 
@@ -818,7 +818,7 @@ def test_earlier_rename_journal_requires_source_when_identity_is_unavailable(sto
     assert result.returncode == 89, result.stderr
     details = json.loads(sql(store, "SELECT details FROM source_pending")[0][0])
     del details["identity"]  # Reconstruct the earlier persisted journal format.
-    with sqlite3.connect(store.database) as db:
+    with closing(sqlite3.connect(store.database)) as db, db:
         db.execute("UPDATE source_pending SET details=?", (json.dumps(details),))
     if point == "published":
         before = persistent_bytes(store.root)
@@ -876,7 +876,7 @@ def test_windows_locked_rename_remains_journaled_until_handle_release(store):
 def test_existing_legacy_store_and_unknown_schema_are_not_rewritten(tmp_path):
     legacy = tmp_path / "legacy/.plainA"
     legacy.mkdir(parents=True)
-    with sqlite3.connect(legacy / "sources.sqlite") as db:
+    with closing(sqlite3.connect(legacy / "sources.sqlite")) as db, db:
         db.execute("CREATE TABLE workspace (body TEXT)")
         db.execute("INSERT INTO workspace VALUES ('original')")
     before = persistent_bytes(tmp_path)
@@ -885,7 +885,7 @@ def test_existing_legacy_store_and_unknown_schema_are_not_rewritten(tmp_path):
     assert exc.value.error["code"] == "invalid_version"
     assert persistent_bytes(tmp_path) == before
     store = FileStore(tmp_path / "unknown", "notes")
-    with sqlite3.connect(store.database) as db:
+    with closing(sqlite3.connect(store.database)) as db, db:
         db.execute("UPDATE source_schema SET version=99")
     before = persistent_bytes(store.root)
     with pytest.raises(SourceError) as exc:
@@ -898,7 +898,7 @@ def test_shared_database_leaves_other_owners_tables_and_version_intact(tmp_path)
     root = tmp_path / "shared"
     storage = root / ".plaina"
     storage.mkdir(parents=True)
-    with sqlite3.connect(storage / "workspace.sqlite3") as db:
+    with closing(sqlite3.connect(storage / "workspace.sqlite3")) as db, db:
         db.execute("PRAGMA user_version=17")
         db.execute("CREATE TABLE instance_state (id TEXT PRIMARY KEY, body TEXT)")
         db.execute("INSERT INTO instance_state VALUES ('owner', 'untouched')")
@@ -916,13 +916,22 @@ def test_shared_database_leaves_other_owners_tables_and_version_intact(tmp_path)
 def test_read_reopen_under_real_reserved_sqlite_writer(store):
     capture = store.retain(b"retained\n")
     before = persistent_bytes(store.root)
-    with sqlite3.connect(store.database) as lock:
-        lock.execute("BEGIN IMMEDIATE")
-        with sqlite3.connect(store.database, timeout=0) as other, pytest.raises(sqlite3.OperationalError, match="locked"):
-            other.execute("BEGIN IMMEDIATE")
-        reopened = FileStore(store.root, "notes")
-        assert captured(reopened, capture)["value"]["value"] == "retained\n"
-        lock.rollback()
+    lock = None
+    try:
+        with sqlite3.connect(store.database) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            with closing(sqlite3.connect(store.database, timeout=0)) as other, other:
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    other.execute("BEGIN IMMEDIATE")
+            reopened = FileStore(store.root, "notes")
+            assert captured(reopened, capture)["value"]["value"] == "retained\n"
+            lock.rollback()
+    finally:
+        if lock is not None:
+            lock.close()
+    for connection in (lock, other):
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")
     assert persistent_bytes(store.root) == before
 
 
