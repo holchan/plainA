@@ -1939,6 +1939,21 @@ def test_completed_forgotten_scan_does_not_block_captured_drain(tmp_path, durabl
     assert calls == ["old", "fresh"] and effect.read_bytes() == b"old\nfresh\n"
 
 
+def _note_report_scheduler_failure(failure, scheduler):
+    """Report lifecycle evidence without rendering arbitrary worker errors."""
+    if failure is None:
+        return
+    error = scheduler.error
+    if error is None:
+        category = "none"
+    elif (type(error) is ValueError and len(error.args) == 1 and type(error.args[0]) is str
+          and error.args[0] == "queued_at is later than now; check the clock domain"):
+        category = "queue_policy_future_timestamp"
+    else:
+        category = "unclassified"
+    failure.add_note(f"report_scheduler: worker_error={category}")
+
+
 def test_persistent_reports_bound_callbacks_queue_and_history(tmp_path, durable_types):
     DurableQueue, Limits, QueueError, _ = durable_types
     entered, release = Event(), Event()
@@ -1987,12 +2002,67 @@ def test_persistent_reports_bound_callbacks_queue_and_history(tmp_path, durable_
             assert raised.value.code == "item_budget"
         finally:
             release.set()
+            _note_report_scheduler_failure(sys.exception(), scheduler)
             scheduler.stop()
         assert maximum == 2
     with DurableQueue(tmp_path / "queue.db") as reopened:
         assert [row["state"] for row in reopened.snapshot().items] == ["completed"] * 6
     assert {path.name: path.read_text(encoding="utf-8") for path in outputs.iterdir()} == {
         f"report-{index}": f"Report {index}\n" for index in range(6)}
+
+
+@pytest.mark.parametrize(("publish_during_read", "expected_error"), [
+    (False, "queue_policy_future_timestamp"),
+    (True, "none"),
+])
+def test_report_failure_note_preserves_timeout_and_future_queued_work(
+        tmp_path, durable_types, publish_during_read, expected_error):
+    DurableQueue, _, _, _ = durable_types
+    release, exited = Event(), Event()
+    calls = []
+
+    class ObservedExit(Scheduler):
+        def _run(self):
+            try:
+                assert release.wait(5)
+                super()._run()
+            finally:
+                exited.set()
+
+        @property
+        def error(self):
+            observed = super().error
+            release.set()
+            assert exited.wait(5)
+            return observed
+
+    path = tmp_path / "queue.db"
+    with DurableQueue(path) as queue:
+        scheduler = ObservedExit(DurableQueueAdapter(queue, clock=lambda: 10),
+                                 calls.append, clock=lambda: 10)
+        scheduler.admit("future-report", {"body": "private-report"}, queued_at=11)
+        scheduler.start()
+        try:
+            if not publish_during_read:
+                release.set()
+                assert exited.wait(5)
+            with pytest.raises(TimeoutError, match="Scheduler item is not terminal") as raised:
+                try:
+                    scheduler.wait("future-report", 0)
+                finally:
+                    _note_report_scheduler_failure(sys.exception(), scheduler)
+            assert raised.value.__notes__ == [f"report_scheduler: worker_error={expected_error}"]
+            assert scheduler.stopping and type(scheduler.error) is ValueError
+        finally:
+            release.set()
+            scheduler.stop()
+
+    with DurableQueue(path) as reopened:
+        snapshot = reopened.snapshot()
+    assert calls == []
+    assert snapshot.revision == 1
+    assert [(row["id"], row["state"], row["attempts"]) for row in snapshot.items] == [
+        ("future-report", "queued", [])]
 
 
 def test_real_prequeued_work_uses_atomic_queue_order_and_store_sequence(tmp_path, durable_types):
