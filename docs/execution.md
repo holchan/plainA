@@ -38,7 +38,7 @@ workers may enter or finish callback code in a different order.
 | `wait_all(job_ids, timeout=None)` | One tuple of retained terminal snapshots for every selected ID, in caller selection order. Validates the whole selection before returning; neither consumes nor forgets results. |
 | `cancel(id)` | `True` only if cancellation wins the atomic race with worker claim. Removes queued work and immediately frees a queue slot. Returns `False` for running or terminal jobs. |
 | `forget(id)` | Remove and return a terminal record, freeing a retained-record slot. Active jobs raise `ValueError`. No records are automatically evicted. |
-| `shutdown(wait=True, cancel_pending=False)` | Reject new submissions, drain accepted work and join all workers. With `cancel_pending=True`, cancel unclaimed work. With `wait=False`, return while running callbacks continue and publish their actual results. A later call can join them. |
+| `shutdown(wait=True, cancel_pending=False, timeout=None)` | Reject new submissions, drain accepted work and join all workers. With `cancel_pending=True`, cancel unclaimed work. A finite timeout bounds joining; `TimeoutError` means workers have not all terminated. With `wait=False`, return without joining; a non-`None` timeout is refused. A later call can join workers. |
 
 Unknown or forgotten IDs raise `KeyError`. A concurrent `forget` can also cause a
 waiter to receive `KeyError`; callers coordinate consumption/removal. A snapshot
@@ -186,12 +186,70 @@ that owner. The executor cannot detect resource sharing hidden inside closures.
 It does not register callbacks as persisted graph definitions or automatically
 turn a returned runtime receipt into a terminal graph outcome.
 
-Use the context manager or call `shutdown` before closing resources callbacks
-use. Context exit drains and joins even when the body raises. Workers are
-non-daemon threads; shutdown cannot force-stop arbitrary Python or undo effects.
+Use the context manager or wait for `shutdown` to join all workers before
+closing resources callbacks use. Context exit drains and joins even when the
+body raises. Workers are non-daemon threads. Shutdown cannot force-stop
+arbitrary Python or undo effects.
 A hung callback can delay joining and process exit. Supply deadlines at the
 actual I/O boundary. Threads provide useful overlap for waiting/I/O; CPU-bound
 Python does not gain a parallelism guarantee.
+
+## Bounded shutdown and recovery
+
+To bound synchronous joining, pass `timeout` in seconds. `None` preserves the
+indefinite default. Successful joining returns `None`. A finite nonnegative
+built-in `int` or `float` supplies one monotonic budget across all workers,
+rather than a new budget per join. Zero polls worker termination. Native joins
+are capped at `threading.TIMEOUT_MAX`, including for huge finite budgets such as
+`1e100` and `10**1000`. Booleans, numeric subclasses, negative values, nonfinite
+floats and other types raise `ValueError` before admission or records change,
+even after termination. A non-`None` timeout with `wait=False` also raises
+`ValueError` before changing state.
+
+A host can poll shutdown while a callback is blocked, inspect its retained
+state and later finish joining without submitting the callback again.
+
+```python
+from threading import Event
+from plaina.execution import JobExecutor
+
+entered, release = Event(), Event()
+
+def compute():
+    entered.set()
+    if not release.wait(10):
+        raise RuntimeError("host did not release the callback")
+    return "original result"
+
+executor = JobExecutor()
+try:
+    job = executor.submit(compute)
+    if not entered.wait(5):
+        raise RuntimeError("callback did not start")
+    try:
+        executor.shutdown(timeout=0, cancel_pending=True)
+    except TimeoutError:
+        assert executor.inspect(job).status == "running"
+        print("Worker still active. Keep its resources open.")
+    release.set()
+    executor.shutdown(timeout=5)
+    assert executor.inspect(job).value == "original result"
+finally:
+    release.set()
+    executor.shutdown()  # The default still waits indefinitely.
+```
+
+A shutdown timeout reports incomplete local worker termination. Admission stays
+closed. Timing out neither interrupts a running callback nor changes its outcome
+to `unknown`. The original value or error remains available when the callback
+settles. `cancel_pending=True` cancels only unclaimed callbacks. Otherwise
+accepted pending work drains normally. Repeated shutdown and inspection neither
+rerun callbacks nor forget results.
+
+Workers can still be cleaning up after publishing terminal records. Keep their
+resources open until a synchronous shutdown succeeds. Each retry gets its own
+join budget. Blocked non-daemon workers can still prevent process exit, and
+joining does not establish completion of an external operation.
 
 Queue acceptance and results are in memory only. They are not durable workspace
 occurrences, archive contents, crash recovery or exactly-once delivery. Process

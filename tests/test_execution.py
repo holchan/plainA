@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
 import gc
 from queue import Full
-from threading import Barrier, Event, Lock, Thread, enumerate as threads, get_ident
+from threading import TIMEOUT_MAX, Barrier, Event, Lock, Thread, enumerate as threads, get_ident
 import weakref
 
 import pytest
@@ -360,6 +360,270 @@ def test_shutdown_stops_admission_and_joins_after_observing_real_results(cancel_
     assert not owned_threads.intersection(thread.ident for thread in threads())
 
 
+@pytest.mark.parametrize("cancel_pending", [False, True])
+def test_shutdown_poll_retains_work_and_later_joins_original_effects(tmp_path, cancel_pending):
+    entered, release = Event(), Event()
+    destination = tmp_path / "effects.txt"
+    payload = object()
+
+    def callback(value):
+        if value == "running":
+            entered.set()
+            assert release.wait(5)
+        with destination.open("ab") as stream:
+            stream.write((value + "\n").encode())
+        return payload
+
+    executor = JobExecutor()
+    try:
+        running = executor.submit(callback, "running")
+        assert entered.wait(5)
+        pending = executor.submit(callback, "pending")
+        original = executor.inspect(running)
+        with pytest.raises(TimeoutError, match="workers have not terminated"):
+            executor.shutdown(timeout=0, cancel_pending=cancel_pending)
+        with pytest.raises(ExecutorClosed):
+            executor.submit(callback, "refused")
+        assert original.status == "running"
+        assert executor.inspect(running) is original
+        assert executor.inspect(pending).status == ("cancelled" if cancel_pending else "queued")
+        assert not destination.exists()
+        release.set()
+        assert executor.shutdown(timeout=5) is None
+        results = executor.jobs()
+        assert results[0].status == "completed"
+        assert results[0].value is payload
+        assert results[0].error is None
+        assert results[1].status == ("cancelled" if cancel_pending else "completed")
+        if not cancel_pending:
+            assert results[1].value is payload
+        for budget in (0, 0.0, None):
+            assert executor.shutdown(timeout=budget) is None
+            assert all(a is b for a, b in zip(executor.jobs(), results, strict=True))
+        assert destination.read_bytes() == (
+            b"running\n" if cancel_pending else b"running\npending\n")
+        assert not any(thread.is_alive() for thread in executor._threads)
+    finally:
+        release.set()
+        executor.shutdown(timeout=5)
+
+
+@pytest.mark.parametrize(("error", "status"), [
+    (ValueError("callback failed"), "failed"),
+    (OutcomeUnknown("reconcile original effect"), "unknown"),
+])
+def test_shutdown_finite_timeout_preserves_original_callback_error(error, status):
+    entered, release = Event(), Event()
+    effects = []
+
+    def callback():
+        entered.set()
+        assert release.wait(5)
+        effects.append("once")
+        raise error
+
+    executor = JobExecutor()
+    try:
+        job = executor.submit(callback)
+        assert entered.wait(5)
+        original = executor.inspect(job)
+        with pytest.raises(TimeoutError, match="workers have not terminated"):
+            executor.shutdown(timeout=0.01)
+        assert executor.inspect(job) is original
+        assert effects == []
+        release.set()
+        assert executor.shutdown(timeout=5) is None
+        result = executor.inspect(job)
+        assert result.status == status
+        assert result.error is error
+        assert executor.shutdown(timeout=0) is None
+        assert executor.wait(job, 0) is result
+        assert effects == ["once"]
+    finally:
+        release.set()
+        executor.shutdown(timeout=5)
+
+
+def test_shutdown_validates_before_closing_or_cancelling_even_after_termination():
+    class EqualToInt(type):
+        def __eq__(cls, other):
+            return other is int
+
+    class IntLookalike(int, metaclass=EqualToInt):
+        pass
+
+    entered, release = Event(), Event()
+    effects = []
+    invalid = (-1, -0.1, True, False, float("nan"), float("inf"), -float("inf"),
+               "0", [], {}, object(), 1j, IntTimeout(1), FloatTimeout(1), IntLookalike(0))
+
+    def callback():
+        entered.set()
+        assert release.wait(5)
+        effects.append("running")
+
+    executor = JobExecutor()
+    try:
+        running = executor.submit(callback)
+        assert entered.wait(5)
+        pending = executor.submit(effects.append, "pending")
+        originals = executor.jobs()
+        for timeout in invalid:
+            with pytest.raises(ValueError, match="timeout"):
+                executor.shutdown(timeout=timeout, cancel_pending=True)
+            assert all(a is b for a, b in zip(executor.jobs(), originals, strict=True))
+        for timeout in (0, 1.0, 10 ** 1000):
+            with pytest.raises(ValueError, match="wait=True"):
+                executor.shutdown(wait=False, timeout=timeout, cancel_pending=True)
+            assert all(a is b for a, b in zip(executor.jobs(), originals, strict=True))
+        subsequent = executor.submit(effects.append, "subsequent")
+        assert effects == []
+        release.set()
+        assert executor.shutdown(timeout=5) is None
+        assert [executor.inspect(job).status for job in (running, pending, subsequent)] == [
+            "completed", "completed", "completed"]
+        originals = executor.jobs()
+        for timeout in invalid:
+            with pytest.raises(ValueError, match="timeout"):
+                executor.shutdown(timeout=timeout)
+        with pytest.raises(ValueError, match="wait=True"):
+            executor.shutdown(wait=False, timeout=0)
+        assert all(a is b for a, b in zip(executor.jobs(), originals, strict=True))
+        assert effects == ["running", "pending", "subsequent"]
+    finally:
+        release.set()
+        executor.shutdown(timeout=5)
+
+
+def test_shutdown_uses_one_budget_across_two_real_worker_joins(monkeypatch):
+    rendezvous, joining = Barrier(3), Event()
+    releases = {}
+    effects = []
+
+    def callback():
+        identity = get_ident()
+        releases[identity] = Event()
+        rendezvous.wait(5)
+        assert releases[identity].wait(5)
+        effects.append(identity)
+        return identity
+
+    def clock():
+        elapsed = 0 if first.is_alive() else 10
+        joining.set()
+        return elapsed
+
+    executor = JobExecutor(concurrency=2)
+    observer = ThreadPoolExecutor(1)
+    try:
+        jobs = [executor.submit(callback) for _ in range(2)]
+        rendezvous.wait(5)
+        first, second = executor._threads
+        with monkeypatch.context() as patch:
+            patch.setattr("plaina.execution.monotonic", clock)
+            future = observer.submit(executor.shutdown, timeout=10)
+            assert joining.wait(5)
+            releases[first.ident].set()
+            # Future.result's TimeoutError has the same type; require the
+            # executor's own message so a stalled observer cannot pass.
+            with pytest.raises(TimeoutError, match="workers have not terminated"):
+                future.result(2)
+        assert not first.is_alive()
+        assert second.is_alive()
+        assert effects == [first.ident]
+        assert sorted(executor.inspect(job).status for job in jobs) == ["completed", "running"]
+        releases[second.ident].set()
+        assert executor.shutdown(timeout=5) is None
+        assert sorted(executor.inspect(job).value for job in jobs) == sorted(releases)
+        assert sorted(effects) == sorted(releases)
+    finally:
+        for release in releases.values():
+            release.set()
+        rendezvous.abort()
+        executor.shutdown(timeout=5)
+        observer.shutdown()
+
+
+@pytest.mark.parametrize("timeout", [1e100, 10 ** 1000], ids=["large-float", "large-int"])
+def test_shutdown_caps_huge_budgets_at_native_join_limit(monkeypatch, timeout):
+    entered, release, joining = Event(), Event(), Event()
+    effects = []
+    payload = object()
+    native_waits = []
+
+    def callback():
+        entered.set()
+        assert release.wait(5)
+        effects.append("once")
+        return payload
+
+    executor = JobExecutor()
+    observer = ThreadPoolExecutor(1)
+    native_join = executor._threads[0].join
+
+    def observe_join(timeout=None):
+        native_waits.append(timeout)
+        joining.set()
+        return native_join(timeout)
+
+    try:
+        job = executor.submit(callback)
+        assert entered.wait(5)
+        with monkeypatch.context() as patch:
+            patch.setattr(executor._threads[0], "join", observe_join)
+            future = observer.submit(executor.shutdown, timeout=timeout)
+            assert joining.wait(5)
+            release.set()
+            assert future.result(5) is None
+        assert native_waits and all(0 < wait <= TIMEOUT_MAX for wait in native_waits)
+        assert not any(thread.is_alive() for thread in executor._threads)
+        result = executor.inspect(job)
+        assert result.status == "completed"
+        assert result.value is payload
+        assert effects == ["once"]
+    finally:
+        release.set()
+        executor.shutdown(timeout=5)
+        observer.shutdown()
+
+
+def test_shutdown_requires_worker_exit_even_with_a_terminal_record():
+    submitted, finalizing, release = Event(), Event(), Event()
+    effects = []
+    payload = object()
+
+    class Callback:
+        def __call__(self):
+            assert submitted.wait(5)
+            effects.append("once")
+            return payload
+
+        def __del__(self):
+            # The record is already published, but the real worker still owns
+            # callback cleanup. A terminal record alone cannot establish exit.
+            finalizing.set()
+            release.wait(5)
+
+    executor = JobExecutor()
+    try:
+        job = executor.submit(Callback())
+        submitted.set()
+        assert finalizing.wait(5)
+        result = executor.inspect(job)
+        assert result.status == "completed"
+        assert result.value is payload
+        with pytest.raises(TimeoutError, match="workers have not terminated"):
+            executor.shutdown(timeout=0)
+        assert executor.inspect(job) is result
+        release.set()
+        assert executor.shutdown(timeout=5) is None
+        assert effects == ["once"]
+    finally:
+        submitted.set()
+        release.set()
+        executor.shutdown(timeout=5)
+
+
 def test_context_exit_drains_work_even_when_body_raises():
     effects = []
     with pytest.raises(LookupError, match="caller"):
@@ -398,8 +662,9 @@ def test_callback_can_use_queue_apis_without_holding_the_queue_lock():
             executor.wait(nested, 0)
         with pytest.raises(RuntimeError, match="wait"):
             executor.wait(job_id)
-        with pytest.raises(RuntimeError, match="join"):
-            executor.shutdown()
+        for timeout in (None, 0, 1):
+            with pytest.raises(RuntimeError, match="join"):
+                executor.shutdown(timeout=timeout)
         executor.shutdown(wait=False)
         return nested
 
