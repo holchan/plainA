@@ -95,6 +95,26 @@ retry or reconcile anything. Native toggling of retained DOM after `destroy()`
 cannot reactivate the disposed mount. Captured summaries do not establish provider
 completion, canonical readback or current runtime state.
 
+## Direct children of one execution
+
+Choose **Show direct children** in the execution row, or Tab to the button and
+press Enter. For example, after running the same report twice, select the first
+run to see its `invoke` and `retain` actions. Open **Execution details** to check
+each command ID, parent edge and iteration. A successful local action does not
+establish that a provider finished its work.
+
+The button requires a captured `ref` with nonempty string `workspace` and
+`object` members. Both must match the child's `parent.execution` literally,
+including case and whitespace. The filter never substitutes a row ID, label or
+target. It follows one level only; select a child's button to inspect that
+child's own actions. The selected Ref stays visible across `setState`, even if
+the parent row drops out of the page. A page with no matching parent references
+does not rule out children elsewhere in history. Navigation fetches no pages.
+
+Focus moves to **Remove parent filter**, which keeps other filters and returns
+focus to the parent action if visible, or to search otherwise. **Clear filters**
+returns to the entire supplied page. Neither action changes the chosen order.
+
 ## Telemetry semantics
 
 Rows show Execution, Status, Local receipt, Dispatch, Elapsed and Usage columns.
@@ -185,8 +205,8 @@ A rejected refresh preserves the prior search results and query. This is local
 snapshot filtering; it adds no host request or runtime filtering.
 
 Search combines with the **Execution status** group selector, **Exact execution
-status** and **Exact dispatch observation** selectors using AND: a row must
-satisfy all four predicates. For example, exact `failed` excludes succeeded and
+status**, **Exact dispatch observation** and the optional parent filter using AND:
+a row must satisfy every active predicate. For example, exact `failed` excludes succeeded and
 interrupted executions even when their labels or captured identities contain
 `failed`. Captured identities do not change either status predicate.
 
@@ -210,7 +230,7 @@ existing verbatim text and fallback behavior, including whitespace-only strings.
 Status, receipt, label and ID text never supplies a dispatch match. Dispatch does
 not change execution status classification or summary counts.
 
-Clear filters resets all three filter selectors and search, restores all rows and
+Clear filters resets all three selectors, search and the parent filter, restores all rows and
 focuses the search field. It retains the independent **Execution order** choice.
 All controls have visible labels and keyboard access.
 The summary counts always cover the full supplied snapshot; **Showing** and the
@@ -242,7 +262,7 @@ filtered-out snapshots and Clear filters, and is never persisted. A refresh
 recomputes ties from its new supplied sequence without sorting caller arrays.
 Rejected replacements preserve the prior rows, filters and order. Reordering
 retains row/disclosure DOM, open details, focus and table scroll where geometry
-permits. Ordering composes with all four filter predicates; summary totals still
+permits. Ordering composes with all filters; summary totals still
 cover the entire snapshot and Showing still counts matching rows. Changing order
 does not query history, infer missing starts or invoke host commands.
 
@@ -258,13 +278,14 @@ Chromium or Edge installed:
 
 ```powershell
 node --test tests/browser/test_dashboard_order.mjs tests/browser/test_dashboard.mjs tests/browser/test_dashboard_search.mjs
+python -B -m pytest tests/test_workflow_dashboard_children.py::test_direct_actions_of_one_report -q -p no:cacheprovider
 ```
 
 Set `PLAINA_BROWSER` to an executable path if it is outside the known platform
 locations. `PLAINA_COMPONENT_ASSETS` optionally names an authoritative asset
 directory containing `dashboard.js` and `dashboard.css`; missing assets fail
 without falling back to checkout files. The suite creates an ephemeral loopback
-static host and an isolated headless browser profile (under `C:/tmp` on Windows),
+static host and an isolated headless browser profile,
 uses real mouse/keyboard events and checks rendering, filtering, missing metrics,
 receipt/dispatch distinctions, clock updates, refresh stability, state ownership,
 captured identity/error search, excluded placeholders and payloads, native
@@ -276,6 +297,12 @@ retained disclosures/focus/scroll and independent mount cleanup with no requests
 Test diagnostics identify Node/Chromium versions, asset paths and served JS/CSS
 SHA-256 hashes.
 Missing prerequisites fail visibly; no browser scenarios are silently skipped.
+The focused Python check runs two reports with deterministic provider bindings,
+reopens the workspace through `WorkspaceServer`, and explicitly supplies one
+`/api/telemetry` page to `mountWorkspace` via `setState`. It checks the visible
+children against `RunHistory.page(parent=...)` and verifies that navigation leaves
+persisted records and fixture calls unchanged. This is not a live provider test or
+automatic telemetry delivery by the workspace shell.
 The standalone browser suite supplies synthetic snapshots. The
 [telemetry checks](telemetry.md#verification) also deliver canonical snapshots
 from persisted succeeded executions and a child-process crash/reopen scenario
