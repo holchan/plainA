@@ -45,6 +45,15 @@ Schemas use the public [runtime](runtime.md) schema vocabulary. Input and output
 port contents are ordinary runtime Observations (`value` plus `sources`), so tagged
 Text, JSON, Ref and Capture values retain their existing meaning and provenance.
 The contract does not dereference files or expand captures into text implicitly.
+When publishing a composition or replacing an operation on a wired node, match
+each connected port's schema exactly unless the receiving port declares `{}`.
+This also applies to exposed composition inputs and outputs. Object member order
+does not matter; array order does. Equal numbers such as `1` and `1.0` match,
+but `true` and `1` (or `false` and `0`) differ even inside nested `const` or
+`enum` values. A mismatch rejects the edit with `invalid_declaration`, leaving
+the graph and provider binding unchanged. Submit a compatible edit with a new
+command ID. Editing does not invoke either provider or change earlier execution
+evidence.
 
 `preview(invocation_id, inputs, preconditions={...})` validates and detaches a
 request. Its exact fields are `provider_id`, `operation_id`, `invocation_id`,

@@ -12,7 +12,7 @@ import sys
 import threading
 from types import ModuleType
 
-from .api import ApiError, check_schema, detached, validate_record, validate_schema
+from .api import ApiError, _equal, check_schema, detached, validate_record, validate_schema
 
 LIMITS = {"iterations": 2, "descendants": 8, "depth": 4,
           "retained_bytes": 1048576, "deadline_ms": 30000}
@@ -115,6 +115,10 @@ def _acyclic(nodes, edges):
         raise ApiError("invalid_declaration", "Implicit cyclic graph is unsupported")
 
 
+def _compatible(source_type, target_type):
+    return not target_type or _equal(source_type, target_type)
+
+
 def validate_graph(body, definitions):
     graph = body["implementation"]
     if len(graph["bindings"]) > 512 or len(graph["actions"]) > 256:
@@ -139,7 +143,7 @@ def validate_graph(body, definitions):
     for binding in graph["bindings"]:
         source = endpoint(binding["source"], "out")
         target = endpoint(binding["target"], "in")
-        if target["type"] and source["type"] != target["type"]:
+        if not _compatible(source["type"], target["type"]):
             raise ApiError("invalid_declaration", "Binding schemas are not conservatively compatible")
         key = (binding["target"]["child"], binding["target"]["port"])
         targets[key].append(binding["order"])
@@ -172,7 +176,7 @@ def validate_graph(body, definitions):
         for entry in entries:
             target = endpoint(entry["source"], port["direction"])
             source_type, target_type = (port["type"], target["type"]) if port["direction"] == "in" else (target["type"], port["type"])
-            if target_type and source_type != target_type:
+            if not _compatible(source_type, target_type):
                 raise ApiError("invalid_declaration", "Exposed schemas are not conservatively compatible")
             gate(entry["gate"])
             if port["direction"] == "in" and (entry["read"] != "current" or entry["gate"] is not None):
