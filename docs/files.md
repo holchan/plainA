@@ -116,6 +116,39 @@ not a false assertion that no physical effect occurred. SQLite errors remain
 visible exceptions with their original cause. No module method returns a public
 Receipt or claims a cursor.
 
+## Register a path before capturing it
+
+Publish `plaina.sources.reference_definition(code)` with Code retained from
+`plaina.sources` and the installed artifact digest. Place the definition and
+wire a Text output to `path`, or supply a tagged Text input when playing `run`.
+Use an absolute native path (strict Unicode, no NUL, at most 4096 characters).
+The input map including provenance and the output map each allow 65,536 UTF-8
+JSON bytes, 16 levels and 16,384 values.
+
+Play registers the locator under the placed node, even if `manifest.json` does
+not exist yet. It does not read the manifest. The saved `value` is tagged JSON
+with payload `{"file": <File Ref>}`. To capture later, use the JSON reader from
+`plaina.saved_outputs.saved_output_definition(code, "json")` with request payload
+`{"execution": <registration execution Ref>, "port": "value"}`. Wire its `value`
+to Capture's `request` and play Capture when the file is ready. The capture now
+retains the bytes even if the original disappears. Within one containing frame,
+wire registration `value` directly to Capture `request` as a `result` and route
+registration success to Capture `run` if both actions should run together.
+
+Preview cannot register a File. A relative path fails as `not_dispatched`;
+correct it and submit a new occurrence. Repeating the identical submit command
+recovers its receipt, not a new registration.
+
+The node checks the receipt against FileStore's operation record and the
+external File's owner and path without reading its contents. Even a rejected
+receipt can follow a committed registration. A lost or inconsistent reply
+leaves the execution `interrupted` with `dispatch_unknown` and no Capture
+request. Before starting new work, check the File catalogue by node owner and
+reconcile `store.reference_result("reference:" + execution["object"],
+owner=node, path=path)` using the original input. This metadata lookup returns
+the registered `{"file": <File Ref>}` or `None` for a missing operation record;
+conflicting or unreadable evidence is not proof that nothing happened.
+
 ## Discover registered Files
 
 Use `store.query()` to find registered Files without remembering their IDs. Filters
