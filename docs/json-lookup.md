@@ -58,7 +58,7 @@ editable Text -> Decode JSON -> Lookup -> Encode JSON
 
 Text uses `text_definition`; Decode JSON and Encode JSON use existing
 `node_library.node_definition` operations `decode_json` and `encode_json`.
-Lookup's required `input`, `path`, `fallback` and output `value` use ordinary
+By default Lookup's required `input`, `path`, `fallback` and output `value` use ordinary
 tagged generic JSON, e.g. `{"kind":"json","value":["options","ready"]}`.
 It declares pure Python `execute_lookup`, `effects=[]`, empty object state,
 empty defaults and a single null `run` action. Declarations and caller Code
@@ -85,6 +85,47 @@ failed occurrence remains readable after reopening. Wrong-tag inputs or any
 missing required input are refused before admission and create no occurrence.
 Do not retry a corrected body under an already accepted command ID.
 
+## Route by the native status of this occurrence
+
+Graph bindings compare port schemas exactly. For an external operation, take the
+whole tagged schema from the published `evidence` port, not just its payload:
+
+```python
+from plaina.json_lookup import lookup_definition
+
+ports = runtime.inspect(provider_definition["ref"])["body"]["ports"]
+evidence_type = next(port["type"] for port in ports if port["id"] == "evidence")
+lookup = lookup_definition(code, input_schema=evidence_type)
+```
+
+`input_schema` must be a supported, closed object schema requiring exactly
+`kind` (constant `json`) and `value`. Lookup validates the entire schema,
+including local `$defs` and references, and copies it unchanged to `input` only.
+`path`, `fallback` and `value` stay generic. The same literal selection, limits
+and distinction between absent and null apply.
+
+Give the composition its own `run` action. Route `$entry.run` to `provider.run`,
+bind `provider.evidence` to `lookup.input` with `read: "result"`, and set the
+tagged JSON settings `path` to `["native", "status"]` and `fallback` to
+`"unreported"`. Add two actions from `provider.$succeeded`:
+
+| Gate on `lookup.value` | Target |
+| --- | --- |
+| equals `"running"` | `pending.run` |
+| equals `"succeeded"` | `complete.run` |
+
+`$succeeded` means the local leaf captured evidence, not that the provider
+finished. A running job keeps its native handle for review. A lost acknowledgement
+leaves `dispatch` and `native.status` at `"unknown"`; neither marker runs.
+Reconcile the original request before considering another dispatch. Missing or
+null status also selects neither marker.
+
+The result binding reads only the provider child of this invocation. Previewing
+Lookup without that frame returns `activation_required`, even after a previous
+run. After reopening, inspect the child execution's `parent` and read its saved
+output rather than previewing or running it again. Reposting the same command ID
+and body returns the saved receipt without another call.
+
 ## Verify an isolated installed candidate
 
 From the assigned checkout, use the configured Python interpreter. The following
@@ -93,20 +134,22 @@ isolated target, never into a shared dependency environment:
 
 ```powershell
 $python = (Resolve-Path .venv/Scripts/python.exe).Path
-$scratch = "C:/tmp/plaina-lookup-$([guid]::NewGuid().ToString('N'))"
+$scratch = Join-Path $env:TEMP "plaina-lookup-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory "$scratch/source" | Out-Null
-Copy-Item pyproject.toml,README.md,MANIFEST.in "$scratch/source"
+Copy-Item pyproject.toml,README.md,MANIFEST.in,LICENSE "$scratch/source"
 Copy-Item src "$scratch/source/src" -Recurse
 & $python -I -m pip wheel --no-index --no-deps --no-build-isolation --wheel-dir "$scratch/wheels" "$scratch/source"
 $wheel = (Get-ChildItem "$scratch/wheels/*.whl").FullName
 & $python -I -m pip install --no-index --no-deps --no-compile --target "$scratch/target" $wheel
 $env:PYTHONPATH = "$scratch/target"
 $env:PYTHONDONTWRITEBYTECODE = "1"
-& $python -m pytest tests/test_json_lookup.py -q --basetemp "$scratch/tests"
+& $python -B -m pytest -q -p no:cacheprovider tests/test_json_lookup.py tests/test_native_status_route.py --basetemp "$scratch/tests"
 ```
 
 Tests require the actual wheel file to remain available. They independently hash
 it, compare wheel and installed module bytes with the candidate source, and
 check Runtime's artifact identity. They exercise the literal results, combined
 limits, real source captures, retained graph workflow, recovery and refusals
-described above. A source-only import cannot satisfy this check.
+described above. The routing tests use loopback HTTP for preview and readback,
+closing the server before opening Runtime with a deterministic provider binding.
+They make no live provider calls. A source-only import cannot satisfy this check.
