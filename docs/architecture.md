@@ -22,6 +22,10 @@ Consumers use public `plaina` modules and the `plaina.local/1` runtime interface
 No private external subsystem or machine-local source path is a package contract.
 See [development](development.md) for installation and checks.
 
+The [loopback host](host.md) returns HTTP 204 (no icon) for GET and HEAD
+requests targeting exactly `/favicon.ico`. The usual host, origin, path and
+query checks apply. Unknown assets, including `//favicon.ico`, return 404.
+
 ## Current capabilities and ownership
 
 - [Workspace and runtime](runtime.md): the foreground host owns persisted

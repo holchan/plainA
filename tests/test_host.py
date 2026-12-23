@@ -261,6 +261,32 @@ def test_packaged_assets_are_exact_bytes_and_head_has_no_body(server):
         assert int(headers["Content-Length"]) == len(expected)
 
 
+def test_favicon_has_no_content_and_preserves_request_boundaries(server):
+    before = durable_rows(server.runtime.workspace.database)
+    for method in ("GET", "HEAD"):
+        status, headers, data = request(server, method, "/favicon.ico")
+        assert status == 204 and data == b""
+        assert "Content-Type" not in headers
+        assert "Content-Length" not in headers
+        assert "Transfer-Encoding" not in headers
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        assert headers["Cache-Control"] == "no-store"
+    assert api(server, path="/favicon.ico?icon=other", expected=400)["error"]["code"] == "invalid_query"
+    for headers, error in [
+        ({"Host": "remote.example"}, "forbidden_host"),
+        ({"Origin": "https://remote.example"}, "forbidden_origin"),
+        ({"Sec-Fetch-Site": "cross-site"}, "forbidden_origin"),
+    ]:
+        status, _, data = request(server, path="/favicon.ico", headers=headers)
+        assert status == 403 and json.loads(data)["error"]["code"] == error
+    assert api(server, path="/favicon.ico#fragment", expected=400)["error"]["code"] == "invalid_path"
+    for path in ("/favicon.png", "/favicon.ico/", "/%66avicon.ico", "/unknown.ico",
+                 "//favicon.ico", "/favicon.ico?", "/favicon.ico#"):
+        assert api(server, path=path, expected=404)["error"]["code"] == "not_found"
+    assert api(server, "POST", "/favicon.ico", {}, expected=404)["error"]["code"] == "not_found"
+    assert durable_rows(server.runtime.workspace.database) == before
+
+
 def test_asset_allowlist_and_missing_entrypoint_use_explicit_resource_boundary(server, tmp_path, monkeypatch):
     # The browser shell is a separate implementation. Inject only its package
     # resource boundary here; runtime, sockets and SQLite remain real.
