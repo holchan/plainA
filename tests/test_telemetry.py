@@ -361,11 +361,15 @@ def execute(context, inputs):
             "target": {"node": output, "port": "run"},
             "expected_definition": runtime.inspect(output)["body"]["definition"]["revision"],
             "inputs": {}, "parent": None}}
-    result = subprocess.run([sys.executable, "-c", '''
+    result = subprocess.run([sys.executable, "-B", "-W", "error", "-c", '''
 import json, sys
 from plaina.runtime import open_workspace
-with open_workspace(sys.argv[1]) as runtime: runtime.invoke(json.loads(sys.argv[2]))
-''', str(tmp_path), json.dumps(request)], capture_output=True, text=True, timeout=20,
+workspace, request = json.load(sys.stdin)
+with open_workspace(workspace) as runtime:
+    receipt = runtime.invoke(request)
+    print(json.dumps({"disposition": receipt["disposition"],
+                      "error_code": (receipt["error"] or {}).get("code")}), file=sys.stderr)
+'''], input=json.dumps([str(tmp_path), request]), capture_output=True, text=True, timeout=20,
         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
     assert result.returncode == 23, result.stderr
     effect_file = tmp_path / "effects.txt"
