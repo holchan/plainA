@@ -39,6 +39,10 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _operation_fingerprint(operation, args):
+    return sha256(_json({"op": operation, "args": args}).encode("utf-8")).hexdigest()
+
+
 def _text(value, *, nonempty=False):
     if type(value) is not str or (nonempty and not value):
         raise SourceError("invalid_command", "Expected a UTF-8 string")
@@ -132,6 +136,85 @@ def validate_owned_relative_path(value: str) -> str:
                 }):
             raise SourceError("invalid_command", "Use a portable relative owned path")
     return "/".join(parts)
+
+
+def _reference_path_type():
+    return {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
+            "properties": {"kind": {"const": "text"}, "value": {"type": "string"}}}
+
+
+def reference_definition(code):
+    """Declare an explicit File registration with a Capture-ready result."""
+    from plaina.api import detached, validate_record
+
+    code = detached(code)
+    validate_record("Code", code, "invalid_declaration")
+    code["entrypoint"] = "execute_reference"
+    return {"ports": [
+        {"id": "path", "direction": "in", "mode": "value", "cardinality": "one",
+         "type": _reference_path_type()},
+        {"id": "run", "direction": "in", "mode": "action", "cardinality": "one", "type": {"type": "null"}},
+        {"id": "value", "direction": "out", "mode": "value", "cardinality": "one",
+         "type": {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
+                  "properties": {"kind": {"const": "json"}, "value": {}}}}],
+        "defaults": {}, "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
+        "execution": {"behavior": "explicit", "effects": ["local_commit"]},
+        "implementation": {"kind": "python", "code": code}}
+
+
+def _reference_copy(value, invalid):
+    from plaina.api import ApiError
+    from plaina.serialization import Limits, SerializationError, decode_json, encode_json
+
+    limits = Limits(max_bytes=65536, max_depth=16, max_values=16384)
+    try:
+        return decode_json(encode_json(value, limits=limits), limits=limits)
+    except SerializationError as error:
+        if error.code in ("byte_limit", "depth_limit", "value_limit"):
+            invalid = "size_limit"
+        elif error.code in ("invalid_unicode", "invalid_utf8"):
+            invalid = "invalid_utf8"
+        raise ApiError(invalid, "Invalid File reference envelope") from None
+
+
+def execute_reference(context, inputs):
+    """Register a locator, never its contents. Runtime owns both receipts."""
+    from plaina.api import ApiError, DispatchRefused, validate_record, validate_schema
+
+    refused = True
+    try:
+        inputs = _reference_copy(inputs, "invalid_selection")
+        if type(inputs) is not dict or set(inputs) != {"path"}:
+            raise ApiError("invalid_selection", "Expected one path input")
+        observation = inputs["path"]
+        validate_record("Observation", observation, "invalid_selection")
+        validate_schema(_reference_path_type(), observation["value"], "invalid_selection")
+        path = observation["value"]["value"]
+        if len(path) > 4096:
+            raise ApiError("size_limit", "File path exceeds 4096 characters")
+        if "\x00" in path or not Path(path).is_absolute():
+            raise ApiError("invalid_selection", "Expected an absolute File path without NUL")
+        command_id = "reference:" + context.execution["object"]
+        refused = False
+        receipt = context.runtime.invoke({"id": command_id, "op": "file.reference",
+                                          "args": {"owner": context.instance, "path": path}})
+        receipt = _reference_copy(receipt, "invalid_result")
+        validate_record("Receipt", receipt, "invalid_result")
+        if receipt["command_id"] != command_id:
+            raise ApiError("invalid_result", "Unmatched File reference receipt")
+        registered = context.runtime.sources.reference_result(command_id, owner=context.instance, path=path)
+        if receipt["disposition"] == "rejected":
+            code = receipt["error"]["code"]
+            refused = registered is None and code in ("invalid_command", "unsupported_operation")
+            raise ApiError(code, "File registration rejected")
+        refs = receipt["refs"]
+        if set(refs) != {"file"} or refs != registered:
+            raise ApiError("invalid_result", "File receipt differs from the registration")
+        return _reference_copy({"value": {"kind": "json", "value": refs}}, "invalid_result")
+    except ApiError as error:
+        if refused:
+            raise DispatchRefused(error.error["code"], str(error)) from None
+        raise ApiError("dispatch_unknown", "Inspect the File registration before retrying") from None
 
 
 def _catalog_request_type():
@@ -603,7 +686,23 @@ class FileStore:
             return None
         if row[0] != fingerprint:
             raise SourceError("command_conflict", "File operation id has different arguments")
-        return json.loads(row[1])
+        refs = json.loads(row[1])
+        if type(refs) is not dict:
+            raise SourceError("integrity_error", "Invalid stored File operation result")
+        return refs
+
+    def reference_result(self, operation_id, *, owner, path):
+        """Read verified registration metadata, or None only for an absent operation."""
+        fingerprint = _operation_fingerprint("file.reference", {"owner": owner, "path": path})
+        with self._transaction() as db:
+            refs = self._result(db, operation_id, fingerprint)
+            if refs is None:
+                return None
+            _fields(refs, {"file"})
+            row = self._file(db, self._identity(refs["file"]))
+            if row["owned"] or json.loads(row["owner"]) != owner or row["path"] != os.path.abspath(path):
+                raise SourceError("integrity_error", "Stored File differs from the registration request")
+            return refs
 
     def _finish(self, db, operation_id, fingerprint, refs):
         db.execute("INSERT INTO source_results VALUES (?, ?, ?)", (operation_id, fingerprint, _json(refs)))
@@ -648,7 +747,7 @@ class FileStore:
             _text(args["expected_revision"], nonempty=True)
             if "/" in validate_owned_relative_path(args["name"]):
                 raise SourceError("invalid_command", "Rename accepts one file name")
-        fingerprint = sha256(_json({"op": operation, "args": args}).encode("utf-8")).hexdigest()
+        fingerprint = _operation_fingerprint(operation, args)
         self.recover()
         with self._transaction() as db:
             result = self._result(db, operation_id, fingerprint)
