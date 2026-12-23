@@ -16,6 +16,7 @@ from .api import (ApiError, DispatchRefused, INTERFACE_ID, INTERFACE_SHA256, MAX
                   detached, encode, plain, validate_record, validate_schema)
 from .definitions import (LIMITS, MAX_NODES, children, load_leaf, ports,
                           validate_definition)
+from .run_history import RunHistory
 from .workspace import Workspace, digest, identity
 
 _LOCAL_OPS = ("definition.put", "composition.create", "graph.edit", "state.compare_set",
@@ -153,6 +154,13 @@ class Runtime:
             request = detached(request)
             validate_record("ReadRequest", request)
             kind = request["kind"]
+            if kind == "command_receipt":
+                if request["workspace"] != self.workspace.id:
+                    raise ApiError("missing_reference", "Command belongs to another workspace")
+                command_id = request["command_id"]
+                receipt = RunHistory(self.workspace).receipt(command_id)
+                value = {"workspace": self.workspace.id, "command_id": command_id, "receipt": receipt}
+                return {"value": {"kind": "json", "value": value}, "sources": []}
             if kind in ("file_current", "capture"):
                 if kind == "file_current" and _BEHAVIOR.get() == "pure":
                     raise ApiError("invalid_declaration", "Pure code cannot read a live File")

@@ -8,8 +8,8 @@ The runtime provides the `plaina.local/1` interface.
 `describe()` reports available operations, limits and disabled capabilities.
 `require_capabilities(runtime, interface_sha256, operations)` rejects a mismatched
 interface checksum or unavailable required operation before author code runs.
-The settings extension reports a new interface checksum while continuing
-to accept both previous contract pins for existing operations. Persisted
+The command receipt read changes the interface checksum. The new runtime
+accepts previously supported pins for existing operations. Persisted
 declarations need no migration. To require specific
 edit commands, use `require_capabilities(runtime, INTERFACE_SHA256, ["graph.edit"],
 graph_edits=["settings", "disconnect", "unroute"])`, importing `INTERFACE_SHA256` from
@@ -57,7 +57,7 @@ acceptance, not terminal execution or remote acknowledgement.
 | --- | --- |
 | `inspect(ref)` | Detached object, immutable definition/closure, File/capture or execution snapshot and committed change cursor. |
 | `evaluate(port, frame=None)` | Current pure/read values, with transitive declaration checks before leaf code. An explicit dependency always needs activation, even after a prior success. |
-| `read(request)` | Current declared state, current File, retained capture or saved execution output. Saved output never recomputes a producer. |
+| `read(request)` | Current declared state, current File, retained capture, saved execution output or local command receipt. Saved output never recomputes a producer. |
 | `invoke(command)` | Definition publication, composition creation, graph edits, one-cell state CAS, rename, explicit submit and available File commands. |
 | `changes(cursor=None, limit=100)` | At most 1,000 hints per call; invalid/foreign/future cursors request reset and reinspection. Hints are not a trigger or durable delivery promise. |
 
@@ -70,6 +70,43 @@ leaf as one Observation: a tagged JSON list of the ordered tagged Values, with
 their combined sources. `Port.type` validates each element. Explicit submission
 of a `many` input is currently unsupported; use graph bindings. Many output
 ports are refused at declaration time.
+
+### Recover a lost command acknowledgement
+
+Keep the workspace ID and exact command ID before submitting. If the reply is
+lost, reopen the same workspace and pass this request to `runtime.read` or
+`POST /api/read` instead of posting the command again:
+
+```json
+{"kind":"command_receipt","workspace":"workspace-example","command_id":"report-pending-1"}
+```
+
+Replace `workspace-example` with the original workspace ID. Both IDs must be
+nonempty strings; whitespace is significant. Extra or malformed fields return
+`invalid_command` (400), and a different workspace returns `missing_reference`
+(404). Require this version's `INTERFACE_SHA256` with `require_capabilities`
+when relying on the new read; earlier hosts do not support it.
+
+The JSON observation has empty `sources`. Its `value.value` contains `workspace`,
+`command_id` and `receipt`. A stored receipt reports `command_id`, `disposition`
+(`accepted` or `rejected`), `refs`, the original `cursor` and `error_code`, not
+the inputs, provider handle or error message. A `null` receipt means no decision
+is recorded yet, not rejection or permission to retry. Reconcile uncertain effects
+before attempting further work.
+
+For an accepted external node submission, use the returned execution Ref to
+read the saved evidence separately:
+
+```python
+receipt = result["value"]["value"]["receipt"]
+if receipt and receipt["disposition"] == "accepted" and "execution" in receipt["refs"]:
+    evidence = runtime.read({"kind": "execution_output",
+                             "execution": receipt["refs"]["execution"], "port": "evidence"})
+```
+
+Local acceptance does not prove execution success. Even a saved native status
+of `accepted` with a job handle is not proof of remote completion. Neither
+read invokes the provider, checks live status or schedules a retry.
 
 ### Correct persisted connections
 
