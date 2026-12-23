@@ -212,7 +212,15 @@ class ExternalOperation:
                     result["error"] = error.error
                 else:
                     result.update(dispatch="observed", native=native)
-        return _bounded(result, "invalid_result", _RECORD_LIMITS)
+        try:
+            self._observation(result)
+        except ApiError as error:
+            if result["dispatch"] != "observed" or error.error["code"] != "size_limit":
+                raise
+            result.update(dispatch="unknown", error=error.error,
+                          native=self._unknown(request, result["native"]["handle"]))
+            self._observation(result)
+        return result
 
     def invoke(self, request: dict) -> dict:
         """Deliberately dispatch once. The provider checks native preconditions."""
@@ -240,7 +248,9 @@ class ExternalOperation:
         A node successfully returning this value establishes local evidence
         capture, not provider completion. Consumers must inspect native.status.
         """
-        result = self._result(result)
+        return self._observation(self._result(result))
+
+    def _observation(self, result):
         observations = list(result["request"]["inputs"].values())
         observations.extend((result["native"]["outputs"] or {}).values())
         sources = []
