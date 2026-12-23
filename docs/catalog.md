@@ -26,7 +26,8 @@ is a separate runtime operation with its documented recovery behavior.
 ## Query results
 
 `query(text="", *, implementation_kind=None, behavior=None, effect=None,
-port_id=None, direction=None, mode=None, cardinality=None, port_type=None, offset=0, limit=100)` returns:
+port_id=None, direction=None, mode=None, cardinality=None, port_type=None,
+required_ports=<omitted>, offset=0, limit=100)` returns:
 
 | Field | Meaning |
 | --- | --- |
@@ -88,7 +89,7 @@ sanitized `invalid_selection` before workspace access. The existing codec byte
 limit applies to direct IDs (`size_limit`); node requests also have the complete
 request limit described below.
 
-Port filters must all match the **same port**. Inside the open-workspace block:
+The single-port filters must all match the **same port**. Inside the open-workspace block:
 
 ```python
 matches = catalog.query(direction="in", mode="value",
@@ -119,6 +120,44 @@ one snapshot across intervening edits; compare cursors and restart pagination
 if needed. Queries scan all definition metadata to compute an exact total,
 retaining at most `limit` projections plus one decoded definition. There is no
 full-text index or large-catalog latency guarantee.
+
+## Finding a replacement for connected ports
+
+Use `required_ports` to find definitions that preserve several wires together.
+For example, given the placed operation's `definition` (a DefinitionRef), copy
+the exact action, manifest input and report output declarations:
+
+```python
+ports = {port["id"]: port for port in catalog.inspect(definition)["body"]["ports"]}
+required = [ports[name] for name in ("run", "in.manifest", "out.report")]
+filters = {"required_ports": required, "behavior": "explicit", "limit": 20}
+page = catalog.query(**filters)
+request = {"kind": "json", "value": filters}
+```
+
+Supply a list of 1 to 32 complete `Port` objects, each with exactly `id`,
+`direction`, `mode`, `cardinality` and `type`. Omit the field for no restriction.
+Null, an empty list, more than 32 ports, repeated IDs (even with different
+shapes) and malformed ports fail with `invalid_selection`. Unsupported type
+schemas fail with `unsupported_schema`. Correct the request and evaluate again.
+
+All shapes must occur on **one definition**, in any order. Extra ports are
+allowed. Types follow the exact `port_type` rules: `{"const":true}` does not
+match `{"const":1}`. Single-port filters still apply together to one port,
+which need not be in the list. All filters apply before counting and paging.
+The current operation may itself match. Compare exact refs and revisions,
+not labels. A match does not prove applicability, authority or provider success.
+
+To keep a shortlist, explicitly submit the query node's `run` action. Save its
+execution ref and read `{"kind":"execution_output","execution":ref,"port":"value"}`
+with `runtime.read` after reopening. A fresh evaluation may include new provider
+revisions; it does not change this observation. Inspect the chosen entry's
+`definition`, then use it in an `adopt` edit on the owning composition with
+its current graph revision. On conflict, reread the graph and check the wires
+again. Only a deliberate new invocation uses the replacement. Read prior
+execution evidence rather than replaying a report to recover it. For an
+unknown dispatch, reconcile the original handle before submitting more work.
+See the [external workflow](external-workflow.md) for provider bindings.
 
 ## Inspecting exact declarations and failures
 
@@ -164,21 +203,21 @@ For example, the request Value is:
 The retained entrypoint receives an Observation, so its Python ABI input is
 `{"request":{"value":<that Value>,"sources":[]}}`. Its output is
 `{"value":{"kind":"json","value":{"entries":[...],"total":3,"offset":0,"cursor":"..."}}}`.
-Only the eleven documented query parameter names are admitted. An explicit
+Only the documented query parameter names are admitted. An explicit
 `{"kind":"json","value":{}}` uses the direct API defaults. Null option values
-have the same meaning as `None` in the Python API; `text`, `offset` and `limit`
-still require their documented types. The complete tagged request is detached
+have the same meaning as `None` in the Python API. If present, `text`, `offset`,
+`limit` and `required_ports` cannot be null. The complete tagged request is detached
 and limited to 65,536 canonical UTF-8 JSON bytes before accessing the workspace.
 The runtime's JSON depth and cumulative output byte budgets also apply.
 
-`port_id` and `cardinality` are additive request fields in newly published declarations.
+`port_id`, `cardinality` and `required_ports` are additive fields in new declarations.
 Previously persisted query declarations remain unchanged: they retain their
 original request schema and source capture. Publish a new declaration to admit
 the selectors, or explicitly adopt it on an existing instance through `graph.edit`;
 adoption preserves instance identity. An older declaration refuses fields absent
 from its retained schema until adoption. No automatic migration is performed.
-Empty requests and omitted or JSON `null` selectors preserve the existing defaults.
-The same live pagination rules below apply to filtered queries; neither selector pins a
+Empty requests and omitted selectors preserve the existing defaults.
+The same live pagination rules below apply to filtered queries; no selector pins a
 snapshot or establishes connection compatibility, implementation verification or
 delivery approval.
 
@@ -264,7 +303,7 @@ From the checkout with the installed wheel on `PYTHONPATH` (see
 [development](development.md) for isolated target installation):
 
 ```powershell
-python -B -m pytest tests/test_catalog.py tests/test_definitions.py -q -p no:cacheprovider
+python -B -m pytest tests/test_catalog.py tests/test_catalog_workflow_ports.py tests/test_definitions.py -q -p no:cacheprovider
 ```
 
 The catalog tests admit real source captures and definitions through runtime
@@ -275,6 +314,10 @@ pagination, distinct identities, detached results and visible reference errors.
 Ordinary graph tests retain the installed catalogue module, connect its output to
 JSON selection, preserve explicit results across publication/reopen/replay, and
 verify request refusal and recovery against the real FileStore and Runtime.
+The report test reopens a workspace on loopback, checks one HTTP evaluation
+against the stored definitions, captures the shortlist, adopts a new revision
+and verifies both reports after reopening. It uses deterministic provider
+fixtures, not a live service.
 Filter matrices revise the request on one wired query/consumer pair instead of
 accumulating placements. Common source publications are copied only after closing
 their workspace; every test opens independent files and a fresh runtime, checks

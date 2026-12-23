@@ -5,8 +5,33 @@ from plaina.api import (ApiError, check_schema, decode, detached, encode, plain,
 
 
 MAX_REQUEST_BYTES = 65536
+_OMITTED = object()
 _QUERY_FIELDS = frozenset(("text", "implementation_kind", "behavior", "effect",
-                           "port_id", "direction", "mode", "cardinality", "port_type", "offset", "limit"))
+                           "port_id", "direction", "mode", "cardinality", "port_type",
+                           "required_ports", "offset", "limit"))
+
+
+def _required_port_shapes(required_ports):
+    if required_ports is _OMITTED:
+        return set()
+    if type(required_ports) is not list or not 1 <= len(required_ports) <= 32:
+        raise ApiError("invalid_selection", "Required ports must be a list of 1..32 ports")
+    try:
+        required_ports = detached(required_ports)
+    except ApiError as error:
+        if error.error["code"] not in ("invalid_command", "invalid_utf8"):
+            raise
+        raise ApiError("invalid_selection", "Required ports must be valid JSON") from None
+    shapes = set()
+    ids = set()
+    for port in required_ports:
+        validate_record("Port", port, "invalid_selection")
+        if port["id"] in ids:
+            raise ApiError("invalid_selection", "Required port IDs must be distinct")
+        ids.add(port["id"])
+        check_schema(port["type"])
+        shapes.add(encode(port))
+    return shapes
 
 
 def _validate_port_id(port_id):
@@ -24,7 +49,7 @@ def _validate_port_id(port_id):
 
 def _query_parameters(text="", *, implementation_kind=None, behavior=None, effect=None,
                       port_id=None, direction=None, mode=None, cardinality=None, port_type=None,
-                      offset=0, limit=100):
+                      required_ports=_OMITTED, offset=0, limit=100):
     _validate_port_id(port_id)
     if type(text) is not str:
         raise ApiError("invalid_selection", "Search text must be a string")
@@ -47,7 +72,8 @@ def _query_parameters(text="", *, implementation_kind=None, behavior=None, effec
         if type(port_type) is not dict:
             raise ApiError("invalid_selection", "Port type must be a schema object or None")
         check_schema(port_type)
-    return text.casefold(), None if port_type is None else encode(port_type)
+    return (text.casefold(), None if port_type is None else encode(port_type),
+            _required_port_shapes(required_ports))
 
 
 def _entry(ref, revision, body):
@@ -86,16 +112,16 @@ class DefinitionCatalog:
 
     def query(self, text="", *, implementation_kind=None, behavior=None, effect=None,
               port_id=None, direction=None, mode=None, cardinality=None, port_type=None,
-              offset=0, limit=100):
+              required_ports=_OMITTED, offset=0, limit=100):
         """Search declaration metadata, combining supplied filters with AND.
 
-        Port filters must match the same port. Schema equality is a declaration
-        filter, not a claim of connectability or execution availability.
+        Single-port filters must match one port. Every required port must also
+        occur on that definition. Matches do not prove connectability or availability.
         """
-        needle, encoded_type = _query_parameters(
+        needle, encoded_type, required = _query_parameters(
             text, implementation_kind=implementation_kind, behavior=behavior, effect=effect,
             port_id=port_id, direction=direction, mode=mode, cardinality=cardinality, port_type=port_type,
-            offset=offset, limit=limit)
+            required_ports=required_ports, offset=offset, limit=limit)
         entries = []
         total = 0
         with self.workspace.read() as connection:
@@ -117,6 +143,8 @@ class DefinitionCatalog:
                                and (encoded_type is None or encode(port["type"]) == encoded_type)
                                for port in entry["ports"]):
                         continue
+                if required and not required.issubset(encode(port) for port in entry["ports"]):
+                    continue
                 terms = [entry["label"], row["id"], row["revision"], entry["implementation_kind"],
                          execution["behavior"], *execution["effects"],
                          *(port["id"] for port in entry["ports"])]
