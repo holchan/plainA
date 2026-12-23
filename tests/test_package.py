@@ -39,13 +39,13 @@ def check_inventory(actual, intended, generated):
     assert all(PRIVATE_SENTINEL not in content for content in actual.values())
 
 
-def check_wheel(wheel, runtime):
+def check_wheel(wheel, intended):
     with zipfile.ZipFile(wheel) as archive:
         actual = {name: archive.read(name) for name in archive.namelist()}
     metadata = {f"plaina-0.1.0.dist-info/{name}"
                 for name in ("METADATA", "WHEEL", "top_level.txt", "RECORD")}
     assert metadata <= actual.keys()
-    check_inventory(actual, runtime, metadata)
+    check_inventory(actual, intended, metadata)
 
 
 def run(*command, cwd):
@@ -89,11 +89,12 @@ def installed_package(tmp_path_factory):
     ))
     runtime = {name.removeprefix("src/"): content for name, content in runtime_source.items()}
     intended = runtime_source | file_bytes(source, (
-        "README.md", "MANIFEST.in", "pyproject.toml", "examples/*.py", "docs/*.md",
+        "LICENSE", "README.md", "MANIFEST.in", "pyproject.toml", "examples/*.py", "docs/*.md",
         "tests/**/*.py", "tests/**/*.mjs",
     ))
-    assert {"src/plaina/text.py", "examples/text.py", "docs/development.md",
+    assert {"LICENSE", "src/plaina/text.py", "examples/text.py", "docs/development.md",
             "tests/test_package.py", "tests/test_text.py"} <= intended.keys()
+    wheel_inputs = runtime | {"plaina-0.1.0.dist-info/licenses/LICENSE": intended["LICENSE"]}
 
     # Plant excluded inputs after selecting the public inputs. Include private
     # files beside runtime assets to exercise direct wheels as well as sdists.
@@ -139,14 +140,14 @@ def installed_package(tmp_path_factory):
     )
     artifacts = list(wheels.glob("*.whl"))
     assert len(artifacts) == 1
-    check_wheel(artifacts[0], runtime)
+    check_wheel(artifacts[0], wheel_inputs)
     direct = scratch / "direct-wheels"
     run(
         sys.executable, "-I", "-m", "pip", "wheel", "--no-index", "--no-deps",
         "--no-build-isolation", "--wheel-dir", str(direct), str(source), cwd=scratch,
     )
     direct_wheel, = direct.glob("*.whl")
-    check_wheel(direct_wheel, runtime)
+    check_wheel(direct_wheel, wheel_inputs)
     environment = scratch / "env"
     run(sys.executable, "-I", "-m", "venv", str(environment), cwd=scratch)
     python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
@@ -197,6 +198,20 @@ print(json.dumps({
         "result": "Review:\nα| 東京\r\n",
     }
     assert run(str(python), "-I", "-m", "pip", "check", cwd=scratch).strip() == "No broken requirements found."
+
+
+def test_installed_license_matches_declared_source(installed_package):
+    python, scratch, _, _ = installed_package
+    output = run(str(python), "-I", "-W", "error", "-c", """
+from hashlib import sha256
+from importlib.metadata import distribution
+
+package = distribution('plaina')
+assert package.metadata.get_all('License-File') == ['LICENSE']
+license_file, = [path for path in package.files if path.name == 'LICENSE']
+print(sha256(license_file.read_binary()).hexdigest())
+""", cwd=scratch)
+    assert output.strip() == sha256((ROOT / "LICENSE").read_bytes()).hexdigest()
 
 
 def test_installed_graph_preview_play_and_replay_across_processes(installed_package):
