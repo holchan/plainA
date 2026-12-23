@@ -92,8 +92,9 @@ def installed_package(tmp_path_factory):
         "LICENSE", "README.md", "MANIFEST.in", "pyproject.toml", "examples/*.py", "docs/*.md",
         "tests/**/*.py", "tests/**/*.mjs",
     ))
-    assert {"LICENSE", "src/plaina/text.py", "examples/text.py", "docs/development.md",
+    assert {"src/plaina/text.py", "examples/text.py", "docs/development.md",
             "tests/test_package.py", "tests/test_text.py"} <= intended.keys()
+    assert "LICENSE" in intended
     wheel_inputs = runtime | {"plaina-0.1.0.dist-info/licenses/LICENSE": intended["LICENSE"]}
 
     # Plant excluded inputs after selecting the public inputs. Include private
