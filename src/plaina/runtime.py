@@ -95,6 +95,7 @@ class Runtime:
                 "artifact_sha256": _installed_artifact(),
                 "operations": list(_LOCAL_OPS + (_FILE_OPS if self.sources is not None else ())),
                 "capabilities": {"repeat": True, "child_slots": True,
+                    "composition_entry_action": True,
                     "graph_edits": ["add", "connect", "disconnect", "route", "unroute", "adopt", "settings"],
                     "immutable_files": self.sources is not None,
                     **dict.fromkeys(("delete_retained_artifacts", "clear_draft", "streams", "steer",
@@ -405,7 +406,11 @@ class Runtime:
             definition = self._save_definition(connection, args["body"], command_id, staged)
             return {"definition": definition["ref"]}
         if op == "composition.create":
-            body = {"ports": [], "defaults": {}, "execution": {"behavior": "explicit",
+            entry_ports = []
+            if "entry_action" in args:
+                entry_ports.append({"id": args["entry_action"], "direction": "in", "mode": "action",
+                                    "type": {"type": "null"}, "cardinality": "one"})
+            body = {"ports": entry_ports, "defaults": {}, "execution": {"behavior": "explicit",
                 "effects": ["local_read", "local_commit", "inference"]},
                 "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
                 "implementation": {"kind": "composition", "children": [], "bindings": [],
