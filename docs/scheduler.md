@@ -162,7 +162,8 @@ worker or remote effect stopped.
   blocks another local worker from attempting an out-of-order claim.
 - Settlement uses the actual token returned in `attempts`, not a synthetic session
   lease. Explicit retry appends a new attempt; old tokens cannot settle it.
-- Recovery uses `recovery(now=...)`; inspection uses detached `snapshot().items`.
+- Recovery uses `recovery(now=...)`; ordinary inspection uses detached
+  `snapshot().items`. Withdrawal uses `inspect(id)` for the row and revision.
   Recovery records leased/unknown work as unknown without mutating or replaying it.
 - Reconciliation maps `outcome="queued"` to `resolution="retry"`, preserving the
   queue's original attempt and separate reconciliation evidence.
@@ -181,10 +182,56 @@ Use the same restart-stable clock domain and aging policy in scheduler and adapt
 converted to exact `Fraction` seconds at the public queue boundary. The default
 clock is `time.time`; the host owns consistency across restarts.
 
-The durable queue atomically selects only its policy head. Consequently a single
-`cancel(id)` can cancel only the current head; a non-head request raises visibly
-without changing the queue. Shutdown cancellation visits pending work in policy
-order. Since the queue has no native cancelled state, the adapter claims without
+## Withdraw a waiting submission
+
+Use `scheduler.withdraw(id)` to remove one locally accepted submission from
+consideration **before its first claim**, even behind a higher-priority item.
+For example, with an open queue, a capability-bound runtime and two prepared
+`execution.submit` commands whose IDs match the queue IDs:
+
+```python
+scheduler = Scheduler(DurableQueueAdapter(queue), lambda item: runtime.invoke(item["payload"]))
+scheduler.admit("report-obsolete", obsolete_command, priority=0)
+scheduler.admit("report-current", current_command, priority=10)
+if not scheduler.withdraw("report-obsolete"):
+    raise RuntimeError("Inspect the obsolete submission before starting")
+scheduler.start()
+try:
+    current = scheduler.wait("report-current", timeout=30)
+finally:
+    scheduler.stop()
+```
+
+Only the current command reaches the callback. Check `scheduler.error`, the
+callback result, the command receipt and the execution's native evidence
+separately. After joining, close the runtime before reopening its workspace
+with `WorkspaceServer`. `GET /api/telemetry` reads the retained execution
+without bindings or resubmission; the withdrawn item has no execution.
+
+Withdrawal serializes with local claims and shutdown. The adapter inspects the
+ID, calls `queue.cancel(id, expected_revision=...)` once and checks the same
+row for native `cancelled` state and empty attempts. Success returns `True`,
+publishes a terminal observation and wakes waiters. The queue retains the ID,
+payload and capacity charge; local history remains occupied until `forget`.
+No callback, provider inspection or handle cancellation is requested.
+
+- An untracked ID raises `KeyError`. A running or terminal observation returns
+  `False`. Withdrawal of accepted work after shutdown starts raises `SchedulerClosed`.
+  A missing adapter `withdraw(id)` raises `SchedulerError`, never a fallback claim.
+- A competing claim or revision change can raise `item_not_editable` or
+  `stale_revision`. Local acceptance is not evidence the item is still queued.
+  Inspect `queue.inspect(id)` before deciding what to do; there is no automatic
+  retry. Even an explicitly requeued earlier attempt cannot be withdrawn.
+- On `SchedulerUnknown`, keep the original ID. If readback shows the same native
+  cancelled row with no attempts, `scheduler.reconcile(id, outcome="cancelled")`
+  confirms it without another write. Missing or mismatched evidence leaves the
+  unknown observation in place. Do not resubmit to resolve uncertainty.
+
+## Policy-head cancellation
+
+The existing `cancel(id)` can cancel only the current durable policy head; a
+non-head request raises visibly without changing the queue. Shutdown cancellation
+visits pending work in policy order. For compatibility the adapter claims without
 calling the worker, then settles `failed` with the reserved evidence
 `{"scheduler": "cancelled_before_callback"}`. Readback projects this exact marker
 as cancelled, including after reopen. This is two commits: a crash or lost
@@ -312,7 +359,7 @@ Custom queue adapters may implement the same normalized operations as
 `DurableQueueAdapter`: `enqueue(record)`, `ordered(now=..., aging_seconds=...)`,
 `claim(id, claimant=..., lease_seconds=..., now=..., lease_id=...)`,
 `complete`/`fail`/`mark_unknown(id, lease_id=..., evidence=...)`, `recover()`,
-`inspect(id)` or filtered `snapshot(status=...)`, `cancel(id)`, and
+`inspect(id)` or filtered `snapshot(status=...)`, `cancel(id)`, `withdraw(id)` and
 `reconcile(id, outcome=..., evidence=...)`. Returned records carry matching `id`
 and `status`; claims also carry matching `lease.id`. A bridge may supply a separate
 `lease.token` for settlement. Custom adapters own persistence and atomicity;
@@ -320,6 +367,9 @@ in-memory doubles establish no durability. Filtered snapshots must contain only
 well-formed matching-status records; failures during iteration preserve unknown.
 Admission readback additionally requires the original record fields and an empty
 `attempts` list; adapters without that evidence cannot clear an admission fence.
+Withdrawal acknowledgements and cancellation readback for an uncertain withdrawal
+must include `state="cancelled"`, `attempts=[]` and the original identity,
+payload, sequence and enqueue time. A projected legacy cancellation is insufficient.
 
 From the combined checkout containing the durable queue prerequisite:
 

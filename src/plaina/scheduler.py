@@ -43,7 +43,8 @@ _QUEUE_REFUSALS = frozenset(
      "empty_batch", "item_budget", "payload_budget", "record_too_large",
      "counter_exhausted", "invalid_batch_size", "invalid_policy", "attempt_budget",
      "clock_regression", "lease_conflict", "lease_expired", "invalid_evidence",
-     "invalid_outcome", "invalid_resolution", "reconciliation_required", "busy")
+     "invalid_outcome", "invalid_resolution", "reconciliation_required", "busy",
+     "item_not_editable")
 )
 _MISSING = object()
 
@@ -53,7 +54,8 @@ class DurableQueueAdapter:
 
     The host owns the open store and its clock. No I/O occurs at construction.
     Revision conflicts are visible; no store mutation is retried automatically.
-    Cancellation claims policy-head work without invoking a callback, then stores
+    Withdrawal uses native cancellation before the first attempt. Legacy
+    cancellation claims policy-head work without invoking a callback, then stores
     a failed attempt with explicit cancellation evidence. Reopen projects that
     evidence as cancelled. The two commits have an honest unknown boundary.
     """
@@ -161,6 +163,20 @@ class DurableQueueAdapter:
         recovery = self.queue.recovery(now=_policy_time(self._clock()))
         return tuple(self._project(entry["item"]) for entry in recovery.items)
 
+    def withdraw(self, item_id):
+        """Withdraw one never-claimed row without selecting the policy head."""
+        with self._lock:
+            before = self.queue.inspect(item_id)
+            revision = self.queue.cancel(item_id, expected_revision=before.revision)
+            try:
+                after = self.queue.inspect(item_id)
+                if (after.revision < revision or after.item != dict(before.item, state="cancelled")
+                        or after.item["id"] != item_id or after.item["attempts"] != []):
+                    raise SchedulerError("queue did not confirm the withdrawn item")
+                return self._project(after.item)
+            except Exception as error:
+                raise SchedulerError("queue withdrawal readback failed") from error
+
     def cancel(self, item_id):
         with self._lock:
             row = self.claim(item_id, claimant="plaina-cancellation",
@@ -208,7 +224,7 @@ class SchedulerCapacityError(Full, SchedulerError):
 
 
 class SchedulerUnknown(SchedulerError):
-    """A queue admission/claim or settlement acknowledgement was lost."""
+    """A queue mutation acknowledgement was lost or incomplete."""
 
     def __init__(self, item_id: str, cause: BaseException):
         self.item_id = item_id
@@ -364,6 +380,7 @@ class Scheduler:
         self._records: OrderedDict[str, Observation] = OrderedDict()
         self._admitting: set[str] = set()
         self._uncertain_admissions: set[str] = set()
+        self._uncertain_withdrawals: set[str] = set()
         self._retry_authorizations: dict[str, Any] = {}
         self._active: set[str] = set()
         self._threads: list[Thread] = []
@@ -611,28 +628,54 @@ class Scheduler:
         Cancellation requires the adapter's ``cancel(id)`` operation. A local
         observation alone cannot prevent another host from claiming the item.
         """
+        return self._cancel(item_id, withdraw=False)
+
+    def withdraw(self, item_id: str) -> bool:
+        """Withdraw accepted work before its first claim, regardless of priority."""
+        return self._cancel(item_id, withdraw=True)
+
+    def _cancel(self, item_id: str, *, withdraw: bool) -> bool:
         _identifier(item_id, "item_id")
         with self._condition:
             result = self._records[item_id]
             if result.status != "accepted":
                 return False
-            cancel = getattr(self._queue, "cancel", None)
+            if withdraw:
+                self._ensure_admission_locked()
+                if item_id in self._admitting:
+                    raise SchedulerError("Cannot withdraw admitting work")
+            cancel = getattr(self._queue, "withdraw" if withdraw else "cancel", None)
             if not callable(cancel):
+                if withdraw:
+                    raise SchedulerError("queue adapter does not support durable withdrawal")
                 raise SchedulerError("queue adapter does not support durable cancellation")
+            if withdraw:
+                self._admission_generation += 1
             try:
                 row = cancel(item_id)
                 if (not isinstance(row, dict) or row.get("id") != item_id
                         or row.get("status") != "cancelled"):
                     raise SchedulerError("queue cancellation acknowledgement is incomplete")
+                if withdraw:
+                    self._confirm_withdrawal(result, row)
             except BaseException as error:
                 if _definite_refusal(error):
                     raise
+                if withdraw:
+                    self._uncertain_withdrawals.add(item_id)
                 self._records[item_id] = replace(result, status="unknown", error=error)
                 self._condition.notify_all()
                 raise SchedulerUnknown(item_id, error) from error
             self._records[item_id] = Observation(item_id, "cancelled", item=deepcopy(row))
             self._condition.notify_all()
         return True
+
+    @staticmethod
+    def _confirm_withdrawal(prior: Observation, row: dict) -> None:
+        if (row.get("state") != "cancelled" or row.get("attempts") != []
+                or any(row.get(key, _MISSING) != value for key, value in (prior.item or {}).items()
+                       if key in {"id", "sequence", "payload", "queued_at"})):
+            raise SchedulerError("readback does not confirm the original unclaimed withdrawal")
 
     def forget(self, item_id: str) -> Observation:
         """Release one retained terminal observation for bounded operation."""
@@ -830,6 +873,8 @@ class Scheduler:
                     if terminal.get("evidence") != self._retry_authorizations[item_id]:
                         raise SchedulerError("queued readback does not confirm the retry authorization")
                 if terminal is not None:
+                    if item_id in self._uncertain_withdrawals and outcome == "cancelled":
+                        self._confirm_withdrawal(prior, terminal)
                     self._record_locked(
                         Observation(
                             item_id,
@@ -845,6 +890,7 @@ class Scheduler:
                     if outcome == "queued":
                         self._admission_generation += 1
                     self._uncertain_admissions.discard(item_id)
+                    self._uncertain_withdrawals.discard(item_id)
                     self._retry_authorizations.pop(item_id, None)
                     self._condition.notify_all()
                     return self._detached(self._records[item_id])
@@ -880,6 +926,7 @@ class Scheduler:
                 raise SchedulerUnknown(item_id, error) from error
             self._retry_authorizations.pop(item_id, None)
             self._uncertain_admissions.discard(item_id)
+            self._uncertain_withdrawals.discard(item_id)
             status: SchedulerStatus = "accepted" if outcome == "queued" else outcome
             self._record_locked(Observation(item_id, status, item=deepcopy(row),
                                             value=prior.value if outcome != "queued" and prior else None,
