@@ -4,6 +4,7 @@ from contextlib import closing
 import hashlib
 import importlib
 import json
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 
@@ -33,6 +34,16 @@ def retained_text_code(runtime, root):
 def execution_count(runtime):
     with closing(sqlite3.connect(runtime.workspace.database)) as db:
         return db.execute("SELECT count(*) FROM objects WHERE kind='execution'").fetchone()[0]
+
+
+def test_execution_count_closes_its_reader(tmp_path, monkeypatch):
+    with open_workspace(tmp_path / "workspace") as runtime:
+        with closing(sqlite3.connect(runtime.workspace.database)) as reader:
+            with monkeypatch.context() as patch:
+                patch.setattr(sqlite3, "connect", lambda database: reader)
+                assert execution_count(runtime) == 0
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                reader.execute("SELECT 1")
 
 
 def values_definition(runtime, schema):
