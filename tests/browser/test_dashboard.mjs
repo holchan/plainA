@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, beforeEach, test } from 'node:test';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -29,6 +29,9 @@ class CDP {
     this.pending = new Map();
     socket.addEventListener('message', event => {
       const value = JSON.parse(event.data);
+      if (value.method === 'Runtime.executionContextCreated' && value.params.context.auxData?.isDefault) {
+        this.pageContext = value.params.context;
+      }
       if (value.method === 'Runtime.exceptionThrown') browserErrors.push(value.params.exceptionDetails.text);
       if (!value.id) return;
       const request = this.pending.get(value.id);
@@ -122,7 +125,7 @@ before(async context => {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   origin = `http://127.0.0.1:${server.address().port}`;
-  profile = await mkdtemp(join(process.platform === 'win32' ? 'C:/tmp' : tmpdir(), 'plaina-dashboard-browser-'));
+  profile = await mkdtemp(join(tmpdir(), 'plaina-dashboard-browser-'));
   browser = spawn(await executable(), [
     '--headless=new', '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', '--remote-debugging-address=127.0.0.1',
@@ -287,6 +290,93 @@ const cellText = `cell => cell.tagName === 'TH'
   ? cell.querySelector('span').textContent + cell.querySelector('small').textContent : cell.textContent`;
 const cells = id => cdp.evaluate(`Array.from(document.querySelector('[data-execution-id="${id}"]').cells, ${cellText})`);
 
+async function inPage(probe, ...values) {
+  const response = await cdp.call('Runtime.callFunctionOn', {
+    uniqueContextId:cdp.pageContext.uniqueId, functionDeclaration:probe.toString(),
+    arguments:values.map(value => ({value})), awaitPromise:true, returnByValue:true,
+  });
+  if (response.exceptionDetails) {
+    throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text);
+  }
+  return response.result.value;
+}
+
+test('drills into literal direct children and retains the selected Ref, not the row ID', async () => {
+  const ref = {workspace:'Space', object:' Run<A> '};
+  const child = (id, execution, extra) => ({id, parent:{execution}, ...extra});
+  const executions = [
+    {id:'root', ref, parent:null},
+    child('invoke', ref, {ref:{workspace:'Space',object:'op'}, startedAt:30, status:'succeeded', dispatch:'observed'}),
+    child('retain', ref, {startedAt:10, status:'failed', dispatch:'unknown'}),
+    child('grandchild', {workspace:'Space',object:'op'}),
+    child('foreign', {...ref, workspace:'space'}),
+    child('substring', {...ref, object:ref.object + '2'}),
+    child('case', {...ref, object:ref.object.toLowerCase()}),
+    child('trimmed', {...ref, object:ref.object.trim()}),
+    child('incomplete', {object:ref.object}),
+    {id:'missing', label:ref.object, ref:{object:'missing'}},
+    {id:'other', ref:{workspace:'Space',object:''}, parent:null},
+  ];
+  await inPage(rows => {
+    dashboard.setState({executions:rows});
+    rows[0].ref.object = 'mutated';
+    rows[1].parent.execution.workspace = 'mutated';
+  }, executions);
+  assert.deepEqual(await inPage(() => Array.from(document.querySelectorAll('tbody button:not([hidden])'),
+    button => [button.closest('tr').dataset.executionId, button.textContent])),
+  [['root','Show direct children'],['invoke','Show direct children']]);
+  await click('[data-execution-id=root] summary');
+  await key('Tab', 9);
+  assert.equal(await inPage(() => document.activeElement.textContent), 'Show direct children');
+  await key('Enter', 13);
+  assert.equal(await inPage(() => document.activeElement.textContent), 'Remove parent filter');
+  assert.deepEqual(await visibleIds(), ['invoke','retain']);
+  assert.equal(await inPage(() => document.querySelector('p button').parentElement.textContent.includes(' Run<A> ')), true);
+  await click('[data-execution-id=invoke] button');
+  assert.deepEqual(await visibleIds(), ['grandchild']);
+  await click('p button');
+  assert.equal(await inPage(() => document.activeElement.closest('tr').dataset.executionId), 'invoke');
+  await click('[data-execution-id=root] button');
+  await selectOption('Execution order', 'Started oldest first');
+  assert.deepEqual(await visibleIds(), ['retain','invoke']);
+  await selectOption('Execution status', 'Finished');
+  await selectOption('Exact execution status', 'succeeded');
+  assert.deepEqual(await visibleIds(), ['invoke']);
+  await selectOption('Exact dispatch observation', 'Unknown');
+  assert.deepEqual(await visibleIds(), []);
+  assert.equal(await inPage(() => document.querySelector('p:last-child').textContent), 'No executions match the filters.');
+  await selectOption('Exact dispatch observation', 'observed');
+  await search('retain');
+  assert.deepEqual(await visibleIds(), []);
+  await click('.plaina-dashboard-controls button');
+  assert.equal((await visibleIds()).length, executions.length);
+  assert.equal(await inPage(() => document.activeElement.type), 'search');
+
+  await click('[data-execution-id=root] button');
+  const refresh = rows => inPage(next => dashboard.setState({executions:next}), rows);
+  const replacement = {id:'root', ref:{...ref, object:'mutated'}};
+  const unrelated = child('replacement', replacement.ref);
+  await refresh([replacement, executions[2], unrelated]);
+  assert.deepEqual(await visibleIds(), ['retain']);
+  await refresh([replacement, unrelated]);
+  assert.deepEqual(await visibleIds(), []);
+  assert.equal(await inPage(() => document.querySelector('p:last-child').textContent), 'No direct children in this supplied page.');
+  await refresh([]);
+  await refresh(executions);
+  assert.deepEqual(await visibleIds(), ['retain','invoke']);
+  await click('p button');
+  assert.equal(await inPage(() => document.activeElement === document.querySelector('[data-execution-id=root] button')), true);
+  assert.equal((await visibleIds()).length, executions.length);
+  await inPage(() => {
+    const retainedRoot = document.querySelector('.plaina-dashboard');
+    dashboard.destroy();
+    document.querySelector('main').append(retainedRoot);
+    window.callsBefore = clockCalls;
+  });
+  await click('[data-execution-id=root] button');
+  assert.deepEqual(await inPage(() => [clockCalls === callsBefore, timers.size, effects]), [true,0,[]]);
+});
+
 // These captured identities deliberately disagree with labels, status and receipt errors.
 const capturedSnapshot = { executions: [
   {id:'root-run', label:'failed run Run', status:'succeeded', command_id:' command-root ',
@@ -320,6 +410,112 @@ const childDetails = [
 ];
 const detailPairs = id => cdp.evaluate(`Array.from(document.querySelector('[data-execution-id="${id}"] details')
   .querySelectorAll('li > strong'), label => [label.textContent, label.nextElementSibling.textContent])`);
+
+if (process.env.PLAINA_WORKFLOW_CASE) test('direct actions of one report', async context => {
+  const {url, first, output} = JSON.parse(process.env.PLAINA_WORKFLOW_CASE);
+  await cdp.call('Page.navigate', {url});
+  await until(() => cdp.pageContext?.origin === new URL(url).origin, 'WorkspaceServer did not open');
+  await until(() => inPage(expected => location.href === expected && document.readyState === 'complete'
+    && !!document.querySelector('#workspace .plaina-dashboard'), url),
+    'WorkspaceServer did not mount the workspace');
+  await inPage(() => {
+    const module = document.createElement('script');
+    module.type = 'module';
+    module.textContent = "import * as workbench from '/workbench.js'; window.workbench = workbench;";
+    document.head.append(module);
+  });
+  await until(() => inPage(() => !!window.workbench), 'Workspace API did not load');
+  const requests = [];
+  const trackRequests = event => {
+    const {method, params} = JSON.parse(event.data);
+    if (method === 'Network.requestWillBeSent') requests.push(new URL(params.request.url).pathname);
+  };
+  cdp.socket.addEventListener('message', trackRequests);
+  context.after(async () => {
+    cdp.socket.removeEventListener('message', trackRequests);
+    await cdp.call('Network.disable');
+    await cdp.call('Page.navigate', {url:'about:blank'});
+  });
+  await cdp.call('Network.enable');
+  const page = await inPage(async () => {
+    const {mountWorkspace, createLocalAdapter} = window.workbench;
+    const response = await fetch('/api/telemetry');
+    if (!response.ok) throw Error('Telemetry HTTP ' + response.status);
+    const page = await response.json();
+    document.querySelector('#workspace').hidden = true;
+    const container = document.createElement('main');
+    document.body.prepend(container);
+    window.runCalls = 0;
+    const adapter = createLocalAdapter(localStorage);
+    window.workspaceView = mountWorkspace({container, adapter:{...adapter,
+      run(request) { runCalls++; return adapter.run(request); }}});
+    window.accepted = {...workspaceView.getState(), executions:page.executions};
+    workspaceView.setState(accepted);
+    window.panel = container.querySelector('.plaina-dashboard');
+    return page;
+  });
+  assert.equal(page.executions.length, 6);
+  assert.equal(page.next_cursor, null);
+  assert.ok(page.executions.some(row => row.parent?.edge === 'invoke'));
+  const status = () => inPage(() => panel.querySelector('[role=status]').textContent);
+  const totals = () => inPage(() => Array.from(panel.querySelectorAll('dd'), cell => cell.textContent));
+  const counts = await totals();
+  assert.equal(counts[0], '6');
+  assert.equal(await status(), 'Showing 6 of 6 executions');
+  const hit = async (selector, id = null) => {
+    const box = await inPage((control, executionId) => {
+      const scope = executionId === null ? panel
+        : Array.from(panel.querySelectorAll('tbody tr')).find(row => row.dataset.executionId === executionId);
+      const node = scope.querySelector(control);
+      node.scrollIntoView({block:'center', inline:'center'});
+      const {x,y,width,height} = node.getBoundingClientRect();
+      return {x,y,width,height,hit:node.contains(document.elementFromPoint(x+width/2,y+height/2))};
+    }, selector, id);
+    context.diagnostic(JSON.stringify({selector, id, box}));
+    assert.ok(box.width > 0 && box.height > 0 && box.hit);
+    const point = {x:box.x + box.width/2, y:box.y + box.height/2};
+    await cdp.call('Input.dispatchMouseEvent', {type:'mousePressed', ...point, button:'left', clickCount:1});
+    await cdp.call('Input.dispatchMouseEvent', {type:'mouseReleased', ...point, button:'left', clickCount:1});
+  };
+  const root = page.executions.find(row => row.ref.workspace === first.workspace && row.ref.object === first.object);
+  assert.equal(root.parent, null);
+  await hit('button', root.id);
+  assert.equal(await inPage(() => document.activeElement.textContent), 'Remove parent filter');
+  assert.equal(await status(), 'Showing 2 of 6 executions');
+  assert.deepEqual(await totals(), counts);
+  const ids = await visibleIds('panel');
+  assert.equal(ids.length, 2);
+  await key('Tab', 9);
+  await key('Tab', 9);
+  assert.equal(await inPage(() => document.activeElement === panel.querySelector('tr:not([hidden]) summary')), true);
+  await key('Enter', 13);
+  await hit('summary', ids[1]);
+  const rows = [];
+  for (const id of ids) {
+    assert.equal(await inPage(executionId => Array.from(panel.querySelectorAll('tbody tr:not([hidden])'))
+      .find(row => row.dataset.executionId === executionId).querySelector('details').open, id), true);
+    const execution = page.executions.find(row => row.id === id);
+    rows.push({ref:execution.ref, details:Object.fromEntries(await detailPairs(id)), observations:(await cells(id)).slice(1,4)});
+  }
+  context.diagnostic(JSON.stringify({status:await status(), counts, rows}));
+  await writeFile(join(output, 'direct-actions.png'), Buffer.from((await cdp.call('Page.captureScreenshot')).data, 'base64'));
+  await inPage(() => workspaceView.setState({...accepted, executions:[...accepted.executions].reverse()}));
+  assert.deepEqual(await visibleIds('panel'), [...ids].reverse());
+  await inPage(() => workspaceView.setState(accepted));
+  await search('invoke');
+  assert.deepEqual(await visibleIds('panel'), rows.filter(row => row.details['Parent edge'] === 'invoke').map(row => row.ref.object));
+  await hit('.plaina-dashboard-controls button');
+  assert.equal(await inPage(() => document.activeElement === panel.querySelector('input')), true);
+  assert.equal(await status(), 'Showing 6 of 6 executions');
+  assert.deepEqual(await visibleIds('panel'), page.executions.map(row => row.id));
+  await delay(1100);
+  assert.equal(await inPage(() => JSON.stringify(workspaceView.getState()) === JSON.stringify(accepted)), true);
+  await inPage(() => workspaceView.destroy());
+  assert.deepEqual(await inPage(() => [panel.isConnected, runCalls]), [false,0]);
+  assert.deepEqual(requests, ['/api/telemetry']);
+  context.diagnostic(JSON.stringify({requests, output}));
+  await writeFile(join(output, 'direct-actions.json'), JSON.stringify({rows, requests}));
+});
 
 test('opens literal captured identity and execution errors with primary pointer and Tab/Enter', async () => {
   await cdp.evaluate(`dashboard.setState(${JSON.stringify(capturedSnapshot)})`);

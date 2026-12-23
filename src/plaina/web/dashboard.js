@@ -26,6 +26,16 @@ function record(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
 
+function capturedRef(value) {
+  const { workspace, object } = record(value);
+  return typeof workspace === 'string' && workspace && typeof object === 'string' && object
+    ? { workspace, object } : null;
+}
+
+function sameRef(candidate, selected) {
+  return candidate && candidate.workspace === selected.workspace && candidate.object === selected.object;
+}
+
 function capturedEvidence(execution) {
   const target = record(execution.target);
   const node = record(target.node);
@@ -59,7 +69,7 @@ function capturedEvidence(execution) {
       : Number.isInteger(parent.iteration) && parent.iteration >= 0 ? String(parent.iteration) : 'Unknown'],
     field('Execution error code', execution.error_code, 'No error code recorded'),
   ];
-  return { details, searchValues };
+  return { details, searchValues, parentRef: capturedRef(parentExecution) };
 }
 
 function snapshot(state) {
@@ -81,6 +91,8 @@ function snapshot(state) {
     return {
       id: execution.id,
       details: captured.details,
+      parentRef: captured.parentRef,
+      ref: capturedRef(execution.ref),
       searchValues: [execution.id, execution.label, execution.status, ...captured.searchValues]
         .filter(value => typeof value === 'string' && value.length > 0)
         .map(value => value.toLowerCase()),
@@ -134,6 +146,7 @@ export function mountDashboard({ container, state, now = Date.now }) {
   if (typeof now !== 'function') throw new TypeError('Dashboard now must be a clock function.');
   let executions = snapshot(state);
   let disposed = false;
+  let selectedParent = null;
   const document = container.ownerDocument;
   const element = (tag, text, className) => {
     const node = document.createElement(tag);
@@ -187,6 +200,11 @@ export function mountDashboard({ container, state, now = Date.now }) {
   controls.append(searchLabel, filterLabel, exactLabel, dispatchLabel, clear, orderLabel);
   const result = element('p');
   result.setAttribute('role', 'status');
+  const navigation = element('p');
+  const parentLabel = element('span');
+  const removeParent = element('button', 'Remove parent filter');
+  removeParent.type = 'button';
+  navigation.append(parentLabel, removeParent);
   const scroll = element('div', undefined, 'plaina-dashboard-table');
   scroll.tabIndex = 0;
   scroll.setAttribute('role', 'region');
@@ -205,7 +223,7 @@ export function mountDashboard({ container, state, now = Date.now }) {
   table.append(caption, head, body);
   scroll.append(table);
   const empty = element('p');
-  root.append(summary, controls, result, scroll, empty);
+  root.append(summary, controls, navigation, result, scroll, empty);
   const rows = new Map();
   const events = new document.defaultView.AbortController();
 
@@ -241,6 +259,7 @@ export function mountDashboard({ container, state, now = Date.now }) {
     const left = scroll.scrollLeft;
     const focused = document.activeElement;
     let shown = 0;
+    let hasChildren = false;
     let cursor = body.firstChild;
     const ordered = order.value === 'supplied' ? executions : [...executions].sort((a, b) => {
       // Unknown starts stay last; stable sorting preserves supplied ties in both directions.
@@ -269,19 +288,22 @@ export function mountDashboard({ container, state, now = Date.now }) {
           return value;
         });
         details.append(element('summary', 'Execution details'), fields);
-        identity.append(label, id, details);
+        const children = element('button', 'Show direct children');
+        children.type = 'button';
+        identity.append(label, id, details, children);
         const status = element('td');
         const localReceipt = element('td');
         const dispatch = element('td');
         const elapsed = element('td');
         const usage = element('td');
         node.append(identity, status, localReceipt, dispatch, elapsed, usage);
-        row = { node, label, id, values, status, localReceipt, dispatch, elapsed, usage };
+        row = { node, label, id, values, status, localReceipt, dispatch, elapsed, usage, children };
         rows.set(execution.id, row);
       }
       row.label.textContent = execution.label;
       row.id.textContent = execution.label === execution.id ? '' : execution.id;
       execution.details.forEach(([, value], index) => { row.values[index].textContent = value; });
+      row.children.hidden = !execution.ref;
       row.status.textContent = execution.status;
       row.localReceipt.textContent = execution.localReceipt;
       row.dispatch.textContent = execution.dispatch;
@@ -289,7 +311,9 @@ export function mountDashboard({ container, state, now = Date.now }) {
       row.usage.textContent = execution.usage.length
         ? execution.usage.map(([key, value]) => `${key}: ${value === null ? 'Unknown' : value}`).join('; ')
         : 'Unknown';
-      row.node.hidden = (filter.value !== 'all' && filter.value !== execution.group)
+      const matchesParent = !selectedParent || sameRef(execution.parentRef, selectedParent);
+      if (matchesParent) hasChildren = true;
+      row.node.hidden = !matchesParent || (filter.value !== 'all' && filter.value !== execution.group)
         || (exact.value !== '' && exact.value !== `status:${execution.exactStatus}`)
         || (dispatch.value !== '' && dispatch.value !== `dispatch:${execution.exactDispatch}`)
         || !execution.searchValues.some(value => value.includes(query));
@@ -308,7 +332,11 @@ export function mountDashboard({ container, state, now = Date.now }) {
     const message = `Showing ${shown} of ${executions.length} executions`;
     if (result.textContent !== message) result.textContent = message;
     empty.hidden = shown > 0;
-    empty.textContent = executions.length ? 'No executions match the filters.' : 'No executions yet.';
+    empty.textContent = selectedParent && !hasChildren ? 'No direct children in this supplied page.'
+      : executions.length ? 'No executions match the filters.' : 'No executions yet.';
+    navigation.hidden = !selectedParent;
+    parentLabel.textContent = selectedParent
+      ? 'Direct children of ' + selectedParent.object + ' in workspace ' + selectedParent.workspace + ' ' : '';
     // Moving a retained row can blur its summary in browsers using insertBefore.
     if (body.contains(focused) && !focused.closest('[hidden]') && document.activeElement !== focused) {
       focused.focus({ preventScroll: true });
@@ -327,8 +355,29 @@ export function mountDashboard({ container, state, now = Date.now }) {
     filter.value = 'all';
     exact.value = '';
     dispatch.value = '';
+    selectedParent = null;
     render();
     search.focus();
+  }, { signal: events.signal });
+  body.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    const id = button.closest('tr').dataset.executionId;
+    const ref = executions.find(execution => execution.id === id)?.ref;
+    if (!ref) return;
+    selectedParent = ref;
+    render();
+    scroll.scrollTop = 0;
+    removeParent.focus();
+  }, { signal: events.signal });
+  removeParent.addEventListener('click', () => {
+    if (!selectedParent) return;
+    const parent = executions.find(execution => sameRef(execution.ref, selectedParent));
+    selectedParent = null;
+    render();
+    const row = parent && rows.get(parent.id);
+    if (row && !row.node.hidden) row.children.focus();
+    else search.focus();
   }, { signal: events.signal });
   updateOptions();
   render();
