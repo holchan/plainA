@@ -96,6 +96,36 @@ repository.
 python -B -m pytest tests/test_external_workflow.py -q -o pythonpath=src
 ```
 
+## Recover a reply that exceeds the evidence budget
+
+The 65,536-byte limit applies to the complete JSON Observation. It includes
+the request and native reply **and** their distinct Sources in first-seen order.
+For example, a request with 15,500 characters of preconditions and a running
+reply with a 24,000-character Source revision and a padded job handle can each
+fit separately. Copying that Source to the Observation can exceed the limit.
+
+Read the original execution's `evidence` port rather than playing it again.
+For a validated, correlated reply, `dispatch` and `native.status` are `unknown`
+and `error.code` is `size_limit`. The exact request, input Sources and complete
+handle remain available. There is no direct data output or retained native
+revision, output or error. Reopening and reading do not contact the provider.
+
+In the scripted example, `POST /api/read` with `kind: execution_output`, the
+original execution reference and `port: evidence` returns job `J7`. Close the
+reader, reopen with the original provider binding, and pass the result inside
+the Observation (`value.value`) to the inspect node's `prior` port. Playing
+that node once returns `native-2` with Text `recovered` for the same invocation.
+The original evidence stays unchanged. Run the installed-wheel example with:
+
+```powershell
+python -B -m pytest tests/test_external_observation_recovery.py::test_oversized_projection_keeps_route_on_reopen -q -o pythonpath=src -p no:cacheprovider
+```
+
+An invalid or mismatched reply cannot supply a new handle. If even the unknown
+Observation exceeds the byte, depth or value limits, the operation raises
+`size_limit` rather than dropping evidence. Without a usable handle or provider
+inspection support, reconcile with the provider before submitting more work.
+
 This guide documents the deterministic protocol boundary. A production adapter
 must define its own authentication, native idempotency, lifecycle, cancellation,
 remote readback and credential handling. `ExternalOperation` preserves unknown
