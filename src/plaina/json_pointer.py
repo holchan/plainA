@@ -1,10 +1,10 @@
-"""Bounded RFC 6901 string conversion, without document or URI resolution."""
+"""Bounded RFC 6901 string conversion and document-aware Select paths."""
 
 from plaina.api import ApiError, detached
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
 __all__ = ["encode_pointer", "decode_pointer", "pointer_definition",
-           "execute_encode", "execute_decode"]
+           "execute_encode", "execute_decode", "path_definition", "execute_path"]
 
 _LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 _JSON = {"type": "object", "required": ["kind", "value"],
@@ -13,6 +13,8 @@ _JSON = {"type": "object", "required": ["kind", "value"],
 _TEXT = {"type": "object", "required": ["kind", "value"],
          "additionalProperties": False,
          "properties": {"kind": {"const": "text"}, "value": {"type": "string"}}}
+_PATH = {**_JSON, "properties": {"kind": {"const": "json"}, "value": {
+    "type": "array", "items": {"oneOf": [{"type": "string"}, {"type": "integer", "minimum": 0}]}}}}
 
 
 def _refuse(code="invalid_command"):
@@ -66,13 +68,22 @@ def pointer_definition(code, operation):
     """Declare an ordinary pure leaf using a retained capture of this module."""
     if type(operation) is not str or operation not in ("encode", "decode"):
         raise ApiError("invalid_declaration", "Unsupported JSON Pointer conversion")
-    code = detached(code)
-    code["entrypoint"] = "execute_" + operation
     input_type, output_type = (_JSON, _TEXT) if operation == "encode" else (_TEXT, _JSON)
+    return _definition(code, "execute_" + operation, {"input": input_type}, output_type)
+
+
+def path_definition(code):
+    """Declare a pure resolver whose value connects directly to Select.path."""
+    return _definition(code, "execute_path", {"document": _JSON, "pointer": _TEXT}, _PATH)
+
+
+def _definition(code, entrypoint, inputs, output_type):
+    code = detached(code)
+    code["entrypoint"] = entrypoint
     return detached({
         "ports": [
-            {"id": "input", "direction": "in", "type": input_type,
-             "cardinality": "one", "mode": "value"},
+            {"id": name, "direction": "in", "type": schema,
+             "cardinality": "one", "mode": "value"} for name, schema in inputs.items()] + [
             {"id": "run", "direction": "in", "type": {"type": "null"},
              "cardinality": "one", "mode": "action"},
             {"id": "value", "direction": "out", "type": output_type,
@@ -84,19 +95,23 @@ def pointer_definition(code, operation):
         "implementation": {"kind": "python", "code": code}})
 
 
+def _operands(inputs, kinds):
+    if type(inputs) is not dict or set(inputs) != set(kinds):
+        _refuse()
+    for observation in inputs.values():
+        if (type(observation) is not dict or set(observation) != {"value", "sources"}
+                or type(observation["sources"]) is not list):
+            _refuse()
+    operands = _copy({name: inputs[name]["value"] for name in kinds})
+    for name, tagged in operands.items():
+        if (type(tagged) is not dict or set(tagged) != {"kind", "value"}
+                or type(tagged["kind"]) is not str or tagged["kind"] != kinds[name]):
+            _refuse()
+    return {name: tagged["value"] for name, tagged in operands.items()}
+
+
 def _input(inputs, kind):
-    if type(inputs) is not dict or set(inputs) != {"input"}:
-        _refuse()
-    observation = inputs["input"]
-    if (type(observation) is not dict or set(observation) != {"value", "sources"}
-            or type(observation["sources"]) is not list):
-        _refuse()
-    tagged = observation["value"]
-    tagged = _copy({"input": tagged})["input"]
-    if (type(tagged) is not dict or set(tagged) != {"kind", "value"}
-            or type(tagged["kind"]) is not str or tagged["kind"] != kind):
-        _refuse()
-    return tagged["value"]
+    return _operands(inputs, {"input": kind})["input"]
 
 
 def execute_encode(context, inputs):
@@ -107,3 +122,25 @@ def execute_encode(context, inputs):
 def execute_decode(context, inputs):
     """Consume supplied Text without dereferencing or interpreting any token."""
     return {"value": {"kind": "json", "value": decode_pointer(_input(inputs, "text"))}}
+
+
+def execute_path(context, inputs):
+    """Verify every segment against the supplied document, without reading a URI."""
+    operands = _operands(inputs, {"document": "json", "pointer": "text"})
+    current = operands["document"]
+    path = []
+    for token in decode_pointer(operands["pointer"]):
+        if type(current) is dict and token in current:
+            segment = token
+        elif type(current) is list:
+            if (len(token) > len(str(len(current))) or not token.isascii() or not token.isdecimal()
+                    or (len(token) > 1 and token.startswith("0"))):
+                _refuse("invalid_selection")
+            segment = int(token)
+            if segment >= len(current):
+                _refuse("invalid_selection")
+        else:
+            _refuse("invalid_selection")
+        path.append(segment)
+        current = current[segment]
+    return {"value": _copy({"kind": "json", "value": path})}
