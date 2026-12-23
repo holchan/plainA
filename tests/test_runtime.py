@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 
 import pytest
 
@@ -19,6 +20,32 @@ TEXT = {"type": "object", "required": ["kind", "value"], "additionalProperties":
 JSON = {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
         "properties": {"kind": {"const": "json"}, "value": {}}}
 EMPTY_STATE = {"schema": {"type": "object", "additionalProperties": False}, "initial": {}}
+
+
+@contextmanager
+def sqlite_transaction(database, **options):
+    with closing(sqlite3.connect(database, **options)) as db, db:
+        yield db
+
+
+def test_sqlite_transaction_closes_after_commit_and_rollback(tmp_path):
+    database = tmp_path / "transactions.db"
+    with sqlite_transaction(database) as committed:
+        committed.execute("CREATE TABLE entries (id INTEGER PRIMARY KEY)")
+        committed.execute("INSERT INTO entries VALUES (1)")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        committed.execute("SELECT 1")
+
+    with pytest.raises(sqlite3.IntegrityError):
+        with sqlite_transaction(database) as failed:
+            failed.execute("INSERT INTO entries VALUES (2)")
+            failed.execute("INSERT INTO entries VALUES (1)")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        failed.execute("SELECT 1")
+
+    reopened = database.rename(tmp_path / "reopened.db")
+    with closing(sqlite3.connect(reopened)) as reader:
+        assert reader.execute("SELECT id FROM entries").fetchall() == [(1,)]
 
 
 class MemorySources:
@@ -141,7 +168,6 @@ def selected_python(runtime, root, *, name="source.py", prefix="# retained prefi
 
 
 def test_selected_python_capture_publishes_exact_code_and_reopens(tmp_path):
-    from contextlib import closing
     from plaina.sources import FileStore
 
     workspace = tmp_path / "workspace"
@@ -196,8 +222,6 @@ with open_workspace(workspace) as runtime:
 @pytest.mark.parametrize("warm", [False, True])
 @pytest.mark.parametrize("selected", [False, True])
 def test_python_capture_refuses_same_length_substitution(tmp_path, monkeypatch, warm, selected):
-    from contextlib import closing
-
     with open_workspace(tmp_path / "w") as runtime:
         root = page(runtime)
         body, expected = selected_python(runtime, root)
@@ -241,8 +265,6 @@ def test_python_capture_refuses_same_length_substitution(tmp_path, monkeypatch, 
 @pytest.mark.parametrize("forgery", ["ref", "revision", "sha256", "selection", "omitted_selection",
                                     "omitted_encoding", "code_digest", "container_digest", "length"])
 def test_selected_python_capture_refuses_forged_provenance(tmp_path, monkeypatch, warm, forgery):
-    from contextlib import closing
-
     with open_workspace(tmp_path / "w") as runtime:
         root = page(runtime)
         body, observation = selected_python(runtime, root)
@@ -288,8 +310,6 @@ def test_selected_python_capture_refuses_forged_provenance(tmp_path, monkeypatch
 @pytest.mark.parametrize("damage, error", [("foreign", "missing_reference"),
     ("missing", "capture_missing"), ("container", "integrity_error"), ("artifact", "invalid_version")])
 def test_selected_python_capture_checks_real_retained_source(tmp_path, damage, error):
-    from contextlib import closing
-
     with open_workspace(tmp_path / "w") as runtime:
         root = page(runtime)
         body, observation = selected_python(runtime, root)
@@ -390,13 +410,20 @@ with open_workspace(sys.argv[1]) as runtime:
     assert json.loads(lines[0]) == receipt
     assert json.loads(lines[1])["value"]["value"] == "alphabeta"
     assert sink.read_text() == "alphabeta\n"
-    with sqlite3.connect(database) as db:
-        executions = [json.loads(row[0]) for row in db.execute("SELECT body FROM objects WHERE kind='execution'")]
-        assert len(executions) == 1
-        assert executions[0]["inputs"]["input"]["value"]["value"] == "alphabeta"
-        state_sources = [s for s in executions[0]["inputs"]["input"]["sources"] if s["kind"] == "state"]
-        assert {s["ref"]["object"] for s in state_sources} == {refs["a"]["object"], refs["b"]["object"]}
-        assert {s["revision"] for s in state_sources} == {"s0"}
+    db = None
+    try:
+        with sqlite3.connect(database) as db:
+            executions = [json.loads(row[0]) for row in db.execute("SELECT body FROM objects WHERE kind='execution'")]
+            assert len(executions) == 1
+            assert executions[0]["inputs"]["input"]["value"]["value"] == "alphabeta"
+            state_sources = [s for s in executions[0]["inputs"]["input"]["sources"] if s["kind"] == "state"]
+            assert {s["ref"]["object"] for s in state_sources} == {refs["a"]["object"], refs["b"]["object"]}
+            assert {s["revision"] for s in state_sources} == {"s0"}
+    finally:
+        if db is not None:
+            db.close()
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        db.execute("SELECT 1")
     with open_workspace(tmp_path / "workspace") as runtime:
         receipt2 = submit(runtime, refs["output"], "p2")
         assert saved(runtime, receipt2)["value"]["value"] == "new draftbeta"
@@ -487,8 +514,13 @@ def test_repeat_bounds_stop_before_excess_leaf_work(tmp_path, limits, code, coun
         assert execution["status"] == "failed", execution
         assert execution["error"]["code"] == code
         assert (sink.read_text().count("body\n") if sink.exists() else 0) == count
-        with sqlite3.connect(runtime.workspace.database) as db:
-            assert db.execute("SELECT count(*) FROM slots WHERE parent=?", (receipt["refs"]["execution"]["object"],)).fetchone()[0] <= 2
+        db = None
+        try:
+            with sqlite3.connect(runtime.workspace.database) as db:
+                assert db.execute("SELECT count(*) FROM slots WHERE parent=?", (receipt["refs"]["execution"]["object"],)).fetchone()[0] <= 2
+        finally:
+            if db is not None:
+                db.close()
 
 
 def test_repeat_direct_done_uses_one_body_and_persists_result(tmp_path):
@@ -499,8 +531,13 @@ def test_repeat_direct_done_uses_one_body_and_persists_result(tmp_path):
         receipt = submit(runtime, node, "direct", {"seed": {"kind": "json", "value": {}}})
         assert saved(runtime, receipt, "result")["value"] == {"kind": "text", "value": "finished"}
         assert sink.read_text() == "body\n"
-        with sqlite3.connect(runtime.workspace.database) as db:
-            assert db.execute("SELECT count(*) FROM slots").fetchone()[0] == 2
+        db = None
+        try:
+            with sqlite3.connect(runtime.workspace.database) as db:
+                assert db.execute("SELECT count(*) FROM slots").fetchone()[0] == 2
+        finally:
+            if db is not None:
+                db.close()
 
 
 def test_child_slot_dedupe_conflict_frame_and_deadline(tmp_path, monkeypatch):
@@ -522,7 +559,7 @@ def test_child_slot_dedupe_conflict_frame_and_deadline(tmp_path, monkeypatch):
             future = executor.submit(submit, runtime, node, "parent", {"seed": {"kind": "json", "value": {}}})
             try:
                 assert entered.wait(10)
-                with sqlite3.connect(runtime.workspace.database) as db:
+                with sqlite_transaction(runtime.workspace.database) as db:
                     executions = [json.loads(row[0]) for row in db.execute("SELECT body FROM objects WHERE kind='execution'")]
                     leaf_id, leaf = next((row[0], json.loads(row[1])) for row in db.execute("SELECT id,body FROM objects WHERE kind='execution'") if json.loads(row[1])["target"]["node"] != node and json.loads(row[1])["dispatch"] == "unknown")
                 request = {"id": leaf["command_id"], "op": "execution.submit", "args": {
@@ -681,7 +718,6 @@ def execute(context, inputs):
 def test_root_rechecks_resolution_before_acceptance(tmp_path, monkeypatch, change):
     import threading
     import types
-    from contextlib import closing
 
     sources = MemorySources()
     entered, release = threading.Event(), threading.Event()
@@ -779,7 +815,6 @@ def test_current_conditional_outputs_resolve_in_owning_composition(tmp_path, cho
             assert observed["error"]["code"] == "invalid_result"
         else:
             assert observed["value"] == {"kind": "text", "value": expected}
-        from contextlib import closing
         with closing(sqlite3.connect(runtime.workspace.database)) as db:
             assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 0
 
@@ -826,7 +861,6 @@ def execute(context, inputs):
 @pytest.mark.parametrize("separate_selector, choice, expected", [
     (False, "left", "ALLOW"), (False, "right", "DENY"), (True, "left", "ALLOW")])
 def test_conditional_preview_and_saved_input_retain_gate_sources(tmp_path, separate_selector, choice, expected):
-    from contextlib import closing
     from plaina.sources import FileStore
 
     sink = tmp_path / "effects.txt"
@@ -865,7 +899,6 @@ def test_conditional_preview_and_saved_input_retain_gate_sources(tmp_path, separ
 def test_conditional_gate_state_change_rejects_before_root_acceptance(tmp_path, monkeypatch, changed_selector):
     import threading
     import types
-    from contextlib import closing
     from plaina.sources import FileStore
 
     entered, release = threading.Event(), threading.Event()
@@ -915,7 +948,6 @@ def test_child_admission_rechecks_selectors_and_retains_route_sources(tmp_path, 
     import threading
     import types
     import uuid
-    from contextlib import closing
 
     entered, release = threading.Event(), threading.Event()
     boundary = types.ModuleType("child_admission_boundary")
@@ -1033,8 +1065,13 @@ def test_retained_input_admission_stops_before_leaf(tmp_path):
             "inputs": {"seed": {"kind": "json", "value": "x" * 512}}, "parent": None}})
         assert result["error"]["code"] == "size_limit"
         assert not sink.exists()
-        with sqlite3.connect(runtime.workspace.database) as db:
-            assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 0
+        db = None
+        try:
+            with sqlite3.connect(runtime.workspace.database) as db:
+                assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 0
+        finally:
+            if db is not None:
+                db.close()
 
 
 def test_generic_gated_read_body_uses_current_state_and_retained_results(tmp_path, monkeypatch):
@@ -1098,7 +1135,7 @@ def record_final(context, inputs):
         runtime.sources.checkpoint = lambda event: reads.append(event) if event == "source_opened" else None
         def provider(data):
             requests.append(data)
-            with sqlite3.connect(runtime.workspace.database, timeout=0.1) as db:
+            with sqlite_transaction(runtime.workspace.database, timeout=0.1) as db:
                 db.execute("BEGIN IMMEDIATE")
                 db.rollback()
             if len(requests) == 1:
@@ -1165,7 +1202,12 @@ def record_final(context, inputs):
         assert request_execution["inputs"]["request"]["value"]["value"].encode() == requests[0]
         tool_execution = runtime.inspect(records[0]["tool_execution"])["body"]
         assert tool_execution["inputs"]["request_execution"]["value"]["value"] == records[0]["request_execution"]
-        with sqlite3.connect(runtime.workspace.database) as db:
-            assert db.execute("SELECT count(*) FROM slots").fetchone()[0] == 7
+        db = None
+        try:
+            with sqlite3.connect(runtime.workspace.database) as db:
+                assert db.execute("SELECT count(*) FROM slots").fetchone()[0] == 7
+        finally:
+            if db is not None:
+                db.close()
         assert submit(runtime, node, "read-turn", seed) == receipt
         assert len(requests) == 2 and reads == ["source_opened"]
