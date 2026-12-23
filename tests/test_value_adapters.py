@@ -13,6 +13,7 @@ import sys
 
 import pytest
 
+from plaina import definitions as leaf_loader
 from plaina.api import ApiError
 from plaina.definitions import text_definition
 from plaina.math_nodes import math_definition
@@ -296,6 +297,23 @@ def installed_sources():
     return result
 
 
+@pytest.fixture
+def cold_adapter(tmp_path, installed_sources, monkeypatch):
+    """Isolate the first compile without disturbing other retained modules."""
+    digest = hashlib.sha256(installed_sources['value_adapters'][1]).hexdigest()
+    with open_workspace(tmp_path / 'identity') as runtime:
+        artifact = runtime.describe()['artifact_sha256']
+    key = (digest, artifact)
+    name = f'_plaina_leaf_{digest}_{artifact}'
+    monkeypatch.delitem(leaf_loader._MODULES, key, raising=False)
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    try:
+        yield
+    finally:
+        leaf_loader._MODULES.pop(key, None)
+        sys.modules.pop(name, None)
+
+
 def publish_source(runtime, root, path, data):
     file = command(runtime, 'file.reference', {'owner': root, 'path': str(path)})['refs']['file']
     capture = command(runtime, 'source.capture', {'file': file})['refs']['capture']
@@ -414,7 +432,38 @@ def execute(context, inputs):
     return root, refs, definitions, codes
 
 
-def test_installed_compositions_capture_reopen_replay_and_separate_sink(tmp_path, installed_sources):
+def test_installed_adapter_reuses_first_capture_across_workspaces(tmp_path, installed_sources, cold_adapter):
+    path, data = installed_sources['value_adapters']
+    digest = hashlib.sha256(data).hexdigest()
+    calls = []
+    captures = []
+
+    def trace(frame, event, arg):
+        if event == 'call' and frame.f_code.co_name == 'adapt_value':
+            calls.append((frame.f_globals['__name__'], frame.f_code.co_filename))
+
+    for workspace in ('first', 'second'):
+        with open_workspace(tmp_path / workspace) as runtime:
+            root = page(runtime)
+            code = publish_source(runtime, root, path, data)
+            captures.append(code['source']['object'])
+            definition = put(runtime, adapter_definition(code, 'json_to_text'))
+            placement = add('adapter', definition, {'input': value('json', 'Ada')})
+            node = edit(runtime, root, [placement])['refs']['adapter']
+            previous = sys.getprofile()
+            sys.setprofile(trace)
+            try:
+                assert runtime.evaluate({'node': node, 'port': 'value'})['value'] == value('text', 'Ada')
+            finally:
+                sys.setprofile(previous)
+            expected_module = f"_plaina_leaf_{digest}_{code['artifact_sha256']}"
+            assert calls == [(expected_module, f'capture:{captures[0]}:{digest}')]
+            calls.clear()
+            assert occurrences(runtime) == 0
+    assert captures[0] != captures[1]
+
+
+def test_installed_compositions_capture_reopen_replay_and_separate_sink(tmp_path, installed_sources, cold_adapter):
     workspace = tmp_path / 'workspace'
     sink = tmp_path / 'sink.bin'
     sink.write_bytes(b'sentinel\n')
