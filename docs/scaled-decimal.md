@@ -30,6 +30,36 @@ exactly `scale` fractional digits without an exponent or negative zero. No float
 locale or ambient Decimal context participates in conversion; integers above
 `2**53` retain their exact precision.
 
+## Reconcile scales deliberately
+
+Use `rescale_integer(integer, from_scale, to_scale, rounding)` to convert an
+existing coefficient to another declared scale. Both scales are built-in integers
+from 0 through 18. Expansion appends decimal zeros; reduction applies the explicit
+rounding policy. Equal scales preserve the coefficient exactly. Rounding must be
+one of these exact built-in Text values even for zero, equal scales or expansion:
+
+| Policy | Reduction behavior |
+| --- | --- |
+| `reject` | Fail with `invalid_command` if any nonzero precision would be lost. |
+| `toward_zero` | Discard fractional units, including for negative coefficients. |
+| `half_even` | Round to the nearest integer; a tie chooses the even integer. |
+
+```python
+from plaina.scaled_decimal import rescale_integer
+
+assert rescale_integer(123, 2, 4, "reject") == 12300
+assert rescale_integer(1200, 3, 2, "reject") == 120
+assert rescale_integer(125, 2, 1, "half_even") == 12
+assert rescale_integer(135, 2, 1, "half_even") == 14
+assert rescale_integer(-135, 2, 1, "half_even") == -14
+assert rescale_integer(-139, 2, 1, "toward_zero") == -13
+```
+
+The input and result each have at most 256 absolute decimal digits. Expansion
+that exceeds this bound fails with `size_limit`, even when the input fits.
+Rescaling uses integer arithmetic throughout and never produces negative zero.
+It does not infer a scale or attach currency ownership to a coefficient.
+
 ## Compose and retain a calculation
 
 `scaled_decimal_definition(code, operation)` accepts exactly `"parse"` or
@@ -47,6 +77,19 @@ number schema. Format reverses those types. Both `scale` ports use Math's number
 schema but consume only exact built-in integers, as does Format's `input`.
 Required inputs can be supplied through ordinary bindings/settings or explicitly
 on Run. There are no special executors or decimal state owners.
+
+`rescale_definition(code)` selects retained `execute_rescale(context, inputs)`
+using the same Code pins and pure, stateless definition contract. Its required
+`input`, `from_scale`, `to_scale` and output `value` ports use the same numeric
+schema as Parse's output; `rounding` uses the existing tagged Text schema. It has
+one null-schema `run` action and no defaults. Coefficient and scale values are
+validated as built-in integers when consumed, despite their numeric wire schema.
+
+```text
+Text("1.25") -> Parse(scale=2)
+Parse.value -> Rescale(from_scale=2, to_scale=1, rounding="half_even")
+Rescale.value -> Format(scale=1) -> Text "1.2"
+```
 
 ```text
 Text("0.10") -> Parse(scale=2) -> Add.left
@@ -71,6 +114,13 @@ with `Limits(max_bytes=65536, max_depth=16, max_values=16384)` before publicatio
 the entrypoints also bound full observations and the output map. Existing Runtime
 limits remain unchanged.
 
+Rescale validates and detaches its complete tagged helper request, full retained
+input Observations (including every Source), and complete output map with public
+`Limits(max_bytes=65536, max_depth=16, max_values=32768)`. Unsupported types,
+subclasses, cycles and malformed envelopes fail with sanitized `invalid_command`;
+invalid Unicode fails with `invalid_utf8` and budget overflow with `size_limit`.
+It returns no partial result and leaves Runtime budgets unchanged.
+
 Wrong types, invalid scale, grammar and excess fractional precision produce
 `invalid_command`. Coefficient or serialization budget overflow produces
 `size_limit`. Invalid Unicode produces `invalid_utf8`. Error messages do not echo
@@ -84,16 +134,28 @@ scale, then Run with a fresh command ID. The failure remains available after
 correction and reopen. Replaying the failed command preserves the failure;
 reusing its ID with different arguments produces `command_conflict`.
 
+Similarly, coefficient `125` rescaled from 2 to 1 with `reject` retains a failed
+execution with `invalid_command` and no output. Change only `rounding` to
+`half_even` and Run with a fresh command ID to retain integer `12`. Both
+observations keep their original input and rounding revisions across reopen;
+replaying either command returns its original evidence without evaluating the
+producers again.
+
 ## Installed verification
 
 Build a wheel from a task-owned temporary source copy using the configured
 interpreter and `pip wheel --no-index --no-deps --no-build-isolation`. Install it
-with `pip install --no-index --no-deps --target <isolated-target> <wheel>` and set
-`PYTHONPATH` to that target. Keep source in the checkout and never install the
-project into a shared dependency environment. From the checkout, run:
+with `pip install --no-index --no-deps --target <isolated-target> <wheel>`.
+Keep the wheel available for digest and member checks. Replace any source-tree
+`PYTHONPATH` with the absolute installation target for the test process and its
+children. Pytest's `-o pythonpath=` alone leaves the environment variable in
+effect. From the checkout, check that the printed module path is under the
+installation target before running the suites.
 
 ```powershell
+python -c "import plaina.scaled_decimal as decimal; print(decimal.__file__)"
 python -m pytest tests/test_scaled_decimal.py tests/test_math_nodes.py -q
+python -m pytest tests/test_scaled_decimal_rescale.py tests/test_scaled_decimal.py -q
 ```
 
 The codec suite checks literal/rational oracles, precision above `2**53`, strict
@@ -101,3 +163,11 @@ types/grammar, scales 0 and 18, coefficient and serialization boundaries, and th
 real graph above. It compares installed bytes and captured source to the candidate,
 asserts exact retained integer inputs 10/20 and Add result 30, then exercises failed
 precision, correction, reopen and command replay through FileStore and SQLite.
+The rescale suite adds literal signed tie/non-tie vectors with independent
+Fraction and local-context Decimal oracles, inclusive coefficient bounds and
+expansion overflow. Its named
+`test_installed_rescale_graph_retains_rounding_failure_correction_and_reopen`
+compares the imported Text and scaled-decimal modules with the installed
+distribution, original wheel members and checkout bytes. It captures the
+installed files through FileStore and checks that replay calls neither Text
+nor any decimal producer.
