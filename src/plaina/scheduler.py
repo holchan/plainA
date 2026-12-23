@@ -47,6 +47,7 @@ _QUEUE_REFUSALS = frozenset(
      "item_not_editable")
 )
 _MISSING = object()
+_WITHDRAWAL_FIELDS = ("id", "payload", "sequence", "queued_at")
 
 
 class DurableQueueAdapter:
@@ -672,9 +673,11 @@ class Scheduler:
 
     @staticmethod
     def _confirm_withdrawal(prior: Observation, row: dict) -> None:
-        if (row.get("state") != "cancelled" or row.get("attempts") != []
-                or any(row.get(key, _MISSING) != value for key, value in (prior.item or {}).items()
-                       if key in {"id", "sequence", "payload", "queued_at"})):
+        original = prior.item
+        if (not isinstance(original, dict)
+                or any(key not in original or key not in row or row[key] != original[key]
+                       for key in _WITHDRAWAL_FIELDS)
+                or row.get("state") != "cancelled" or row.get("attempts") != []):
             raise SchedulerError("readback does not confirm the original unclaimed withdrawal")
 
     def forget(self, item_id: str) -> Observation:

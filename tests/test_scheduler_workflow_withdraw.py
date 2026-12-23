@@ -232,6 +232,40 @@ def test_lost_ack_requires_matching_attempt_free_readback(tmp_path):
         assert queue.inspect("report") == committed
 
 
+def test_withdrawal_requires_complete_original_fields_in_ack_and_readback(tmp_path):
+    missing_fields = {"payload", "sequence", "queued_at"}
+
+    class IncompleteWithdrawal(DurableQueueAdapter):
+        omit = set(missing_fields)
+
+        def withdraw(self, item_id):
+            row = super().withdraw(item_id)
+            return {key: value for key, value in row.items() if key not in self.omit}
+
+        def inspect(self, item_id):
+            row = super().inspect(item_id)
+            if row["status"] == "cancelled":
+                return {key: value for key, value in row.items() if key not in self.omit}
+            return row
+
+    with DurableQueue(tmp_path / "withdrawal.db") as queue:
+        adapter = IncompleteWithdrawal(queue)
+        scheduler = Scheduler(adapter, lambda item: pytest.fail("unexpected callback"))
+        scheduler.admit("report", {"name": "draft"})
+        with pytest.raises(SchedulerUnknown):
+            scheduler.withdraw("report")
+        assert scheduler.inspect("report").status == "unknown"
+        with pytest.raises(SchedulerError, match="original unclaimed withdrawal"):
+            scheduler.reconcile("report", outcome="cancelled")
+        assert scheduler.inspect("report").status == "unknown"
+        adapter.omit = set()
+        result = scheduler.reconcile("report", outcome="cancelled")
+        assert result.status == "cancelled"
+        assert result.item["payload"] == {"name": "draft"}
+        assert result.item["attempts"] == []
+        scheduler.stop()
+
+
 def test_withdraw_waiting_respects_running_callback_and_unsupported_adapter(tmp_path):
     unsupported = Scheduler(QueueDouble(), lambda item: None)
     unsupported.admit("waiting", {})
