@@ -1,9 +1,14 @@
-"""Explicit current-File capture and read-only retained Text leaves."""
+"""Explicit File capture, immutable Text publication and retained Text reads."""
+
+import sqlite3
+from hashlib import sha256
 
 from plaina.api import ApiError, DispatchRefused, detached, validate_record, validate_schema
+from plaina.run_history import RunHistory
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
+from plaina.sources import SourceError, validate_owned_relative_path
 
-__all__ = ["capture_definition", "execute_capture", "execute_text"]
+__all__ = ["capture_definition", "execute_capture", "execute_text", "retain_text_definition", "execute_retain_text"]
 
 _LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 _REF = {"type": "object", "required": ["workspace", "object"],
@@ -19,18 +24,23 @@ def _tag(kind, payload):
 
 
 _JSON = _tag("json", {})
+_FILE = _tag("ref", _REF)
 _CAPTURE = _tag("capture", _REF)
 _TEXT = _tag("text", {"type": "string"})
+
+
+def _implementation(code, entrypoint):
+    code = detached(code)
+    if type(code) is not dict:
+        raise ApiError("invalid_declaration", "Capture code requires a record")
+    code["entrypoint"] = entrypoint
+    return {"kind": "python", "code": code}
 
 
 def capture_definition(code, operation):
     """Declare either leaf, pinning caller-supplied Code without reading a File."""
     if type(operation) is not str or operation not in ("capture", "text"):
         raise ApiError("invalid_declaration", "Unsupported capture operation")
-    code = detached(code)
-    if type(code) is not dict:
-        raise ApiError("invalid_declaration", "Capture code requires a record")
-    code["entrypoint"] = "execute_" + operation
     capturing = operation == "capture"
     return detached({
         "ports": [
@@ -46,7 +56,22 @@ def capture_definition(code, operation):
         "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
         "execution": {"behavior": "explicit" if capturing else "read",
                       "effects": ["local_read", "local_commit"] if capturing else ["local_read"]},
-        "implementation": {"kind": "python", "code": code},
+        "implementation": _implementation(code, "execute_" + operation),
+    })
+
+
+def retain_text_definition(code):
+    """Declare an explicit immutable File writer with its initial capture."""
+    return detached({
+        "ports": [{"id": name, "direction": direction, "type": schema, "cardinality": "one",
+                   "mode": "action" if name == "run" else "value"}
+                  for name, direction, schema in (
+                      ("run", "in", {"type": "null"}), ("content", "in", _TEXT),
+                      ("relative_path", "in", _TEXT), ("file", "out", _FILE), ("capture", "out", _CAPTURE))],
+        "defaults": {},
+        "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
+        "execution": {"behavior": "explicit", "effects": ["local_commit"]},
+        "implementation": _implementation(code, "execute_retain_text"),
     })
 
 
@@ -118,3 +143,71 @@ def execute_capture(context, inputs):
 def execute_text(context, inputs):
     """Read one retained capture without refreshing its original File."""
     return _execute(context, inputs, False)
+
+
+def _publication_outputs(runtime, args, refs):
+    if (set(refs) != {"file", "capture"} or refs["file"] == refs["capture"]
+            or any(ref["workspace"] != args["owner"]["workspace"] for ref in refs.values())):
+        raise ApiError("invalid_result", "Expected local File and capture references")
+    file, capture = refs["file"], refs["capture"]
+    digest = sha256(args["content"].encode("utf-8")).hexdigest()
+    published, initial = runtime.inspect(file), runtime.inspect(capture)
+    for snapshot in (published, initial):
+        validate_record("Snapshot", snapshot, "invalid_result")
+    body = published["body"]
+    if (published["ref"] != file or body.get("kind") != "file" or body.get("owner") != args["owner"]
+            or body.get("path") != args["relative_path"] or body.get("owned") is not True
+            or body.get("immutable") is not True or body.get("encoding") != "utf-8" or body.get("sha256") != digest):
+        raise ApiError("invalid_result", "File metadata differs from publication")
+    if initial["ref"] != capture or initial["revision"] != digest or initial["body"] != {
+            "kind": "capture", "file": file, "encoding": "utf-8", "sha256": digest,
+            "selection": None, "parent": None, "derived_from": []}:
+        raise ApiError("invalid_result", "Cannot verify initial File capture")
+    return _detach({"file": {"kind": "ref", "value": file}, "capture": {"kind": "capture", "value": capture}})
+
+
+def _publication_count(context):
+    """Pending journals block catalog reads; published Files cannot be deleted."""
+    if context.runtime.sources is None:
+        raise ApiError("unsupported_operation", "File operations are unavailable")
+    try:
+        count = context.runtime.sources.query(owner=context.instance, owned=True, limit=1)["total"]
+    except sqlite3.Error:
+        raise ApiError("conflict", "Cannot inspect owned Files") from None
+    if type(count) is not int or count < 0:
+        raise ApiError("invalid_result", "Cannot verify File count")
+    return count
+
+
+def execute_retain_text(context, inputs):
+    """Publish one literal Text value, independently of outer execution commit."""
+    refused = True
+    try:
+        inputs = _detach(inputs)
+        if type(inputs) is not dict or set(inputs) != {"content", "relative_path"}:
+            raise ApiError("invalid_selection", "Expected content and relative_path")
+        for observation in inputs.values():
+            validate_record("Observation", observation, "invalid_selection")
+            validate_schema(_TEXT, observation["value"], "invalid_selection")
+        path = validate_owned_relative_path(inputs["relative_path"]["value"]["value"])
+        command_id = "retain-text:" + context.execution["object"]
+        args = {"owner": context.instance, "relative_path": path, "content": inputs["content"]["value"]["value"],
+                "encoding": "utf-8", "immutable": True}
+        before = _publication_count(context)
+        refused = False
+        receipt = _detach(context.runtime.invoke({"id": command_id, "op": "file.create", "args": args}))
+        validate_record("Receipt", receipt, "invalid_result")
+        stored = RunHistory(context.runtime.workspace).receipt(command_id)
+        summary = {key: receipt[key] for key in ("command_id", "disposition", "refs", "cursor")}
+        summary["error_code"] = receipt["error"]["code"] if receipt["error"] else None
+        if receipt["command_id"] != command_id or stored != summary:
+            raise ApiError("invalid_result", "Unverified File receipt")
+        if receipt["disposition"] == "rejected":
+            code = receipt["error"]["code"]
+            refused = code == "path_collision" and _publication_count(context) == before
+            raise ApiError(code, "File creation rejected")
+        return _publication_outputs(context.runtime, args, receipt["refs"])
+    except (ApiError, SourceError) as error:
+        code = error.error["code"]
+        error_type = DispatchRefused if refused else ApiError
+        raise error_type(code, "Capture adapter rejected: " + code) from None
