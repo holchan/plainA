@@ -71,8 +71,8 @@ Pick declares these ports:
 | `value` | One value output | `{"kind":"json","value": selected_object}` |
 | `run` | One action input | Null schema |
 
-All three value ports use the existing generic tagged-JSON schema with unrestricted
-payload schema; object/list shapes are checked when consumed. Existing Decode
+By default all three value ports use the generic tagged-JSON schema with an
+unrestricted payload; object/list shapes are checked when consumed. Existing Decode
 JSON and Select connect under unchanged schema equality. The retained leaf
 `execute_pick(context, inputs)` receives ordinary Observations
 `{"value": envelope, "sources": [...]}` and returns `{"value": result_envelope}`.
@@ -100,6 +100,53 @@ can change at runtime; an authored Object/Merge arrangement is not required.
 Construction, publication, placement, wiring, state edits and repeated `evaluate`
 previews create no occurrences and activate no connected consumers. A value wire
 to a sink makes its value available; only an explicit sink action sends it.
+
+## Wire selected fields to an operation
+
+Use the consumer's **complete port type**, not its unwrapped payload schema.
+For example, given the published [immediate report](external-workflow.md)
+definition reference and retained Pick Code record:
+
+```python
+from plaina.json_pick import pick_definition
+
+report = runtime.inspect(report_ref)["body"]
+preconditions = next(port["type"] for port in report["ports"]
+                     if port["id"] == "preconditions")
+pick = pick_definition(code, output_type=preconditions)
+```
+
+`output_type` must declare a closed object requiring exactly `kind` and `value`,
+with `kind` fixed to `{"const":"json"}`. Pick checks the schema and copies it
+including `$defs` and local `$ref` paths. It changes only the output declaration;
+the generic inputs and whole-request limits stay the same. Runtime checks the
+actual selection against the declared type before handing it to a consumer.
+
+1. Capture a manifest with `source.capture`. Set the [retained Text](capture-nodes.md)
+   node's `capture` input to the tagged capture reference. Wire its `value` to
+   Decode JSON's `input`, then Decode JSON's `value` to Pick's `input`.
+2. Set Pick's `keys` to `{"kind":"json","value":["approved"]}`. Connect
+   Pick's `value` to the immediate operation's `preconditions` with a `current`
+   wire. Supply `in.manifest` separately, for example
+   `{"kind":"json","value":{"message":"Quarterly report","values":[7,4]}}`.
+3. Preview Pick or explicitly submit the report's `run`. A missing `approved`
+   fails selection (`invalid_selection`); `false` fails the published constraint
+   (`invalid_result`). Either rejects the report before invocation. Editing the
+   original file alone does not replace a capture.
+4. Correct the manifest to `{"approved":true,"notes":"draft"}`, capture it
+   again and use a revision-checked `graph.edit` settings change to select the
+   new capture. Preview returns only `{"approved":true}`. Submit the report with
+   a fresh command ID. The provider still checks authority and revision at use;
+   the projection is not permission. The example returns a total of `11`.
+
+After reopening, use `command_receipt` with the workspace ID and original
+command ID to recover a refusal or an accepted execution reference. For the
+accepted report, POST `{"kind":"execution_output","execution":execution_ref,
+"port":"evidence"}` to `/api/read` with the actual reference. Inspect the
+execution's `inputs.preconditions.sources` for the original capture and definition
+revisions. Reading evidence does not dispatch work. Check `dispatch` and
+`native.status` separately from local acceptance; reconcile unknown effects
+with the provider instead of submitting again.
 
 ## Retain, read, reopen and correct
 
@@ -146,6 +193,7 @@ Build/install the candidate into a dedicated temporary target as described in
 suite refuses source-tree imports. Run from the checkout:
 
 ```powershell
+python -B -m pytest tests/test_precondition_projection.py::test_pick_only_declared_preconditions_from_manifest -q -p no:cacheprovider
 python -B -m pytest tests/test_json_pick.py tests/test_node_library.py tests/test_serialization.py tests/test_definitions.py -q -p no:cacheprovider
 ```
 
