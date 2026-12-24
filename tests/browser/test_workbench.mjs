@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, beforeEach, test } from 'node:test';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { access, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -21,6 +21,7 @@ const mode = fixtureComponents.size ? `explicit ${[...fixtureComponents].join(',
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 let server, browser, profile, cdp, origin, browserExited;
 const browserErrors = [];
+const portHitsUrl = process.env.PLAINA_PORT_HITS_URL;
 
 class CDP {
   constructor(socket) {
@@ -202,7 +203,7 @@ before(async () => {
   });
   server.listen(0,'127.0.0.1'); await once(server,'listening');
   origin = `http://127.0.0.1:${server.address().port}`;
-  const scratch = process.platform === 'win32' ? 'C:/tmp' : tmpdir();
+  const scratch = process.env.PLAINA_TEST_TMPDIR || tmpdir();
   await mkdir(scratch, {recursive:true}); profile = await mkdtemp(join(scratch,'plaina-workspace-browser-'));
   browser = spawn(await executable(), ['--headless=new','--no-first-run','--no-default-browser-check','--disable-background-networking','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'], {windowsHide:true,stdio:'ignore'});
   browserExited = new Promise((resolve,reject) => {browser.once('exit',resolve); browser.once('error',reject);});
@@ -300,6 +301,7 @@ async function navigate(path) {
   await until(()=>cdp.evaluate(`location.href === ${JSON.stringify(origin+path)} && document.readyState === 'complete'`),'Page failed to load');
 }
 beforeEach(async () => {
+  if (portHitsUrl) return;
   await navigate('/blank');
   await cdp.evaluate(`(async()=>{ localStorage.clear();
     window.fetchCalls=[]; window.fetch=(...args)=>{fetchCalls.push(args[0]); throw Error('Unexpected fetch');};
@@ -343,6 +345,205 @@ async function settle(name, result) {await cdp.evaluate(`receipts[${JSON.stringi
 const status = () => cdp.evaluate(`document.querySelector('.wb-status').textContent`);
 const titleField = '.wb-toolbar label input[type="text"]';
 const noCalls = {load:[],save:[],run:[],reconcile:[]};
+
+function measurePortLayout() {
+  const rows = ['out', 'in'].map(direction => {
+    const port = document.querySelector('.plaina-canvas-port.' + direction);
+    const card = port.closest('article');
+    const bounds = port.getBoundingClientRect();
+    const scale = bounds.width / port.offsetWidth;
+    const range = document.createRange();
+    range.selectNodeContents(port);
+    const lines = [...range.getClientRects()];
+    const side = direction === 'out' ? 'right' : 'left';
+    const outward = direction === 'out' ? 1 : -1;
+    const dot = getComputedStyle(port, '::before');
+    const overhang = -parseFloat(dot[side]) * scale;
+    const anchor = {x:bounds[side], y:bounds.top + bounds.height / 2};
+    const hit = {x:anchor.x + outward * overhang / 2, y:anchor.y};
+    return {
+      node:card.dataset.node, label:port.textContent, width:card.offsetWidth, scale,
+      bounds:bounds.toJSON(), card:card.getBoundingClientRect().toJSON(), anchor, hit, lines:lines.length,
+      contained:lines.every(line => line.left >= bounds.left && line.right <= bounds.right
+        && line.top >= bounds.top && line.bottom <= bounds.bottom),
+      dotVisible:dot.content !== 'none' && dot.visibility === 'visible' && dot.opacity !== '0'
+        && parseFloat(dot.borderWidth) > 0 && overhang > 0,
+      dotHit:document.elementFromPoint(hit.x, hit.y) === port,
+    };
+  });
+  const [output, input] = rows;
+  const center = (output.card.right + input.card.left) / 2;
+  const gapHits = rows.map(row => document.elementFromPoint(center, row.anchor.y)?.className);
+  const crossHits = rows.some((row, index) => {
+    const other = rows[1 - index].card;
+    const nearSide = index === 0 ? other.left + 1 : other.right - 1;
+    return document.elementsFromPoint(nearSide, row.anchor.y).some(element =>
+      element.matches('.plaina-canvas-port') && element.dataset.node === row.node);
+  });
+  const endpoints = [...document.querySelectorAll('.plaina-canvas-edge')].map(path =>
+    [0, path.getTotalLength()].map(length => {
+      const point = path.getPointAtLength(length).matrixTransform(path.getScreenCTM());
+      return {x:point.x, y:point.y};
+    }));
+  return {rows, gapHits, crossHits, endpoints};
+}
+
+let pageWorld = null;
+async function inPage(pageFunction, ...values) {
+  if (pageWorld === null) {
+    const {frameTree} = await cdp.call('Page.getFrameTree');
+    const response = await cdp.call('Page.createIsolatedWorld', {frameId:frameTree.frame.id});
+    pageWorld = response.executionContextId;
+  }
+  const response = await cdp.call('Runtime.callFunctionOn', {
+    executionContextId:pageWorld, functionDeclaration:pageFunction.toString(),
+    arguments:values.map(value => ({value})), awaitPromise:true, returnByValue:true,
+  });
+  if (response.exceptionDetails) {
+    throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text);
+  }
+  return response.result.value;
+}
+
+function resetPageWorld() {
+  pageWorld = null;
+}
+
+function notesGraphReady() {
+  return document.readyState === 'complete'
+    && document.querySelector('.plaina-canvas-port.out')?.textContent === 'Text';
+}
+
+async function preparePortLabels(labels) {
+  const rows = [...document.querySelectorAll('.plaina-canvas-port')].map(port => ({
+    height:port.offsetHeight, minimum:Math.round(parseFloat(getComputedStyle(port).minHeight)),
+  }));
+  const state = JSON.parse(localStorage.getItem('plaina.workspace.v1'));
+  const graph = state.pages[0].graph;
+  graph.edges = [];
+  graph.nodes[1].y = 70;
+  graph.nodes.forEach((node, index) => {
+    node.ports[0].label = state.definitions[index].ports[0].label = labels[index];
+  });
+  localStorage.setItem('plaina.workspace.v1', JSON.stringify(state));
+  return rows;
+}
+
+function settledPortLayout() {
+  return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));
+}
+
+function storedGraph() {
+  return JSON.parse(localStorage.getItem('plaina.workspace.v1')).pages[0].graph;
+}
+
+
+function focusPort(direction) {
+  document.querySelector('.plaina-canvas-port.' + direction).focus();
+}
+
+if (portHitsUrl) test('long port labels keep the gap clear', async context => {
+  assert.equal(fixtureComponents.size, 0, 'Port hits require real components');
+  const commands = [];
+  cdp.socket.addEventListener('message', event => {
+    const message = JSON.parse(event.data);
+    if (message.method === 'Network.requestWillBeSent') {
+      const url = new URL(message.params.request.url);
+      if (url.pathname === '/api/command') commands.push(url.href);
+    }
+  });
+  await cdp.call('Network.enable');
+  await cdp.call('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
+  await cdp.call('Page.navigate', {url:portHitsUrl});
+  await until(() => inPage(notesGraphReady), 'Packaged notes graph did not open');
+  const labels = ['out.' + 'result_'.repeat(13), 'in.' + 'request_'.repeat(12)];
+  await button('Save');
+  const shortRows = await inPage(preparePortLabels, labels);
+  await button('Load');
+  assert.equal(await status(), 'Loaded workspace.');
+  assert.equal(shortRows.length, 2);
+  for (const row of shortRows) assert.equal(row.height, row.minimum);
+
+  async function checkLayout(stage, wired) {
+    await inPage(settledPortLayout);
+    const {rows, gapHits, crossHits, endpoints} = await inPage(measurePortLayout);
+    const [output, input] = rows;
+    const gap = input.card.left - output.card.right;
+    context.diagnostic(stage + ': gap ' + gap + 'px, hits ' + gapHits + ', lines '
+      + rows.map(row => row.lines) + ', endpoints ' + JSON.stringify(endpoints));
+    const screenshot = await cdp.call('Page.captureScreenshot');
+    await writeFile(join(process.env.PLAINA_TEST_TMPDIR, 'ports-' + stage + '.png'), Buffer.from(screenshot.data, 'base64'));
+    assert.ok(gap > 0);
+    if (!wired) assert.deepEqual(gapHits, ['plaina-canvas-viewport', 'plaina-canvas-viewport']);
+    assert.equal(crossHits, false, 'No port may intercept hits on the opposite card');
+    assert.deepEqual(rows.map(row => row.node), ['notes-text', 'notes-display']);
+    assert.deepEqual(rows.map(row => row.label), labels);
+    const tree = await cdp.call('Accessibility.getFullAXTree');
+    const names = tree.nodes.filter(node => node.role.value === 'button').map(node => node.name?.value);
+    assert.ok(names.includes('Output ' + labels[0]) && names.includes('Input ' + labels[1]));
+    for (const row of rows) {
+      assert.equal(row.width, 180);
+      assert.ok(row.bounds.left >= row.card.left && row.bounds.right <= row.card.right);
+      assert.ok(row.lines > 1 && row.contained, row.node + ' text must wrap within its row');
+      assert.ok(row.dotVisible && row.dotHit, row.node + ' dot must be reachable outside the row');
+    }
+    assert.equal(endpoints.length, wired ? 1 : 0);
+    if (wired) endpoints[0].forEach((point, index) => {
+      const anchor = rows[index].anchor;
+      assert.ok(Math.hypot(point.x - anchor.x, point.y - anchor.y) <= 2, stage + ': wire end ' + index);
+    });
+    return {output, input, gap};
+  }
+
+  const edges = async () => {
+    await button('Save');
+    const graph = await inPage(storedGraph);
+    return graph.edges.map(({source,target}) => ({source,target}));
+  };
+  const expected = [{source:{node:'notes-text',port:'text'}, target:{node:'notes-display',port:'text'}}];
+  assert.deepEqual(await edges(), []);
+  const initial = await checkLayout('initial', false);
+  assert.equal(initial.gap, 130);
+  const placed = await inPage(storedGraph);
+  assert.deepEqual(placed.nodes.map(node => [node.x, node.y]), [[60,70], [370,70]]);
+  await click('.plaina-canvas-fit');
+  const fit = await checkLayout('fit', false);
+  assert.notEqual(fit.output.scale, initial.output.scale);
+  await click('.plaina-canvas-zoom-out');
+  const {output, input} = await checkLayout('zoom', false);
+  assert.ok(output.scale < fit.output.scale);
+  await cdp.call('Input.dispatchMouseEvent', {type:'mousePressed', ...output.hit, button:'left', clickCount:1});
+  await cdp.call('Input.dispatchMouseEvent', {type:'mouseMoved', ...input.hit, button:'left', buttons:1});
+  await cdp.call('Input.dispatchMouseEvent', {type:'mouseReleased', ...input.hit, button:'left', clickCount:1});
+  assert.deepEqual(await edges(), expected);
+  await checkLayout('drag', true);
+  await click('.plaina-canvas-edge');
+  await click('.plaina-canvas-delete');
+  assert.deepEqual(await edges(), []);
+  for (const direction of ['out', 'in']) {
+    await inPage(focusPort, direction);
+    await key('Enter');
+  }
+  assert.deepEqual(await edges(), expected);
+  await checkLayout('keyboard', true);
+  await button('Save');
+  assert.equal(await status(), 'Saved workspace.');
+  const saved = await inPage(storedGraph);
+  await button('Load');
+  assert.equal(await status(), 'Loaded workspace.');
+  assert.deepEqual(saved.edges.map(({source,target}) => ({source,target})), expected);
+  assert.deepEqual(saved.nodes.map(node => node.ports[0].label), labels);
+  resetPageWorld();
+  await cdp.call('Page.reload');
+  await until(() => inPage(notesGraphReady), 'The default graph did not reopen');
+  await button('Load');
+  assert.equal(await status(), 'Loaded workspace.');
+  assert.deepEqual((await inPage(storedGraph)).nodes.map(node => node.ports[0].label), labels);
+  await checkLayout('loaded', true);
+  assert.deepEqual(await edges(), expected);
+  assert.deepEqual(commands, []);
+});
+
 async function addText() { await replace('.wb-palette input', 'Text'); await key('Enter'); }
 
 async function workspaceStyles() {
