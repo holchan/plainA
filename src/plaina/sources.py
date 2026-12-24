@@ -85,8 +85,9 @@ def _selection(value):
     return {"start": start, "end": end}
 
 
-def _capture_catalog_parameters(workspace, *, file=None, parent=None, offset=0, limit=50):
-    for ref in (file, parent):
+def _capture_catalog_parameters(workspace, *, file=None, parent=None, derived_from=None,
+                               offset=0, limit=50):
+    for ref in (file, parent, derived_from):
         if ref is not None:
             _fields(ref, {"workspace", "object"})
             _text(ref["workspace"], nonempty=True)
@@ -260,20 +261,21 @@ def execute_catalog(context, inputs):
     return {"value": {"kind": "json", "value": detached(response)}}
 
 
-def _capture_catalog_request_type(*, include_parent=True):
+def _capture_catalog_request_type(*, include_parent=True, include_derived_from=True):
     fields = ("file", "offset", "limit") + (("parent",) if include_parent else ())
+    fields += (("derived_from",) if include_derived_from else ())
     return {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
             "properties": {"kind": {"const": "json"}, "value": {
                 "type": "object", "additionalProperties": False,
                 "properties": {name: {} for name in fields}}}}
 
 
-def capture_catalog_definition(code, *, include_parent=False):
-    """Declare a metadata reader; opt into parent requests for new connections.
+def capture_catalog_definition(code, *, include_parent=False, include_derived_from=False):
+    """Declare a metadata reader with independently optional lineage filters.
 
     Keep the default port schema identical to existing request producers because
-    graph bindings require exact schema equality. Both declarations use the same
-    read implementation and metadata page contract.
+    graph bindings require exact schema equality. Either filter can be enabled
+    without changing the other or the shared metadata page contract.
     """
     from plaina.api import ApiError, detached, validate_record
 
@@ -281,12 +283,15 @@ def capture_catalog_definition(code, *, include_parent=False):
     validate_record("Code", code, "invalid_declaration")
     if type(include_parent) is not bool:
         raise ApiError("invalid_declaration", "include_parent must be a built-in bool")
+    if type(include_derived_from) is not bool:
+        raise ApiError("invalid_declaration", "include_derived_from must be a built-in bool")
     if code["entrypoint"] != "execute_capture_catalog":
         raise ApiError("invalid_declaration", "Capture catalog requires execute_capture_catalog")
     return {"ports": [
         {"id": "run", "direction": "in", "mode": "action", "cardinality": "one", "type": {"type": "null"}},
         {"id": "request", "direction": "in", "mode": "value", "cardinality": "one",
-         "type": _capture_catalog_request_type(include_parent=include_parent)},
+         "type": _capture_catalog_request_type(include_parent=include_parent,
+                                               include_derived_from=include_derived_from)},
         {"id": "value", "direction": "out", "mode": "value", "cardinality": "one",
          "type": {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
                   "properties": {"kind": {"const": "json"}, "value": {}}}}],
@@ -541,14 +546,20 @@ class FileStore:
                                  "body": self._file_metadata(row)} for row in rows],
                     "total": total, "offset": offset, "limit": limit}
 
-    def query_captures(self, *, file=None, parent=None, offset=0, limit=50):
+    def query_captures(self, *, file=None, parent=None, derived_from=None, offset=0, limit=50):
         """Observe a live ID-ordered page of retained metadata, without bodies."""
-        _capture_catalog_parameters(self.workspace, file=file, parent=parent, offset=offset, limit=limit)
+        _capture_catalog_parameters(self.workspace, file=file, parent=parent,
+                                    derived_from=derived_from, offset=offset, limit=limit)
         clauses, parameters = [], []
         for column, ref in (("file_id", file), ("parent", parent)):
             if ref is not None:
                 clauses.append(column + "=?")
                 parameters.append(ref["object"])
+        if derived_from is not None:
+            clauses.append("EXISTS (SELECT 1 FROM json_each(source_captures.derivation) AS lineage "
+                           "WHERE json_extract(lineage.value, '$.workspace')=? "
+                           "AND json_extract(lineage.value, '$.object')=?)")
+            parameters.extend((derived_from["workspace"], derived_from["object"]))
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self._transaction() as db:
             total = db.execute("SELECT count(*) FROM source_captures" + where, parameters).fetchone()[0]
