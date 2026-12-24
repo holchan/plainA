@@ -8,8 +8,9 @@ The runtime provides the `plaina.local/1` interface.
 `describe()` reports available operations, limits and disabled capabilities.
 `require_capabilities(runtime, interface_sha256, operations)` rejects a mismatched
 interface checksum or unavailable required operation before author code runs.
-The command receipt read changes the interface checksum. The new runtime
-accepts previously supported pins for existing operations. Persisted
+The optional composition entry action changes the interface checksum. This runtime
+accepts previously supported pins for existing calls, including receipt recovery
+with `309acdcc405f5bee0d0368679ba35f2f56acbbd718259024d3ed87d3d581e416`. Persisted
 declarations need no migration. To require specific
 edit commands, use `require_capabilities(runtime, INTERFACE_SHA256, ["graph.edit"],
 graph_edits=["settings", "disconnect", "unroute"])`, importing `INTERFACE_SHA256` from
@@ -71,6 +72,58 @@ their combined sources. `Port.type` validates each element. Explicit submission
 of a `many` input is currently unsupported; use graph bindings. Many output
 ports are refused at declaration time.
 
+### Run a named action on an editable composition
+
+Check `runtime.describe()["capabilities"].get("composition_entry_action", False)`
+before using `entry_action`. With only `name`, a new composition has no ports.
+An `entry_action` is a nonempty string and declares exactly one input action
+with null type and cardinality `one`. It creates no routes. Submitting that
+action follows only authored routes, never every node on the page.
+
+For example, start with `title_definition`, a published Text DefinitionRef
+(`{"ref": ref, "revision": runtime.inspect(ref)["revision"]}`). Send these
+commands via `runtime.invoke` or post the same records to `/api/command`:
+
+```python
+created = runtime.invoke({"id": "report", "op": "composition.create",
+                          "args": {"name": "Report", "entry_action": "build"}})
+root = created["refs"]["composition"]
+page = runtime.inspect(root)["body"]
+wired = runtime.invoke({"id": "wire-title", "op": "graph.edit", "args": {
+    "composition": root, "expected_revision": page["graph_revision"],
+    "edits": [
+        {"kind": "add", "child": {"key": "title", "definition": title_definition,
+          "settings": {}, "initial_state": {"text": "Report title"}}},
+        {"kind": "route", "route": {"edge": "produce", "gate": None,
+          "source": {"child": "$entry", "port": "build"},
+          "target": {"child": "title", "port": "run"}}},
+    ]}})
+if wired["error"]:
+    raise RuntimeError(wired["error"])
+page = runtime.inspect(root)["body"]
+submission = {"id": "build-1", "op": "execution.submit", "args": {
+    "target": {"node": root, "port": "build"}, "inputs": {}, "parent": None,
+    "expected_definition": page["definition"]["revision"]}}
+receipt = runtime.invoke(submission)
+```
+
+Use the graph revision for editing and the resulting definition revision for
+submission. A stale revision returns `conflict`; submitting an undeclared
+action returns `missing_port`. Neither admits an execution. Reinspect before
+correcting the command with a fresh ID. An identical `build-1` delivery returns
+the original receipt, not a second occurrence.
+
+After reopening, recover `build-1` as described below. Its execution ref names
+the **root**. Inspect that execution's `closure` ref for the captured graph.
+Use `RunHistory(runtime.workspace).page(parent=root_execution)` from
+`plaina.run_history` or `/api/telemetry` to find the child with parent edge
+`produce`, iteration `0`. Read `execution_output` on the **child** (`value`
+for Text, `evidence` for an external operation). A later `adopt` edit can
+replace a compatible external definition for the next deliberate submission;
+it does not change the earlier closure, consumed observations or provider result.
+The embedding host supplies live operations via `open_workspace(..., capabilities=...)`;
+reading saved evidence requires no live provider.
+
 ### Recover a lost command acknowledgement
 
 Keep the workspace ID and exact command ID before submitting. If the reply is
@@ -84,8 +137,8 @@ lost, reopen the same workspace and pass this request to `runtime.read` or
 Replace `workspace-example` with the original workspace ID. Both IDs must be
 nonempty strings; whitespace is significant. Extra or malformed fields return
 `invalid_command` (400), and a different workspace returns `missing_reference`
-(404). Require this version's `INTERFACE_SHA256` with `require_capabilities`
-when relying on the new read; earlier hosts do not support it.
+(404). Require the current interface pin or the receipt-read pin above with
+`require_capabilities` when relying on this read.
 
 The JSON observation has empty `sources`. Its `value.value` contains `workspace`,
 `command_id` and `receipt`. A stored receipt reports `command_id`, `disposition`
