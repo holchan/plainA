@@ -36,6 +36,14 @@ class ViewSnapshot:
     state: dict
 
 
+@dataclass(frozen=True)
+class ViewReconciliation:
+    """Read-only evidence about whether a proposed presentation was published."""
+
+    status: str
+    snapshot: ViewSnapshot
+
+
 # Concrete dataclass annotations and absolute imports also support this module's
 # exact bytes in the retained leaf loader, which does not register a module.
 _ADAPTER_LIMITS = Limits(max_bytes=65_536, max_depth=16, max_values=16_384)
@@ -236,7 +244,7 @@ def _writer_lock(path: Path):
 
 
 class ViewStateStore:
-    """One JSON file. Construction does no I/O; only load/save touch storage."""
+    """One JSON file. Construction does no I/O; operations explicitly read/write storage."""
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = Path(os.path.abspath(path))
@@ -301,3 +309,18 @@ class ViewStateStore:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
         return ViewSnapshot(revision, proposed)
+
+    def reconcile(self, state: dict, *, expected_revision: str | None) -> ViewReconciliation:
+        """Classify an unacknowledged save without retrying or changing storage."""
+        if expected_revision is not None and not _revision(expected_revision):
+            raise ViewStateError("invalid_revision", "expected_revision")
+        proposed, encoded = _prepare_save(state, "0" * 32)
+        current = self.load()
+        _, current_encoded = _prepare_save(current.state, "0" * 32)
+        if current.revision != expected_revision and current_encoded == encoded:
+            status = "applied"
+        elif current.revision == expected_revision:
+            status = "absent"
+        else:
+            status = "conflict"
+        return ViewReconciliation(status, current)

@@ -24,6 +24,9 @@ try:
 except ViewStateError as error:
     if error.code in {"busy", "conflict"}:
         current = store.load()  # Reconcile current.state with the unsaved draft.
+    elif isinstance(error, OSError):
+        result = store.reconcile(snapshot.state, expected_revision=snapshot.revision)
+        # Offer a retry only after inspecting result.status and result.snapshot.
     else:
         raise
 else:
@@ -38,6 +41,16 @@ detached; editing it does not autosave. `save(state, *, expected_revision)` retu
 a new detached snapshot only after replacement succeeds. The revision argument
 is mandatory; `None` means create only. Every save gets a new opaque revision,
 even for equal state. Do not manufacture tokens or substitute an execution revision.
+
+If a save's acknowledgement is lost (for example, an `OSError` is raised around
+publication), `reconcile(state, *, expected_revision)` performs one read and does
+not retry or write. It returns `ViewReconciliation(status, snapshot)`: `applied`
+means the current revision changed and contains the exact proposed state, `absent`
+means the expected revision is still current (including an absent create-only
+file), and `conflict` means another current state/revision won. Inspect the
+returned detached snapshot before deciding whether to offer a retry. Invalid
+proposals/revisions and malformed current files remain errors; reconciliation
+does not include the draft in its result.
 
 IDs are opaque strings scoped by the caller to this workspace. The store retains
 references without checking that targets still exist. The renderer owns missing
