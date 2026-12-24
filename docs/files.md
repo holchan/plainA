@@ -221,10 +221,10 @@ its request or completing host-owned recovery permits a later occurrence.
 
 ## Rediscover retained captures
 
-Use `store.query_captures(*, file=None, parent=None, offset=0, limit=50)` to discover retained
+Use `store.query_captures(*, file=None, parent=None, derived_from=None, offset=0, limit=50)` to discover retained
 passages without rereading their bodies or current external files. `file=None`
 includes every capture, including captures retained without a File (for example,
-derived text or retained node source). File and parent filters are exact
+derived text or retained node source). Each non-null filter requires an exact
 `{"workspace": "...", "object": "..."}` Ref in the same workspace. A foreign Ref
 gives `missing_reference`; a valid unknown local Ref gives an empty page.
 Malformed Ref shapes or non-string/empty Ref fields give `invalid_command`, and
@@ -232,11 +232,18 @@ unpaired Unicode surrogates give `invalid_utf8`, before SQL is queried.
 
 `parent=parent_ref` selects only immediate children whose stored `parent` is that
 capture. It excludes the parent itself, grandchildren and captures that merely
-list it in `derived_from`. File and parent filters combine with AND. Omitted or
+list it in `derived_from`. Omitted or
 null `parent` imposes no parent restriction; it does not select only root captures.
 For example, `store.query_captures(file=file_ref, parent=parent_ref, limit=10)`
 browses that parent's immediate descendants within one File. This is metadata
 selection, without ancestry traversal or capture-body resolution.
+
+`derived_from=manifest_ref` selects captures whose stored contributor list
+contains that exact capture Ref, not another Ref with identical bytes. A request
+from `[manifest_ref, manifest_ref]` appears once with both references intact.
+A parent-only child and a capture derived only from that request do not match.
+Omitting `derived_from` or passing `None` imposes no contributor restriction.
+File, parent and contributor filters combine with AND before counting and paging.
 
 `offset` is a nonnegative built-in integer and `limit` is a built-in integer in
 1..100, inclusive. Booleans, subclasses and other numeric types are refused with
@@ -297,10 +304,21 @@ schemas; an existing producer can keep its original declaration or be republishe
 with the extended schema together with its consumer. Previously retained code
 and definitions remain pinned; publication does not rewrite saved executions.
 
+To find requests prepared from a manifest excerpt, publish
+`capture_catalog_definition(code, include_derived_from=True)` and set `request`
+to `{"kind":"json","value":{"derived_from":manifest_ref,"limit":1}}`.
+This adds `derived_from` (schema `{}`) independently of `include_parent`;
+enable both flags to filter by both relationships. A wired request producer
+must declare the same optional fields. Connect `value` to Select with path
+`["entries", 0]` on a nonempty page. Compare the Ref and digest with the Text
+input capture on the operation that consumed Join's output. The capture remains
+readable after deleting the original. Run the catalogue explicitly and read its
+`execution_output` to keep the original page and total; evaluating again shows
+current matches without rerunning the operation.
+
 The request Value is `{"kind":"json","value":{"file":file_ref,"parent":parent_ref,
-"offset":0,"limit":10}}`, inside the ordinary input Observation. On the parent-enabled
-declaration only `file`,
-`parent`, `offset` and `limit` are accepted. `{}` uses the direct API defaults;
+"offset":0,"limit":10}}`, inside the ordinary input Observation. With only `include_parent=True`,
+`file`, `parent`, `offset` and `limit` are accepted. `{}` uses the direct API defaults;
 explicit `file:null` imposes no File restriction and `parent:null` imposes no parent
 restriction. The output is
 `{"kind":"json","value":page}`. The complete bounded request is validated and
