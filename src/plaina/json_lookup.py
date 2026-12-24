@@ -1,6 +1,6 @@
 """Bounded literal JSON lookup with an explicitly supplied fallback."""
 
-from plaina.api import ApiError, detached
+from plaina.api import ApiError, check_schema, detached
 from plaina.json_exists import path_exists
 from plaina.node_library import execute_select
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
@@ -50,16 +50,27 @@ def lookup_value(value, path, fallback):
     return _copy(result)["value"]
 
 
-def lookup_definition(code):
-    """Declare a stateless pure leaf using a detached caller Code record."""
+def lookup_definition(code, *, input_schema=None):
+    """Declare a pure Lookup, optionally matching an exact tagged JSON port."""
     code = detached(code)
     code["entrypoint"] = "execute_lookup"
     schema = {"type": "object", "required": ["kind", "value"],
               "additionalProperties": False,
               "properties": {"kind": {"const": "json"}, "value": {}}}
+    if input_schema is None:
+        input_schema = schema
+    else:
+        input_schema = detached(input_schema)
+        check_schema(input_schema)
+        if (type(input_schema) is not dict or input_schema.get("type") != "object"
+                or input_schema.get("additionalProperties") is not False
+                or set(input_schema.get("required", [])) != {"kind", "value"}
+                or set(input_schema.get("properties", {})) != {"kind", "value"}
+                or input_schema["properties"]["kind"] != {"const": "json"}):
+            raise ApiError("invalid_declaration", "Lookup requires a closed tagged JSON input schema")
     return detached({
         "ports": [
-            {"id": name, "direction": "in", "type": schema,
+            {"id": name, "direction": "in", "type": input_schema if name == "input" else schema,
              "cardinality": "one", "mode": "value"}
             for name in ("input", "path", "fallback")
         ] + [
