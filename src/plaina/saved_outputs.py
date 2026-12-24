@@ -1,11 +1,12 @@
 """Ordinary read nodes for exact saved execution outputs."""
 
-from plaina.api import ApiError, detached, validate_record
+from plaina.api import ApiError, check_schema, detached, validate_record
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
 
 _REQUEST_LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 _KINDS = {"text", "json", "ref", "capture"}
+_UNSET = object()
 
 
 def _bounded_copy(value, *, selection=False):
@@ -37,14 +38,30 @@ def _ref_value_type(kind):
     return _value_type(kind, ref)
 
 
-def saved_output_definition(code, kind):
+def _json_output_type(schema):
+    schema = detached(schema)
+    check_schema(schema)
+    if (type(schema) is not dict or schema.get("type") != "object"
+            or schema.get("additionalProperties") is not False
+            or set(schema.get("required", ())) != {"kind", "value"}
+            or set(schema.get("properties", {})) != {"kind", "value"}):
+        raise ApiError("invalid_declaration", "Expected a complete tagged JSON Value schema")
+    tag = schema["properties"]["kind"]
+    if type(tag) is not dict or tag.get("const") != "json":
+        raise ApiError("invalid_declaration", "Saved JSON output must declare kind as constant json")
+    return schema
+
+
+def saved_output_definition(code, kind, *, value_schema=_UNSET):
     """Declare a typed reader for one exact saved execution output port.
 
-    The selected kind is captured in the retained entrypoint. Constructing the
-    definition only copies its code record; publication and reads belong to Runtime.
+    The entrypoint fixes the kind. JSON readers can pin a complete Value
+    schema; Runtime checks the selected observation against the output port.
     """
     if type(kind) is not str or kind not in _KINDS:
         raise ApiError("invalid_declaration", "Unsupported saved output value kind")
+    if value_schema is not _UNSET and kind != "json":
+        raise ApiError("invalid_declaration", "Only saved JSON readers accept a value schema")
     code = detached(code)
     code["entrypoint"] = "execute_" + kind
     # The request is deliberately a generic tagged JSON value.  Its exact
@@ -53,7 +70,7 @@ def saved_output_definition(code, kind):
     request_type = _value_type("json", {})
     output_type = {
         "text": _value_type("text", {"type": "string"}),
-        "json": _value_type("json", {}),
+        "json": _value_type("json", {}) if value_schema is _UNSET else _json_output_type(value_schema),
         "ref": _ref_value_type("ref"),
         "capture": _ref_value_type("capture"),
     }[kind]

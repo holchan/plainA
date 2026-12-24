@@ -61,6 +61,38 @@ Ref and capture readers return the saved identity without dereferencing its
 target. A saved successful decision is data; reading it grants no fresh dispatch
 permission and establishes no provider completion.
 
+## Wire retained JSON to a typed input
+
+The default JSON reader declares any JSON payload. For a consumer with a
+narrower input, publish a reader with that input's **complete tagged Value
+schema**, not just its payload schema. For example, given a published
+[Inspect definition](external-nodes.md), its DefinitionRef `inspect_ref` and
+the retained reader code record `code`:
+
+```python
+from plaina.saved_outputs import saved_output_definition
+
+body = runtime.inspect(inspect_ref["ref"])["body"]
+prior = next(port["type"] for port in body["ports"] if port["id"] == "prior")
+reader = saved_output_definition(code, "json", value_schema=prior)
+```
+
+Publish `reader` and place it like any other definition. Set its `request` to
+`{"kind": "json", "value": {"execution": original_execution_ref, "port": "evidence"}}`
+or wire an editable selector that returns this Value. Connect `value` to
+Inspect's `prior` with a `current` binding. The same output can feed Cancel's
+`prior`. Preview the reader after reopening without a provider: it returns
+the saved request, handle and status, not a live status check. To inspect
+the job, reopen with the matching capability and explicitly run Inspect.
+Inspect retains its own observation without changing the original evidence.
+
+`value_schema` is keyword-only and JSON-only. It must declare a closed object
+with required `kind` (constant `json`) and `value` properties. The reader copies
+the supported schema intact, including local `$defs` and `$ref`. It never infers
+a schema from history or converts values. Selecting a saved scalar such as `7`
+for an object input fails with `invalid_result` before dispatch. Correct the
+selector to the original execution and port, then preview again.
+
 ## Evidence, capture and reopening
 
 The reader delegates once to `Runtime.read(kind="execution_output")`, preserving
@@ -116,7 +148,7 @@ Build a wheel from a task-owned temporary source copy, then install with
 declared dependency interpreter. Set `PYTHONPATH` to that target before running:
 
 ```text
-python -B -m pytest tests/test_saved_outputs.py tests/test_node_library.py tests/test_run_history.py tests/test_runtime.py tests/test_definitions.py -q -p no:cacheprovider
+python -B -m pytest tests/test_saved_outputs.py tests/test_saved_output_schema_wire.py tests/test_node_library.py tests/test_run_history.py tests/test_runtime.py tests/test_definitions.py -q -p no:cacheprovider
 ```
 
 The saved-output suite requires a non-null artifact identity, compares installed
