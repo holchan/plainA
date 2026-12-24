@@ -1,8 +1,9 @@
-# JSON Pointer strings and literal tokens
+# JSON Pointer strings, literal tokens and Select paths
 
 Use `plaina.json_pointer` to prepare RFC 6901 string representations for request
-metadata, or inspect supplied pointer Text as JSON token data. These operations
-do no document lookup, URI-fragment decoding or reference resolution.
+metadata, inspect supplied pointer Text as JSON token data, or verify an address
+against a JSON document. The string codecs do no document lookup. None of these
+operations resolves URIs or decodes URI fragments.
 
 `encode_pointer(tokens)` accepts a built-in list of at most 32 built-in Unicode
 strings. `decode_pointer(text)` accepts a built-in string and returns a fresh
@@ -114,9 +115,41 @@ Saved-output reads and identical command replay do not reevaluate the codec or
 activate consumers. Changed arguments under an old ID give `command_conflict`.
 Always use a fresh ID for a deliberate run after editing.
 
+## Select a check from a saved report
+
+For a manifest address such as `/checks/1`, use `path_definition(code)` rather
+than Decode Pointer. Publish it with the installed `plaina.json_pointer` capture
+as above. This pure leaf has no effects or settings. Its `execute_path` entrypoint
+accepts `document` (tagged JSON) and `pointer` (tagged Text). Its `value` output
+has the exact tagged array schema required by Select's `path` input.
+
+1. Choose the successful external execution Ref from its receipt. Set the
+   [saved JSON reader](saved-outputs.md)'s `request` setting to tagged JSON with
+   payload `{"execution":{"workspace":"workspace-id","object":"execution-id"},"port":"out.report"}`.
+   Use the actual Ref, not the command ID or the producer instance.
+2. Wire the reader's `value` to both `document` and Select's `input`. Connect a
+   Text node containing the manifest address to `pointer`, and the resolver's
+   `value` to Select's `path`. Use current-value wires throughout.
+3. For `{"checks":["parse","sum","retain"],"01":"literal"}`, evaluating Select's
+   `value` after reopening returns tagged JSON `"sum"` without submitting work.
+   Run the resolver and Select separately to retain `["checks",1]` and `"sum"`
+   with the original report Sources. Neither action invokes the external node.
+
+The resolver calls `decode_pointer` once and checks each step. Object members
+stay literal strings, so `/01` selects `"literal"`. Arrays require `0` or an
+in-bounds ASCII decimal index with no leading zero. Missing members, traversal
+through scalars, `/checks/01`, `/checks/-` and out-of-range indices fail with
+`invalid_selection`. The empty pointer gives `[]` and selects the entire document.
+
+If an address is invalid, run the resolver itself to retain the admitted failure
+with null outputs. Select may instead refuse before admission while resolving
+its inputs. Reopen, correct the Text, then submit fresh command IDs. Read the
+old execution by its original Ref to inspect the failure; do not rerun the report.
+
 ## Limits and failure recovery
 
-The complete combined tagged request (`{"input": tagged_value}`) is validated
+The complete tagged request (`{"input": tagged_value}` for a codec, or both
+`document` and `pointer` tagged values together for the resolver) is validated
 and detached before conversion, including later/unused nested payload data.
 The complete tagged output is validated under the same public serialization
 `Limits(max_bytes=65536, max_depth=16, max_values=16384)`. JSON punctuation,
