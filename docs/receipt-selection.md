@@ -80,3 +80,52 @@ The full input map, including the request observation and sources, is bounded
 at 65,536 UTF-8 JSON bytes, depth 16 and 16,384 values. The lookup reply and
 combined output map each allow 1 MiB, depth 64 and 100,000 values, subject to
 Runtime budgets. Invalid Unicode and overflow fail without truncation.
+
+## Recover a report when the writer lost the File reply
+
+The Text writer can lose the reply **after** `file.create` was accepted.
+The outer writer execution can still be `interrupted` with `unknown` dispatch
+and null outputs. The execution selector cannot recover a port the writer
+never saved. Look up the inner publication decision instead. This does not
+settle the outer execution or authorize another publication.
+
+Publish and place these two local readers using the same steps as above,
+with Code records for `plaina.receipt_selection` and `plaina.capture_nodes`:
+
+```python
+from plaina.receipt_selection import publication_receipt_definition
+from plaina.capture_nodes import capture_definition
+
+selector_body = publication_receipt_definition(selector_code)
+reader_body = capture_definition(capture_code, "text")
+```
+
+Set `selector.request` to exactly the workspace and inner command ID, with
+the same request limits as above. For the Text writer, use `retain-text:`
+followed by the writer execution Ref's `object`, not its submission ID:
+
+```json
+{"kind":"json","value":{"workspace":"workspace-example","command_id":"retain-text:execution-example"}}
+```
+
+Connect `selector.capture` to `reader.capture` with `read: "current"`.
+Check `selector.ready` before evaluating `reader.value` via `/api/evaluate`.
+The reader returns the retained Text even if `reports/alpha.txt` has changed
+on disk. Neither node refreshes the path, invokes a provider or sends a command.
+
+`decision` preserves the original `command_receipt` result. Only an accepted,
+error-free decision naming exactly a local File and capture can yield `ready:
+true`. The selector checks both identities, immutable ownership, the full
+underived capture's File link, SHA-256 and revision. A path, ID prefix or
+equal content alone is not proof. `pair` then holds the two Refs as JSON
+`{file, capture}`; `file` and `capture` also carry typed values.
+
+Missing, rejected and unrelated decisions remain distinguishable in `decision`.
+They yield `ready: false`, JSON null `pair` and no typed outputs. Following
+an absent port returns `missing_port`. A foreign workspace fails with
+`missing_reference`. Reconcile missing or inconsistent evidence before acting.
+
+To preserve the lookup, explicitly run `selector.run` as described above.
+After editing the selector or reopening, inspect that lookup execution for
+its request and definition revision. Use `/api/read` with `kind: "execution_output"`,
+that execution Ref and `port: "pair"` to recover the earlier choice.
