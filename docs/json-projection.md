@@ -134,6 +134,42 @@ outputs and sanitized `size_limit`. Correct the producer or fallback through
 ordinary public state/graph commands and submit a fresh command ID. The
 corrected run can succeed while the original failed evidence survives reopen.
 
+## Select reports that supplied a field
+
+Use `plaina.json_projection.presence_definition(code)` when a null fallback
+would hide the difference between an omitted field and an explicit null. This
+pure leaf takes generic tagged JSON on `input` and `path`. Its `presence` output
+is generic tagged JSON, compatible with `plaina.json_mask.mask_definition`:
+
+```text
+Saved JSON output.value -> Projection.input
+Saved JSON output.value -> Mask.input
+Projection.presence -> Mask.mask
+```
+
+For example, select the same saved report array on both input wires:
+
+```json
+[{"job":"A","report":{"result":null}}, {"job":"B","report":{}},
+ {"job":"C","report":{"result":false}}, {"job":"D","report":{"result":0}}]
+```
+
+Set `Projection.path` to `{"kind":"json","value":["report","result"]}`.
+`project_values_or` with fallback null gives `[null,null,false,0]`, while
+`project_presence` gives `[true,false,true,true]`. `Mask.value` keeps the
+complete rows A, C and D in order, including the original null, false and zero.
+Empty strings and containers are present too. `[]` selects each row itself;
+`["a.b",0]` tests index zero under the literal key `a.b`. Wrong containers,
+missing keys and out-of-range indices give false. A Boolean path segment gives
+`invalid_command` even with no rows; correct the path before previewing again.
+The strict projection's combined request limits and optional projection's
+tagged result and Runtime provenance limits apply.
+
+To preserve the decisions, submit `Projection.run` and read its `presence`
+execution output. Submit `Mask.run` separately to retain the selected rows.
+Reading these saved outputs after changing the selector does not run the
+producer. Presence says nothing about provider success or handle usability.
+
 ## Compose, retain and correct
 
 Publish captured source for installed `plaina.text`, `plaina.node_library` and
