@@ -220,6 +220,41 @@ failed evidence with no output. Correct the limit or native problem and submit
 a new deliberate Run; there are no hidden scan retries, and prior failures stay
 available.
 
+## Wire one file by basename
+
+When the full tree is too large to return, publish `unique_file_definition(code)`
+from the same retained module. Its `execute_unique_file` read node accepts this
+`request`:
+
+```json
+{"kind":"json","value":{"path":"C:\\reports","basename":"manifest.json","max_entries":512,"max_depth":16}}
+```
+
+Wire `value` directly to `reference_definition(code).path` (the File registration
+node's Text input). With 400 unrelated files and just `incoming/manifest.json`,
+preview returns Text `C:\reports\incoming\manifest.json`, even if the tree's
+JSON would exceed 65,536 bytes. No tree rows are serialized and no file bodies
+are opened. In Python use `find_unique_file(root, "manifest.json", max_entries=512)`.
+
+Both `path` and `basename` are required. Use one nonempty native name, not `.`
+or `..`, with no NUL or path components. Matching is literal and case-sensitive,
+without patterns or Unicode normalization. The name and resulting File path
+each have a 4096-character limit. Only regular files match. The same tree link,
+replacement, depth and global entry rules apply, including to unrelated entries.
+The optional bounds still default to 256 entries and depth 16.
+
+No match returns `missing_reference`. Two matches return `conflict`: narrow
+`path` to `C:\reports\incoming` and preview again. A denied branch (`conflict`)
+or exceeded scan bound (`size_limit`) also returns no path, even after a match.
+Resolve the access problem or adjust the root or bounds before continuing.
+
+Preview does not register or capture anything. Run File registration to resolve
+the current path again and register the reference. To retain its contents later,
+connect a saved JSON output reader for that registration's `value` to Capture's
+`request` and run Capture. Moving the live file after capture does not change the
+registration's recorded path input or the captured Text. Discovery does not pin
+the native file between these steps.
+
 ## Verification
 
 Build the exact candidate wheel into a task-owned temporary wheel directory,
@@ -240,7 +275,7 @@ install that wheel into a distinct scratch target using the flags above, and run
 with `PYTHONPATH` selecting that installed target:
 
 ```powershell
-C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -B -m pytest tests/test_directory_tree.py tests/test_directories.py -q -p no:cacheprovider
+C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -B -m pytest tests/test_directory_tree.py tests/test_directories.py tests/test_workflow_manifest_location.py tests/test_file_reference_action.py -q -p no:cacheprovider
 ```
 
 Native link tests record platform coverage separately. Successful symlink creation
