@@ -7,7 +7,8 @@ from plaina.api import ApiError, detached, validate_record
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
 __all__ = ["list_directory", "directory_definition", "execute_list",
-           "list_directory_tree", "directory_tree_definition", "execute_tree"]
+           "list_directory_tree", "directory_tree_definition", "execute_tree",
+           "find_unique_file", "unique_file_definition", "execute_unique_file"]
 
 _RESULT_LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=32768)
 
@@ -143,14 +144,23 @@ def _tree_codec(tagged):
         raise ApiError(code, "Directory observation exceeds the supported codec bounds") from None
 
 
-def _tree_request(tagged):
+def _tree_request(tagged, *, unique=False):
     if (type(tagged) is not dict or set(tagged) != {"kind", "value"}
             or tagged["kind"] != "json"):
         raise ApiError("invalid_command", "Directory request requires tagged JSON")
     request = tagged["value"]
-    if (type(request) is not dict or "path" not in request
-            or set(request) - {"path", "max_entries", "max_depth"}):
+    required = {"path", "basename"} if unique else {"path"}
+    if (type(request) is not dict or not required.issubset(request)
+            or set(request) - required - {"max_entries", "max_depth"}):
         raise ApiError("invalid_command", "Directory tree request has unsupported properties")
+    if unique:
+        name = request["basename"]
+        if (type(name) is not str or not name or name in (".", "..") or "\x00" in name
+                or os.path.basename(name) != name):
+            raise ApiError("invalid_command", "File selection requires a literal basename")
+        if len(name) > 4096:
+            raise ApiError("size_limit", "File basename exceeds the supported bounds")
+        _unicode(name)
     path = _selection(request["path"], request.get("max_entries", 256))
     max_depth = request.get("max_depth", 16)
     if type(max_depth) is not int or not 1 <= max_depth <= 32:
@@ -172,10 +182,11 @@ def _tree_kind(metadata):
     return "other"
 
 
-def _observe_tree(path, max_entries, max_depth):
-    entries = []
+def _scan_tree(path, max_entries, max_depth, visit):
+    count = 0
 
     def scan(selected, parts, observed=None):
+        nonlocal count
         if observed is not None:
             current = os.stat(selected, follow_symlinks=False)
             if (_tree_kind(current) != "directory"
@@ -195,8 +206,9 @@ def _observe_tree(path, max_entries, max_depth):
         with iterator:
             for entry in iterator:
                 # Globally, at most one native child beyond the count bound is yielded.
-                if len(entries) == max_entries:
+                if count == max_entries:
                     raise ApiError("size_limit", "Directory entry count exceeds the selected bound")
+                count += 1
                 child_parts = [*parts, entry.name]
                 if len(child_parts) > max_depth:
                     raise ApiError("size_limit", "Directory depth exceeds the selected bound")
@@ -205,8 +217,7 @@ def _observe_tree(path, max_entries, max_depth):
                 _unicode(child_path)
                 metadata = entry.stat(follow_symlinks=False)
                 kind = _tree_kind(metadata)
-                entries.append({"name": entry.name, "path": child_path,
-                                "parts": child_parts, "kind": kind})
+                visit(child_path, child_parts, kind)
                 if kind == "directory":
                     # Windows DirEntry.stat may omit device/inode identity. A
                     # native nonfollowing stat establishes the descent identity.
@@ -222,12 +233,21 @@ def _observe_tree(path, max_entries, max_depth):
 
     try:
         scan(path, [])
-        entries.sort(key=lambda entry: tuple(entry["parts"]))
-        return _tree_codec({"kind": "json", "value": {"path": path, "entries": entries}})["value"]
     except UnicodeError:
         raise ApiError("invalid_utf8", "Directory text requires strict Unicode") from None
     except OSError:
         raise ApiError("conflict", "Directory observation could not access native metadata") from None
+
+
+def _observe_tree(path, max_entries, max_depth):
+    entries = []
+
+    def collect(child_path, parts, kind):
+        entries.append({"name": parts[-1], "path": child_path, "parts": parts, "kind": kind})
+
+    _scan_tree(path, max_entries, max_depth, collect)
+    entries.sort(key=lambda entry: tuple(entry["parts"]))
+    return _tree_codec({"kind": "json", "value": {"path": path, "entries": entries}})["value"]
 
 
 def list_directory_tree(path, *, max_entries=256, max_depth=16):
@@ -252,10 +272,58 @@ def directory_tree_definition(code):
 
 def execute_tree(context, inputs):
     """Observe a strict tagged request through the retained Runtime read-node ABI."""
+    return _execute_scan(context, inputs, unique=False)
+
+
+def _unique_path(path, count, depth, basename):
+    match = None
+
+    def select(child_path, parts, kind):
+        nonlocal match
+        if kind == "file" and parts[-1] == basename:
+            if match is not None:
+                raise ApiError("conflict", "Multiple regular files match; select a narrower directory")
+            match = child_path
+
+    _scan_tree(path, count, depth, select)
+    if match is None:
+        raise ApiError("missing_reference", "No regular file matches the selected basename")
+    if len(match) > 4096:
+        raise ApiError("size_limit", "File path exceeds the supported bounds")
+    return match
+
+
+def find_unique_file(path, basename, *, max_entries=256, max_depth=16):
+    """Find one exact regular-file basename without materializing the tree."""
+    tagged = {"kind": "json", "value": {"path": path, "basename": basename,
+                                        "max_entries": max_entries, "max_depth": max_depth}}
+    return _unique_path(*_tree_request(tagged, unique=True), basename)
+
+
+def unique_file_definition(code):
+    """Declare a metadata read with a Text output suitable for File registration."""
+    definition = directory_tree_definition(code)
+    definition["implementation"]["code"]["entrypoint"] = "execute_unique_file"
+    request = definition["ports"][0]["type"]["properties"]["value"]
+    request["required"].append("basename")
+    request["properties"]["basename"] = {"type": "string", "minLength": 1, "maxLength": 4096}
+    definition["ports"][-1]["type"]["properties"] = {"kind": {"const": "text"}, "value": {"type": "string"}}
+    return definition
+
+
+def execute_unique_file(context, inputs):
+    """Resolve a single regular file through the retained read-node ABI."""
+    return _execute_scan(context, inputs, unique=True)
+
+
+def _execute_scan(context, inputs, *, unique):
     try:
         observation = inputs.get("request") if type(inputs) is dict else None
         tagged = observation.get("value") if type(observation) is dict else None
-        path, count, depth = _tree_request(tagged)
+        path, count, depth = _tree_request(tagged, unique=unique)
+        if unique:
+            match = _unique_path(path, count, depth, tagged["value"]["basename"])
+            return {"value": {"kind": "text", "value": match}}
         return {"value": {"kind": "json", "value": _observe_tree(path, count, depth)}}
     except ApiError as error:
         if context is not None and context.execution is not None:
