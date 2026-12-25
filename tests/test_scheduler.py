@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from fractions import Fraction
@@ -2086,27 +2087,35 @@ def test_real_prequeued_work_uses_atomic_queue_order_and_store_sequence(tmp_path
 def test_real_cancellation_survives_reopen_and_joins_running_callback(tmp_path, durable_types):
     DurableQueue, _, _, _ = durable_types
     entered, release = Event(), Event()
+    admissions_done = Event()
     calls = []
 
     def callback(item):
         calls.append(item["id"])
         entered.set()
+        assert admissions_done.wait(30)
         assert release.wait(5)
 
     with DurableQueue(tmp_path / "queue.db") as queue:
         scheduler = Scheduler(DurableQueueAdapter(queue), callback)
         scheduler.admit("running", {})
+        stopper = ThreadPoolExecutor(max_workers=1)
         scheduler.start()
         try:
             assert entered.wait(5)
             scheduler.admit("low", {}, priority=0)
             scheduler.admit("high", {}, priority=5)
-            scheduler.stop(wait=False, cancel_pending=True)
+            admissions_done.set()
+            cancellation = stopper.submit(
+                scheduler.stop, wait=False, cancel_pending=True)
+            cancellation.result(timeout=5)
             assert scheduler.inspect("running").status == "running"
             assert scheduler.inspect("high").status == "cancelled"
             assert scheduler.inspect("low").status == "cancelled"
         finally:
             release.set()
+            admissions_done.set()
+            stopper.shutdown()
             scheduler.stop()
         assert calls == ["running"]
     with DurableQueue(tmp_path / "queue.db") as reopened:
