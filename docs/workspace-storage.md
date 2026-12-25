@@ -13,6 +13,41 @@ On a supported reopen, unfinished executions are marked interrupted in batches
 of at most 32. Possible dispatch remains unknown; opening does not replay it.
 Completed execution outputs remain readable without resubmission.
 
+## Saved composition catalogue
+
+Use `runtime.workspace.list_compositions(limit=50)` to discover saved canvases,
+including those without an open tab. Each detached entry in `page["compositions"]`
+contains only `ref`, current object `revision`, display `name` and
+`implementation_kind` (`composition`). Use the workspace/object `ref` to reopen
+an instance: names can change or repeat. This revision identifies the object,
+not the metadata revision required for a rename.
+
+Pages use binary name order, then object ID. Pass `cursor=page["next_cursor"]`
+unchanged to continue; stop at `None`. The cursor survives a reopen of the same
+workspace. Each call reads a current snapshot, not a frozen multi-page history;
+restart from the first page after edits to refresh the list. `limit` defaults to
+100 and must be an integer from 1 through 1000. Invalid limits and malformed,
+oversized or foreign cursors raise `ApiError` with code `invalid_selection`.
+
+On first open without the catalogue index, supported workspaces derive it from
+current object records. SQLite maintains it with object writes. Only composition
+instances with a text name and explicit null owner qualify. Owned subgraphs,
+other nodes, definitions, executions, files and internal tables are excluded.
+Listing reads indexed metadata, seeking first within duplicate names and then
+to later names. It loads no graph bodies, code or provider settings, changes no
+records or event cursor, and submits no work. Tab history is separate.
+
+To observe restart persistence, run the following from the root of a fresh
+source export (no `.git` or existing `workspace`):
+
+```console
+python -B -m pytest tests/test_workspace_catalog.py::test_list_compositions_after_reopen -q -o pythonpath=src
+```
+
+The single scenario prints the reopened identities and database path and leaves
+`workspace/.plaina/workspace.sqlite3` for independent inspection. It refuses to
+reuse an existing directory. Checkout and suite runs use pytest temporary storage.
+
 ## Refused formats
 
 Unsupported versions raise `ApiError` with code `invalid_version` and message

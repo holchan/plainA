@@ -14,6 +14,21 @@ import uuid
 from .api import ApiError, decode, encode
 
 
+MAX_CATALOGUE_PAGE_SIZE = 1000
+_COMPOSITION_NAME = "json_extract(CAST(body AS TEXT), '$.name')"
+_TOP_LEVEL_COMPOSITION = """
+    kind='instance'
+    AND json_extract(CAST(body AS TEXT), '$.implementation_kind')='composition'
+    AND json_type(CAST(body AS TEXT), '$.owner')='null'
+    AND json_type(CAST(body AS TEXT), '$.name')='text'
+"""
+_COMPOSITION_SELECT = f"""
+    SELECT id, revision, {_COMPOSITION_NAME} AS name
+    FROM objects INDEXED BY composition_catalog_name_id
+    WHERE {_TOP_LEVEL_COMPOSITION}
+"""
+
+
 def identity(prefix):
     return f"{prefix}-{uuid.uuid4().hex}"
 
@@ -105,6 +120,11 @@ class Workspace:
                     parent TEXT NOT NULL, edge TEXT NOT NULL, iteration INTEGER NOT NULL,
                     child TEXT NOT NULL UNIQUE REFERENCES objects(id),
                     PRIMARY KEY(parent, edge, iteration));
+            """)
+            connection.execute(f"""
+                CREATE INDEX IF NOT EXISTS composition_catalog_name_id
+                ON objects({_COMPOSITION_NAME}, id, revision)
+                WHERE {_TOP_LEVEL_COMPOSITION}
             """)
             if version < 2:
                 # Version 1 has no recovery metadata. Derive the small index once
@@ -223,6 +243,58 @@ class Workspace:
     def cursor(self, connection):
         seq = connection.execute("SELECT coalesce(max(seq),0) FROM events").fetchone()[0]
         return f"{self.id}:{seq}"
+
+    def list_compositions(self, *, limit=100, cursor=None):
+        """Return a bounded read-only page of saved top-level composition metadata."""
+        if type(limit) is not int or not 1 <= limit <= MAX_CATALOGUE_PAGE_SIZE:
+            raise ApiError("invalid_selection", "Composition limit must be 1..1000")
+        if cursor is not None:
+            self._validate_composition_cursor(cursor)
+
+        with self.read() as connection:
+            connection.execute("PRAGMA query_only=ON")
+            if cursor is None:
+                rows = connection.execute(
+                    _COMPOSITION_SELECT + " ORDER BY name, id LIMIT ?", (limit + 1,)
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    _COMPOSITION_SELECT + " AND name=? AND id>? ORDER BY id LIMIT ?",
+                    (cursor["name"], cursor["object"], limit + 1),
+                ).fetchall()
+                if len(rows) <= limit:
+                    rows.extend(connection.execute(
+                        _COMPOSITION_SELECT + " AND name>? ORDER BY name, id LIMIT ?",
+                        (cursor["name"], limit + 1 - len(rows)),
+                    ))
+            page = rows[:limit]
+            next_cursor = None
+            if len(rows) > limit:
+                last = page[-1]
+                next_cursor = {"version": 1, "workspace": self.id,
+                               "name": last["name"], "object": last["id"]}
+            compositions = [{
+                "ref": self.ref(row["id"]),
+                "revision": row["revision"],
+                "name": row["name"],
+                "implementation_kind": "composition",
+            } for row in page]
+            return {"compositions": compositions, "next_cursor": next_cursor}
+
+    def _validate_composition_cursor(self, cursor):
+        fields = {"version", "workspace", "name", "object"}
+        if type(cursor) is not dict or cursor.keys() != fields:
+            raise ApiError("invalid_selection", "Invalid composition cursor fields")
+        if (type(cursor["version"]) is not int or cursor["version"] != 1
+                or type(cursor["workspace"]) is not str or cursor["workspace"] != self.id
+                or type(cursor["name"]) is not str
+                or type(cursor["object"]) is not str
+                or not cursor["object"]):
+            raise ApiError("invalid_selection", "Invalid or foreign composition cursor")
+        try:
+            encode(cursor)
+        except ApiError as error:
+            raise ApiError("invalid_selection", "Invalid composition cursor") from error
 
     def prior_receipt(self, connection, command):
         reserved = connection.execute("SELECT fingerprint FROM commands WHERE id=?",
