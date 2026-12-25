@@ -229,6 +229,42 @@ delivers work or starts a watcher. It adds no timer, scheduler, durable queue or
 FileStore refresh. Runtime's ordinary input/output retention budgets still apply;
 the polling limits do not reserve graph-wide result storage.
 
+## Check a saved capture
+
+To check the manifest used by an earlier report, publish
+`capture_watch_definition(code)` with the same retained module and artifact
+as above. It selects `execute_capture_watch` and declares an explicit
+`local_read` action. Connect a [saved output](saved-outputs.md) reader of kind
+`capture` to the `capture` input, selecting the original capture execution and
+its `value` port. Alternatively, supply both value inputs directly:
+
+```python
+settings = {
+    "capture": {"kind": "capture", "value": manifest_capture},
+    "max_bytes": {"kind": "json", "value": 1_048_576},
+}
+```
+
+Preview returns `activation_required`. Submit `run` with a new command ID to
+check once. The node inspects the capture and its own File in this workspace;
+there is no path or digest override. Foreign references, captures without a
+File and workspace-owned Files cannot be polled. `max_bytes` (0..16,777,216)
+bounds both the file size and total bytes read. Even for a saved excerpt,
+the comparison hashes the **whole file**: editing outside the excerpt counts.
+
+Read the execution's `result` port with `kind="execution_output"`. Its tagged
+JSON payload contains `capture` and `file` references, `file_revision` (the
+File metadata revision at inspection, not a content hash), `baseline` (the
+original full SHA-256), `selection` (the saved range or null) and one
+`observation` as described above. A deleted file reports `missing`; `error`
+with `size_limit` or `uncertain` confirms no current digest. Neither result
+replaces the baseline. Correct the problem and explicitly check again.
+
+Replaying the same command or reopening a saved result does not read the live
+file. A check retains no new source bytes, starts no provider and authorizes
+no later submission. If the change matters, deliberately capture the current
+File and select that new identity for subsequent work.
+
 ## Verification
 
 From a checkout with its `src` directory on `PYTHONPATH`, using the configured
@@ -244,6 +280,10 @@ With a shared dependency environment, build/install the candidate wheel into a
 dedicated temporary target as described in [development](development.md), and
 append that target after checkout `src` on `PYTHONPATH`. Do not install the
 project into the shared dependency cache.
+
+With only the installed target on `PYTHONPATH`, run
+`python -B -m pytest tests/test_workflow_file_freshness.py -q -p no:cacheprovider`
+for the loopback capture, check, replay and reopen workflow.
 
 The file tests use real temporary files for same-length edits, deletion and
 recreation, binary/chunked reads, size bounds and duplicate observations. Controlled
