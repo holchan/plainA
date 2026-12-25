@@ -29,6 +29,46 @@ and subject to serialization limits (1 MiB, depth 64, 100,000 values) and the
 Runtime's cumulative evaluation/execution budgets. Overflow fails with no
 truncated or empty substitute.
 
+## Find the ports an execution saved
+
+Publish `plaina.saved_outputs.saved_output_inventory_definition(code)` from the
+same retained module. Give its `request` the execution Ref itself in tagged JSON,
+not a port name or a selector:
+
+```json
+{"kind":"json","value":{"workspace":"workspace-id","object":"execution-id"}}
+```
+
+Preview `value` to inspect one local execution snapshot. The JSON payload has
+`execution`, the observed execution `revision`, the captured `definition` Ref
+and revision, local `status` and `dispatch`, and `ports`. Each row contains only
+the literal port ID, saved Value kind and a ready-to-use selection. For example,
+an operation accepted by a provider may have just this row:
+
+```json
+{"port":"evidence","kind":"json","selection":{"execution":{"workspace":"workspace-id","object":"execution-id"},"port":"evidence"}}
+```
+
+Connect `value` to Select's `input`, set its JSON `path` to
+`["ports",0,"selection"]` for this row, then wire Select's `value` to the
+saved JSON reader's `request`. The reader returns the original evidence,
+including the saved job handle and input Sources, without a provider binding.
+Choose the row and reader kind from the actual inventory: another occurrence
+may also have `out.report`. Rows sort by literal ID, not declaration order.
+
+Local `succeeded` does not mean remote completion. A successful execution can
+have an empty `ports` array. `accepted`, `running`, `failed` and `interrupted`
+also have no rows; check `status` and `dispatch` before deciding what to do.
+The inventory never infers native status, copies payloads into rows, consults
+current wiring or calls a provider. Preview again for a fresh snapshot. Explicit
+`run` retains the consumed request and that snapshot's projection even if the
+producer later settles. Read the inventory run's `value` with `execution_output`.
+
+The complete inventory request observation map and each selection must fit the
+65,536-byte request budget above. The snapshot and result each use the 1 MiB
+serialization budget. Foreign or missing references, non-executions, malformed
+records and oversized results fail the read rather than returning partial rows.
+
 ## Historical Text and JSON composition
 
 Explicitly run a Text node to retain its current value and save the execution Ref
@@ -148,7 +188,7 @@ Build a wheel from a task-owned temporary source copy, then install with
 declared dependency interpreter. Set `PYTHONPATH` to that target before running:
 
 ```text
-python -B -m pytest tests/test_saved_outputs.py tests/test_saved_output_schema_wire.py tests/test_node_library.py tests/test_run_history.py tests/test_runtime.py tests/test_definitions.py -q -p no:cacheprovider
+python -B -m pytest tests/test_workflow_available_ports.py tests/test_saved_outputs.py tests/test_saved_output_schema_wire.py tests/test_node_library.py tests/test_run_history.py tests/test_runtime.py tests/test_definitions.py -q -p no:cacheprovider
 ```
 
 The saved-output suite requires a non-null artifact identity, compares installed
