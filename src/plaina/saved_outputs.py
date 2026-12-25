@@ -62,21 +62,26 @@ def saved_output_definition(code, kind, *, value_schema=_UNSET):
         raise ApiError("invalid_declaration", "Unsupported saved output value kind")
     if value_schema is not _UNSET and kind != "json":
         raise ApiError("invalid_declaration", "Only saved JSON readers accept a value schema")
-    code = detached(code)
-    code["entrypoint"] = "execute_" + kind
-    # The request is deliberately a generic tagged JSON value.  Its exact
-    # execution/port shape is checked at read admission, where the public
-    # Ref and strict Unicode port contracts are available.
-    request_type = _value_type("json", {})
     output_type = {
         "text": _value_type("text", {"type": "string"}),
         "json": _value_type("json", {}) if value_schema is _UNSET else _json_output_type(value_schema),
         "ref": _ref_value_type("ref"),
         "capture": _ref_value_type("capture"),
     }[kind]
+    return _read_definition(code, "execute_" + kind, output_type)
+
+
+def saved_output_inventory_definition(code):
+    """Declare a local read of the actual ports saved by one execution."""
+    return _read_definition(code, "execute_inventory", _value_type("json", {}))
+
+
+def _read_definition(code, entrypoint, output_type):
+    code = detached(code)
+    code["entrypoint"] = entrypoint
     definition = {
         "ports": [
-            {"id": "request", "direction": "in", "type": request_type,
+            {"id": "request", "direction": "in", "type": _value_type("json", {}),
              "cardinality": "one", "mode": "value"},
             {"id": "run", "direction": "in", "type": {"type": "null"},
              "cardinality": "one", "mode": "action"},
@@ -92,6 +97,53 @@ def saved_output_definition(code, kind, *, value_schema=_UNSET):
     return detached(definition)
 
 
+def _checked_result(result, record):
+    result = _bounded_copy(result)
+    if type(result) is dict and "error" in result:
+        validate_record("Failure", result, "integrity_error")
+        error = result["error"]
+        raise ApiError(error["code"], error["message"], error["refs"])
+    validate_record(record, result, "integrity_error")
+    return result
+
+
+def execute_inventory(context, inputs):
+    """Project metadata and literal reader selections from a single snapshot."""
+    inputs = _bounded_copy(inputs, selection=True)
+    if type(inputs) is not dict or set(inputs) != {"request"}:
+        raise ApiError("invalid_selection", "Expected one execution request")
+    validate_record("Observation", inputs["request"], "invalid_selection")
+    request = inputs["request"]["value"]
+    if request["kind"] != "json":
+        raise ApiError("invalid_selection", "Expected a tagged JSON execution reference")
+    execution = request["value"]
+    validate_record("Ref", execution, "invalid_selection")
+    snapshot = _checked_result(context.runtime.inspect(execution), "Snapshot")
+    body = snapshot["body"]
+    validate_record("Execution", body, "integrity_error")
+    refs = [body["target"]["node"], body["definition"]["ref"], body["closure"]]
+    if body["parent"] is not None:
+        refs.append(body["parent"]["execution"])
+    if snapshot["ref"] != execution or any(ref["workspace"] != execution["workspace"] for ref in refs):
+        raise ApiError("integrity_error", "Inconsistent execution snapshot")
+
+    ports = []
+    outputs = body["outputs"]
+    if outputs is not None:
+        for port in sorted(outputs):
+            if not port:
+                raise ApiError("integrity_error", "Saved output has an empty port ID")
+            selection = {"execution": execution, "port": port}
+            ports.append({"port": port, "kind": outputs[port]["value"]["kind"], "selection": selection})
+    inventory = {"execution": execution, "revision": snapshot["revision"],
+                 "definition": body["definition"], "status": body["status"],
+                 "dispatch": body["dispatch"], "ports": ports}
+    result = _bounded_copy({"value": {"kind": "json", "value": inventory}})
+    for row in ports:
+        _bounded_copy(row["selection"], selection=True)
+    return result
+
+
 def _read(context, inputs, kind):
     selection = _bounded_copy(inputs["request"]["value"]["value"], selection=True)
     if type(selection) is not dict or set(selection) != {"execution", "port"}:
@@ -101,12 +153,7 @@ def _read(context, inputs, kind):
         validate_record("ReadRequest", request)
     except ApiError:
         raise ApiError("invalid_selection", "Saved output selection is not a valid execution and port") from None
-    observation = _bounded_copy(context.runtime.read(request))
-    if type(observation) is dict and "error" in observation:
-        validate_record("Failure", observation, "integrity_error")
-        error = observation["error"]
-        raise ApiError(error["code"], error["message"], error["refs"])
-    validate_record("Observation", observation, "integrity_error")
+    observation = _checked_result(context.runtime.read(request), "Observation")
     if observation["value"]["kind"] != kind:
         raise ApiError("invalid_result", "Saved execution output has a different value kind")
     # The leaf ABI maps output names to complete Observations.  Returning the
