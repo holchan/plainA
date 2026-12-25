@@ -2,7 +2,8 @@
 
 `plaina.json_explode` expands a selected list in each supplied object record.
 Each row retains the complete parent, its original index, the selected item's
-index and its literal value. Empty selected lists contribute no rows.
+index and its literal value. Empty selected lists contribute no rows in the
+default inner mode.
 
 ```python
 from plaina.json_explode import explode_records
@@ -15,6 +16,22 @@ assert explode_records(records, ["items"]) == [
     {"record": {"id": "c", "items": [None]}, "record_index": 2, "item_index": 0, "item": None},
 ]
 ```
+
+For comparisons that must retain reports with no checks, use the explicit
+`explode_records_retaining_empty` function and
+`explode_retained_definition` node declaration. They preserve the same
+complete parent and order, adding `has_item` to each row. For example, wire two
+saved JSON output readers into Collect in order, then expand at `["checks"]`:
+
+| Parent | `record_index` | `item_index` | `has_item` | `item` |
+| --- | --- | --- | --- | --- |
+| `{"job":"A","checks":[]}` | 0 | `null` | `false` | `null` |
+| `{"job":"B","checks":[null,"retain"]}` | 1 | 0 | `true` | `null` |
+| `{"job":"B","checks":[null,"retain"]}` | 1 | 1 | `true` | `"retain"` |
+
+Project `["record","job"]` to get `["A","B","B"]`. The original `explode_records`
+and `explode_definition` omit A but keep both B rows without `has_item`.
+A missing or non-array `checks` field rejects the whole selection in either mode.
 
 This is correlated expansion: source order and duplicates survive. Nested items
 remain complete values; there is no recursive flattening or Cartesian pairing.
@@ -35,9 +52,11 @@ Unused fields, empty selected lists and later records are included. The public
 serialization limits are `Limits(max_bytes=65536,max_depth=16,max_values=16384)`.
 The complete tagged result `{"kind":"json","value":rows}` uses the same
 inclusive limits, including escaped UTF-8 envelope bytes, container depth,
-object keys and every repeated parent/value occurrence. Expansion count is
-checked before allocating report rows; at most 1024 rows are allowed. A report
-under the row cap can still exceed serialization budgets. Runtime Observation,
+object keys and every repeated parent/value occurrence. Both modes check all
+selections and the 1024-row cap first. Each placeholder counts as one row.
+Rows are then encoded one at a time within the byte budget. The decoder checks
+depth and value count across the complete tagged document before materializing
+the detached list. No partial result is returned. Runtime Observation,
 provenance and execution budgets remain unchanged.
 
 Failures return a payload-free `ApiError` with the fixed message
@@ -111,7 +130,7 @@ and set `PYTHONPATH` to that target. Never install into the shared dependency
 environment. Run from this checkout:
 
 ```powershell
-python -B -m pytest tests/test_json_explode.py -q -p no:cacheprovider
+python -B -m pytest tests/test_json_explode.py tests/test_report_empty_checks.py -q -p no:cacheprovider
 ```
 
 The suite builds an additional exact candidate wheel in its temporary directory,
