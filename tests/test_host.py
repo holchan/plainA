@@ -21,6 +21,7 @@ import pytest
 
 from plaina import host
 from plaina.api import MAX_BYTES
+from plaina.run_history import RunHistory
 from plaina.runtime import open_workspace
 from test_run_history import durable_rows, node as history_node
 
@@ -781,11 +782,24 @@ def execute(context, inputs):
             peer.sendall(chunk)
         assert body_complete.wait(1)
         assert acquired_at[0] < started + body_budget
+        history = RunHistory(server.runtime.workspace)
+        dispatch_deadline = time.monotonic() + 10
+        while True:
+            records = history.page(target=target)["records"]
+            if records and records[0]["dispatch"] != "not_dispatched":
+                break
+            if not handlers[0].is_alive() or time.monotonic() >= dispatch_deadline:
+                break
+            handlers[0].join(0.05)
+        states = [(record["command_id"], record["status"], record["dispatch"]) for record in records]
+        assert states == [(submission["id"], "running", "unknown")], {
+            "invocations": invocations, "receipts": receipts, "records": records}
         entered = workspace / "entered"
         watchdog = time.monotonic() + 2
         while not entered.exists() and time.monotonic() < watchdog:
             closed.wait(0.01)
-        assert entered.exists(), {"invocations": invocations, "receipts": receipts}
+        assert entered.exists(), {"invocations": invocations, "receipts": receipts,
+                                  "records": history.page(target=target)["records"]}
         assert entered.read_bytes() == b"running"
         closer.start()
         assert closing_started.wait(1)
