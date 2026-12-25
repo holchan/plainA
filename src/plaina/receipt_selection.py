@@ -146,6 +146,18 @@ def execute(context, inputs):
     return _bounded(_outputs(observation, "selection", selection))
 
 
+def _inspect_snapshot(runtime, ref):
+    snapshot = _bounded(runtime.inspect(ref))
+    if type(snapshot) is dict and "error" in snapshot:
+        validate_record("Failure", snapshot, "integrity_error")
+        error = snapshot["error"]
+        failure = ApiError(error["code"], error["message"], error["refs"])
+        failure.error["evidence"] = error["evidence"]
+        raise failure
+    validate_record("Snapshot", snapshot, "integrity_error")
+    return snapshot
+
+
 def _publication_pair(runtime, workspace, refs):
     if refs is None or set(refs) != {"file", "capture"} or refs["file"] == refs["capture"]:
         return None
@@ -153,10 +165,8 @@ def _publication_pair(runtime, workspace, refs):
         validate_record("Ref", ref, "integrity_error")
         if ref["workspace"] != workspace:
             return None
-    published = _bounded(runtime.inspect(refs["file"]))
-    initial = _bounded(runtime.inspect(refs["capture"]))
-    for snapshot in (published, initial):
-        validate_record("Snapshot", snapshot, "integrity_error")
+    published = _inspect_snapshot(runtime, refs["file"])
+    initial = _inspect_snapshot(runtime, refs["capture"])
     body = published["body"]
     if (published["ref"] != refs["file"] or type(body) is not dict or body.get("kind") != "file"
             or body.get("owned") is not True or body.get("immutable") is not True

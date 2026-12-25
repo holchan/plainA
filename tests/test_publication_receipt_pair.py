@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from hashlib import sha256
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
@@ -187,6 +188,68 @@ def test_mismatched_publication_evidence_never_releases_a_typed_ref(tmp_path):
         refused({**actual, "error_code": "conflict"})
         refused(actual, lambda ref: {**runtime.inspect(ref), "ref": owner})
         refused(actual, lambda ref: {**runtime.inspect(ref), "revision": "0" * 64})
+
+
+def test_pending_peer_publication_conflict_is_preserved_and_pair_recovers(tmp_path, monkeypatch):
+    with open_workspace(tmp_path) as runtime:
+        root = page(runtime)
+        args = {"owner": root, "relative_path": NAME, "content": REPORT,
+                "encoding": "utf-8", "immutable": True}
+        refs = command(runtime, "file.create", args, "publication")["refs"]
+        request = {"workspace": root["workspace"], "command_id": "publication"}
+        marker = tmp_path / ".plaina" / "files" / NAME
+        counts = inventory(runtime.sources)
+        entered, release = Event(), Event()
+        sources = runtime.sources
+        checkpoint = sources.checkpoint
+
+        def hold_peer(stage):
+            if checkpoint is not None:
+                checkpoint(stage)
+            if stage == "journaled":
+                entered.set()
+                assert release.wait(10)
+
+        sources.checkpoint = hold_peer
+        peer_result = []
+        peer = Thread(target=lambda: peer_result.append(runtime.invoke({
+            "id": "peer-publication", "op": "file.create", "args": {
+                "owner": root, "relative_path": "reports/peer.txt", "content": "peer",
+                "encoding": "utf-8", "immutable": True}})))
+        peer.start()
+        try:
+            assert entered.wait(10)
+            before = durable_rows(runtime.workspace.database)
+            original_inspect = runtime.inspect
+            inspected = []
+
+            def record_inspect(ref):
+                inspected.append(ref)
+                return original_inspect(ref)
+
+            monkeypatch.setattr(runtime, "inspect", record_inspect)
+            with pytest.raises(ApiError) as error:
+                receipt_selection.execute_publication(
+                    SimpleNamespace(runtime=runtime), {"request": observed(request)})
+            assert error.value.error["code"] == "conflict"
+            assert error.value.error["message"] == "Pending File publication; call recover before using Files"
+            assert inspected == [refs["file"]]
+            assert durable_rows(runtime.workspace.database) == before
+            assert marker.read_bytes() == REPORT.encode()
+        finally:
+            release.set()
+            peer.join(timeout=10)
+            assert not peer.is_alive()
+        assert peer_result[0]["disposition"] == "accepted"
+        sources.checkpoint = checkpoint
+        recovered = receipt_selection.execute_publication(
+            SimpleNamespace(runtime=runtime), {"request": observed(request)})
+        assert recovered["ready"] == observed(True)
+        assert recovered["pair"] == observed(refs)
+        assert inventory(sources) == (counts[0] + 1, counts[1] + 1)
+        assert runtime.inspect(refs["file"])["ref"] == refs["file"]
+        assert runtime.inspect(refs["capture"])["ref"] == refs["capture"]
+        assert marker.read_bytes() == REPORT.encode()
 
 
 def test_invalid_publication_requests_fail_before_lookup():
