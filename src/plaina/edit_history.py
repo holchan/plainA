@@ -199,6 +199,13 @@ class EditHistory:
         self._saved = accepted
         return result
 
+    def restore_saved(self) -> bool:
+        """Record the last acknowledgement as one undoable edit without loading or saving."""
+        self._require_not_grouped()
+        if not self.has_current or not self.has_saved or not self.is_dirty:
+            return False
+        return self._record_edit(self._current, self._saved, None)
+
     def reset(self, snapshot: object) -> JSONValue:
         """Replace current and discard all undo/redo entries and the save marker.
 
