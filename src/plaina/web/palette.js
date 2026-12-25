@@ -12,6 +12,7 @@ function definitionsSnapshot(state) {
     throw new TypeError('Palette state needs a definitions array and string query.');
   }
   const ids = new Set();
+  const titleCounts = new Map();
   // Visit holes as undefined so malformed arrays fail before any state adoption.
   const definitions = Array.from(state.definitions, definition => {
     if (!definition || typeof definition !== 'object' || Array.isArray(definition)
@@ -21,6 +22,7 @@ function definitionsSnapshot(state) {
       throw new TypeError('Each node definition needs a unique id, title and ports array.');
     }
     ids.add(definition.id);
+    titleCounts.set(definition.title, (titleCounts.get(definition.title) || 0) + 1);
     const portIds = new Set();
     const ports = Array.from(definition.ports, port => {
       if (!port || typeof port !== 'object' || Array.isArray(port)
@@ -34,7 +36,31 @@ function definitionsSnapshot(state) {
     });
     return { id: definition.id, source: definition, title: definition.title, ports };
   });
-  return { definitions, query: state.query };
+  return { definitions, titleCounts, query: state.query };
+}
+
+const whitespaceNames = new Map([
+  [' ', 'space'], ['\t', 'tab'], ['\n', 'line feed'], ['\r', 'carriage return'], ['\u00a0', 'nonbreaking space'],
+]);
+
+function whitespaceCue(id) {
+  const characters = Array.from(id);
+  const notes = [];
+  for (let index = 0; index < characters.length;) {
+    const start = index;
+    const character = characters[index++];
+    if (!/\s/u.test(character)) continue;
+    while (characters[index] === character) index++;
+    const count = index - start;
+    const edge = start === 0 ? 'leading' : index === characters.length ? 'trailing' : '';
+    if (!edge && character === ' ' && count === 1
+        && /\S/u.test(characters[start - 1]) && /\S/u.test(characters[index])) continue;
+    const name = whitespaceNames.get(character)
+      || 'U+' + character.codePointAt(0).toString(16).toUpperCase().padStart(4, '0') + ' character';
+    const units = count === 1 ? name : name + 's';
+    notes.push(edge ? count + ' ' + edge + ' ' + units : count + ' ' + units + ' at position ' + (start + 1));
+  }
+  return notes.join('; ');
 }
 
 function resultId(document) {
@@ -144,6 +170,14 @@ export function mountPalette({ container, state, onSelect }) {
       option.dataset.paletteIndex = String(index);
       option.setAttribute('role', 'option');
       const title = element(document, 'span', definition.title, 'plaina-palette-title');
+      option.append(title);
+      if (snapshot.titleCounts.get(definition.title) > 1) {
+        const identity = element(document, 'small', definition.id, 'plaina-palette-id');
+        identity.style.whiteSpace = 'break-spaces';
+        option.append(identity);
+        const cue = whitespaceCue(definition.id);
+        if (cue) option.append(element(document, 'small', cue, 'plaina-palette-whitespace'));
+      }
       const ports = element(document, 'span', undefined, 'plaina-palette-ports');
       if (definition.ports.length) {
         for (const port of definition.ports) {
@@ -154,7 +188,7 @@ export function mountPalette({ container, state, onSelect }) {
       } else {
         ports.textContent = 'No ports';
       }
-      option.append(title, ports);
+      option.append(ports);
       results.append(option);
     });
 

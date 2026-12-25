@@ -26,6 +26,16 @@ array. Port IDs are unique within a definition. Each port has a nonempty `id`, a
 nonempty `label` and a `direction` of `in` or `out`. Additional definition fields
 remain available on the original object passed to `onSelect`.
 
+If two definitions have exactly the same title, look below the title for the
+definition ID. For example, choose `operations/B` rather than `operations/A`
+when both say **Build report**. The ID is also part of the accessible option
+name. Whitespace that can otherwise be visually or audibly ambiguous gets a
+visible note identifying its count and position, such as **1 trailing space**.
+These notes do not change the ID used for search or placement. Search and
+direction filters keep the ID visible even with only one match. A valid refresh
+removes the ID when the title becomes unique in the supplied catalogue. The
+palette neither fetches definitions nor checks provider availability.
+
 The search matches substrings of definition IDs, titles, port IDs and labels without
 regard to letter case. Leading and trailing query whitespace is ignored. IDs are
 matched literally, including punctuation and Unicode; they are not patterns or
@@ -173,7 +183,7 @@ To exercise an installed asset directory with the same suite, set
 `PLAINA_COMPONENT_ASSETS` to its absolute `plaina/web` path. That directory is
 authoritative; missing JS or CSS fails without a source-checkout fallback.
 
-These checks cover the mounted UI with explicit in-memory host callbacks. They do
+The component checks cover the mounted UI with explicit in-memory host callbacks. They do
 not establish a complete workspace's catalogue loading, node placement,
 persistence or execution integration. Browser accessibility roles and keyboard
 paths are checked. AltGraph, composition and repeat flags are injected into
@@ -188,3 +198,9 @@ physical AltGraph behavior.
 Assistive-technology, native IME and mobile testing remain separate. There is no
 list virtualization or performance claim for very large
 catalogues.
+
+To check same-title placement on the installed workspace page, run
+`python -B -m pytest tests/test_workflow_palette_identity.py -q -p no:cacheprovider`
+from the checkout with development and browser prerequisites installed. The test
+uses the loopback host, Chrome input and accessibility data, and browser-local
+Save/Load. It does not run either operation.
