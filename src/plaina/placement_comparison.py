@@ -1,13 +1,15 @@
-"""Read an execution's captured definition beside its current placement."""
+"""Compare an execution's captured definition and settings with its placement."""
 
-from plaina.api import ApiError, detached, validate_record
+from plaina.api import ApiError, detached, encode, validate_record
 
 
-def placement_comparison_definition(code: dict) -> dict:
-    """Declare an explicit-run, local-read comparison of one execution."""
+def placement_comparison_definition(code: dict, *, include_settings: bool = False) -> dict:
+    """Declare a local read, optionally reporting changed effective setting names."""
+    if type(include_settings) is not bool:
+        raise ApiError("invalid_declaration", "include_settings must be a boolean")
     code = detached(code)
     validate_record("Code", code, "invalid_declaration")
-    code["entrypoint"] = "execute_comparison"
+    code["entrypoint"] = "execute_settings_comparison" if include_settings else "execute_comparison"
     tagged_json = {"type": "object", "required": ["kind", "value"],
                    "additionalProperties": False,
                    "properties": {"kind": {"const": "json"}, "value": {}}}
@@ -21,7 +23,7 @@ def placement_comparison_definition(code: dict) -> dict:
                       "additionalProperties": False,
                       "properties": {"kind": {"const": "json"},
                                      "value": {"type": "boolean"}}}
-    return {"ports": [
+    ports = [
         {"id": "run", "direction": "in", "mode": "action", "cardinality": "one",
          "type": {"type": "null"}},
         {"id": "execution", "direction": "in", "mode": "value", "cardinality": "one",
@@ -29,7 +31,11 @@ def placement_comparison_definition(code: dict) -> dict:
         {"id": "value", "direction": "out", "mode": "value", "cardinality": "one",
          "type": tagged_json},
         {"id": "same_definition", "direction": "out", "mode": "value", "cardinality": "one",
-         "type": boolean_output}],
+         "type": boolean_output}]
+    if include_settings:
+        ports.append({"id": "same_settings", "direction": "out", "mode": "value",
+                      "cardinality": "one", "type": detached(boolean_output)})
+    return {"ports": ports,
         "defaults": {},
         "state": {"schema": {"type": "object", "additionalProperties": False}, "initial": {}},
         "execution": {"behavior": "read", "effects": ["local_read"]},
@@ -38,6 +44,15 @@ def placement_comparison_definition(code: dict) -> dict:
 
 def execute_comparison(context, inputs):
     """Read only the supplied execution and the instance it actually targeted."""
+    return _compare(context, inputs, include_settings=False)
+
+
+def execute_settings_comparison(context, inputs):
+    """Include setting names, never their values, in the placement report."""
+    return _compare(context, inputs, include_settings=True)
+
+
+def _compare(context, inputs, *, include_settings):
     if type(inputs) is not dict or set(inputs) != {"execution"}:
         raise ApiError("invalid_selection", "Comparison requires one execution reference")
     observation = inputs["execution"]
@@ -60,11 +75,18 @@ def execute_comparison(context, inputs):
     closure_snapshot = context.runtime.inspect(execution["closure"])
     _require_snapshot(closure_snapshot, execution["closure"])
     closure = closure_snapshot["body"]
-    nodes = closure.get("nodes") if type(closure) is dict else None
+    if type(closure) is not dict or closure.get("kind") != "closure":
+        raise ApiError("integrity_error", "Execution closure has the wrong kind")
+    nodes = closure.get("nodes")
     captured_node = nodes.get(target["node"]["object"]) if type(nodes) is dict else None
-    if (type(captured_node) is not dict or captured_node.get("ref") != target["node"]
-            or captured_node.get("instance", {}).get("definition") != captured):
+    if type(captured_node) is not dict or captured_node.get("ref") != target["node"]:
         raise ApiError("integrity_error", "Execution closure does not contain its exact target")
+    captured_instance = captured_node.get("instance")
+    if (type(captured_instance) is not dict or captured_instance.get("kind") != "instance"
+            or captured_instance.get("definition") != captured):
+        raise ApiError("integrity_error", "Execution closure has an invalid target instance")
+    if include_settings:
+        _require_captured_definition(context.runtime, captured, captured_node.get("definition"))
 
     current_snapshot = context.runtime.inspect(target["node"])
     _require_snapshot(current_snapshot, target["node"])
@@ -78,9 +100,32 @@ def execute_comparison(context, inputs):
     result = {"execution": execution_ref, "target": target,
               "captured_definition": captured, "current_definition": current,
               "instance_revision": current_snapshot["revision"]}
-    return {"value": {"value": {"kind": "json", "value": result}, "sources": sources},
-            "same_definition": {"value": {"kind": "json", "value": captured == current},
-                                "sources": sources}}
+    values = {"value": result, "same_definition": captured == current}
+    if include_settings:
+        changes = _settings_changes(captured_instance.get("settings"), current_instance.get("settings"))
+        result.update(changes)
+        values["same_settings"] = not any(changes.values())
+    return {port: {"value": {"kind": "json", "value": value}, "sources": sources}
+            for port, value in values.items()}
+
+
+def _require_captured_definition(runtime, pinned, body):
+    validate_record("Definition", body, "integrity_error")
+    snapshot = runtime.inspect(pinned["ref"])
+    if "error" in snapshot:
+        raise ApiError("integrity_error", "Execution's pinned definition is unavailable")
+    _require_snapshot(snapshot, pinned["ref"])
+    if snapshot["revision"] != pinned["revision"] or encode(snapshot["body"]) != encode(body):
+        raise ApiError("integrity_error", "Captured target definition differs from the execution pin")
+
+
+def _settings_changes(captured, current):
+    if type(captured) is not dict or type(current) is not dict:
+        raise ApiError("integrity_error", "Comparison requires both effective settings objects")
+    return {"added": sorted(current.keys() - captured.keys()),
+            "removed": sorted(captured.keys() - current.keys()),
+            "changed": sorted(key for key in captured.keys() & current.keys()
+                              if encode(captured[key]) != encode(current[key]))}
 
 
 def _require_snapshot(snapshot, expected_ref):
