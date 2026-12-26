@@ -81,6 +81,62 @@ def _error(code, message):
     return ApiError(code, message).error
 
 
+def _ports(ports, observations, code, *, complete):
+    if type(observations) is not dict or set(observations) - set(ports):
+        raise ApiError(code, "Observation ports differ from the declared capabilities")
+    if complete and set(observations) != set(ports):
+        raise ApiError(code, "Required observation ports are missing")
+    for name, observation in observations.items():
+        validate_record("Observation", observation, code)
+        validate_schema(ports[name], observation["value"], code)
+
+
+def _request(description, value):
+    request = _bounded(value, "invalid_selection", _REQUEST_LIMITS)
+    validate_schema(_REQUEST, request, "invalid_selection")
+    if any(request[key] != description[key] for key in ("provider_id", "operation_id")):
+        raise ApiError("invalid_selection", "Request belongs to another provider or operation")
+    if request["expected_revision"] != description["revision"]:
+        raise ApiError("source_changed", "Operation description revision changed")
+    _ports(description["inputs"], request["inputs"], "invalid_selection", complete=True)
+    validate_schema(description["preconditions"], request["preconditions"], "invalid_selection")
+    return request
+
+
+def _preview(description, invocation_id, inputs, preconditions):
+    return _request(description, {
+        "provider_id": description["provider_id"], "operation_id": description["operation_id"],
+        "invocation_id": invocation_id, "expected_revision": description["revision"],
+        "preconditions": {} if preconditions is None else preconditions, "inputs": inputs})
+
+
+def request_preview_definition(code: dict, operation: "ExternalOperation", capability: str) -> dict:
+    """Project the invoke inputs onto a pure leaf retaining this module's Code."""
+    from plaina.external_nodes import external_definition
+
+    definition = external_definition(code, operation, capability)
+    definition["ports"] = [port for port in definition["ports"] if port["direction"] == "in"]
+    definition["ports"].extend([
+        {"id": "draft_id", "direction": "in", "mode": "value", "cardinality": "one",
+         "type": _object({"kind": {"const": "text"}, "value": {"type": "string"}})},
+        {"id": "value", "direction": "out", "mode": "value", "cardinality": "one",
+         "type": _object({"kind": {"const": "json"}, "value": {}})},
+    ])
+    definition["execution"] = {"behavior": "pure", "effects": []}
+    definition["implementation"]["code"]["entrypoint"] = "execute_request_preview"
+    validate_record("Definition", definition, "invalid_declaration")
+    return definition
+
+
+def execute_request_preview(context, inputs):
+    """Return a draft, not an execution identity or a provider observation."""
+    description = inputs["binding"]["value"]["value"]["description"]
+    observations = {key[3:]: value for key, value in inputs.items() if key.startswith("in.")}
+    request = _preview(description, inputs["draft_id"]["value"]["value"], observations,
+                       inputs["preconditions"]["value"]["value"])
+    return {"value": {"kind": "json", "value": request}}
+
+
 class ExternalOperation:
     """One explicitly injected provider and pinned operation description.
 
@@ -117,35 +173,7 @@ class ExternalOperation:
 
     def preview(self, invocation_id: str, inputs: dict, *, preconditions=None) -> dict:
         """Validate/capture an editable request; do not invoke any provider work."""
-        description = self.describe()
-        request = {"provider_id": description["provider_id"],
-                   "operation_id": description["operation_id"],
-                   "invocation_id": invocation_id,
-                   "expected_revision": description["revision"],
-                   "preconditions": {} if preconditions is None else preconditions,
-                   "inputs": inputs}
-        return self._request(request)
-
-    def _ports(self, ports, observations, code, *, complete):
-        if type(observations) is not dict or set(observations) - set(ports):
-            raise ApiError(code, "Observation ports differ from the declared capabilities")
-        if complete and set(observations) != set(ports):
-            raise ApiError(code, "Required observation ports are missing")
-        for name, observation in observations.items():
-            validate_record("Observation", observation, code)
-            validate_schema(ports[name], observation["value"], code)
-
-    def _request(self, value):
-        request = _bounded(value, "invalid_selection", _REQUEST_LIMITS)
-        validate_schema(_REQUEST, request, "invalid_selection")
-        description = self.describe()
-        if any(request[key] != description[key] for key in ("provider_id", "operation_id")):
-            raise ApiError("invalid_selection", "Request belongs to another provider or operation")
-        if request["expected_revision"] != description["revision"]:
-            raise ApiError("source_changed", "Operation description revision changed")
-        self._ports(description["inputs"], request["inputs"], "invalid_selection", complete=True)
-        validate_schema(description["preconditions"], request["preconditions"], "invalid_selection")
-        return request
+        return _preview(self.describe(), invocation_id, inputs, preconditions)
 
     def _native(self, value, request):
         native = _bounded(value, "invalid_result", _NATIVE_LIMITS)
@@ -161,8 +189,8 @@ class ExternalOperation:
         if status == "failed" and native["error"] is None:
             raise ApiError("invalid_result", "Native failure requires error evidence")
         if native["outputs"] is not None:
-            self._ports(self.describe()["outputs"], native["outputs"], "invalid_result",
-                        complete=status == "succeeded")
+            _ports(self.describe()["outputs"], native["outputs"], "invalid_result",
+                   complete=status == "succeeded")
         return native
 
     def _unknown(self, request, handle=None):
@@ -173,7 +201,7 @@ class ExternalOperation:
     def _result(self, value):
         result = _bounded(value, "invalid_selection", _RECORD_LIMITS)
         validate_schema(_RESULT, result, "invalid_selection")
-        self._request(result["request"])
+        _request(self.describe(), result["request"])
         if result["dispatch"] == "unknown":
             # This local envelope can grow when a short revision becomes null.
             # Use the retained record budget, preserving the complete route,
@@ -224,7 +252,7 @@ class ExternalOperation:
 
     def invoke(self, request: dict) -> dict:
         """Deliberately dispatch once. The provider checks native preconditions."""
-        return self._call("invoke", self._request(request))
+        return self._call("invoke", _request(self.describe(), request))
 
     def _lifecycle(self, method, result):
         previous = self._result(result)
