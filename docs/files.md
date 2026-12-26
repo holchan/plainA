@@ -221,10 +221,10 @@ its request or completing host-owned recovery permits a later occurrence.
 
 ## Rediscover retained captures
 
-Use `store.query_captures(*, file=None, parent=None, derived_from=None, offset=0, limit=50)` to discover retained
+Use `store.query_captures(*, file=None, parent=None, derived_from=None, file_source=None, offset=0, limit=50)` to discover retained
 passages without rereading their bodies or current external files. `file=None`
 includes every capture, including captures retained without a File (for example,
-derived text or retained node source). Each non-null filter requires an exact
+derived text or retained node source). Each non-null `file`, `parent` or `derived_from` requires an exact
 `{"workspace": "...", "object": "..."}` Ref in the same workspace. A foreign Ref
 gives `missing_reference`; a valid unknown local Ref gives an empty page.
 Malformed Ref shapes or non-string/empty Ref fields give `invalid_command`, and
@@ -243,7 +243,26 @@ contains that exact capture Ref, not another Ref with identical bytes. A request
 from `[manifest_ref, manifest_ref]` appears once with both references intact.
 A parent-only child and a capture derived only from that request do not match.
 Omitting `derived_from` or passing `None` imposes no contributor restriction.
-File, parent and contributor filters combine with AND before counting and paging.
+All filters combine with AND before counting and paging.
+
+If a run cites a File Source but not the capture Ref, pass the original Source
+from the `file_current` observation, not a new read of the live path:
+
+```python
+evidence = original_observation["sources"][0]
+page = runtime.sources.query_captures(file_source=evidence, limit=1)
+```
+
+The Source requires `kind: "file"`, a local File `ref`, `encoding: "utf-8"`
+and equal `revision` and `sha256` strings (64 lowercase hexadecimal digits for
+the full bytes). An optional `selection` must give ordered nonnegative integer
+code-point offsets `start` and `end`. The interval must match exactly. Omitting
+it matches only whole captures, not even explicit full-length intervals; null
+is invalid. Omitting `file_source` or passing `None` imposes no such restriction.
+A separate `file` must agree with the Source. Valid unmatched evidence returns
+an empty page, including intervals ending past the global File byte limit.
+Repeated captures remain distinct: use `total` and `offset` to
+browse all matching Refs, even after the original changes or disappears.
 
 `offset` is a nonnegative built-in integer and `limit` is a built-in integer in
 1..100, inclusive. Booleans, subclasses and other numeric types are refused with
@@ -303,6 +322,12 @@ that declaration also accept `parent`. Graph bindings still require identical
 schemas; an existing producer can keep its original declaration or be republished
 with the extended schema together with its consumer. Previously retained code
 and definitions remain pinned; publication does not rewrite saved executions.
+
+To recover a cited excerpt, publish
+`capture_catalog_definition(code, include_file_source=True)` and set `request`
+to `{"kind":"json","value":{"file_source":evidence,"limit":1}}`. This adds
+only the optional `file_source` property (schema `{}`); enable `include_parent`
+or `include_derived_from` independently to narrow the same query by lineage.
 
 To find requests prepared from a manifest excerpt, publish
 `capture_catalog_definition(code, include_derived_from=True)` and set `request`

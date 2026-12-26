@@ -86,14 +86,27 @@ def _selection(value):
 
 
 def _capture_catalog_parameters(workspace, *, file=None, parent=None, derived_from=None,
-                               offset=0, limit=50):
-    for ref in (file, parent, derived_from):
-        if ref is not None:
-            _fields(ref, {"workspace", "object"})
-            _text(ref["workspace"], nonempty=True)
-            _text(ref["object"], nonempty=True)
-            if ref["workspace"] != workspace:
-                raise SourceError("missing_reference", "Reference belongs to another workspace", [ref])
+                               file_source=None, offset=0, limit=50):
+    refs = [ref for ref in (file, parent, derived_from) if ref is not None]
+    if file_source is not None:
+        _fields(file_source, {"kind", "ref", "revision", "sha256", "encoding"}, {"selection"})
+        refs.append(file_source["ref"])
+    for ref in refs:
+        _fields(ref, {"workspace", "object"})
+        _text(ref["workspace"], nonempty=True)
+        _text(ref["object"], nonempty=True)
+        if ref["workspace"] != workspace:
+            raise SourceError("missing_reference", "Reference belongs to another workspace", [ref])
+    if file_source is not None:
+        if _text(file_source["kind"]) != "file" or _text(file_source["encoding"]) != "utf-8":
+            raise SourceError("invalid_selection", "Expected a UTF-8 File Source")
+        digest = _text(file_source["sha256"])
+        if not re.fullmatch(r"[0-9a-f]{64}", digest) or _text(file_source["revision"]) != digest:
+            raise SourceError("invalid_selection", "File Source revision must equal its SHA-256 digest")
+        if "selection" in file_source and _selection(file_source["selection"]) is None:
+            raise SourceError("invalid_selection", "Selection must be omitted or start/end")
+        if file is not None and file != file_source["ref"]:
+            raise SourceError("invalid_selection", "File filter contradicts File Source")
     if type(offset) is not int or offset < 0:
         raise SourceError("invalid_selection", "Offset must be a nonnegative built-in integer")
     if type(limit) is not int or not 1 <= limit <= 100:
@@ -261,21 +274,22 @@ def execute_catalog(context, inputs):
     return {"value": {"kind": "json", "value": detached(response)}}
 
 
-def _capture_catalog_request_type(*, include_parent=True, include_derived_from=True):
+def _capture_catalog_request_type(*, include_parent=True, include_derived_from=True, include_file_source=True):
     fields = ("file", "offset", "limit") + (("parent",) if include_parent else ())
     fields += (("derived_from",) if include_derived_from else ())
+    fields += (("file_source",) if include_file_source else ())
     return {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
             "properties": {"kind": {"const": "json"}, "value": {
                 "type": "object", "additionalProperties": False,
                 "properties": {name: {} for name in fields}}}}
 
 
-def capture_catalog_definition(code, *, include_parent=False, include_derived_from=False):
-    """Declare a metadata reader with independently optional lineage filters.
+def capture_catalog_definition(code, *, include_parent=False, include_derived_from=False,
+                               include_file_source=False):
+    """Declare a metadata reader with independently optional evidence and lineage filters.
 
     Keep the default port schema identical to existing request producers because
-    graph bindings require exact schema equality. Either filter can be enabled
-    without changing the other or the shared metadata page contract.
+    graph bindings require exact schema equality. All filters share the same page contract.
     """
     from plaina.api import ApiError, detached, validate_record
 
@@ -285,13 +299,16 @@ def capture_catalog_definition(code, *, include_parent=False, include_derived_fr
         raise ApiError("invalid_declaration", "include_parent must be a built-in bool")
     if type(include_derived_from) is not bool:
         raise ApiError("invalid_declaration", "include_derived_from must be a built-in bool")
+    if type(include_file_source) is not bool:
+        raise ApiError("invalid_declaration", "include_file_source must be a built-in bool")
     if code["entrypoint"] != "execute_capture_catalog":
         raise ApiError("invalid_declaration", "Capture catalog requires execute_capture_catalog")
     return {"ports": [
         {"id": "run", "direction": "in", "mode": "action", "cardinality": "one", "type": {"type": "null"}},
         {"id": "request", "direction": "in", "mode": "value", "cardinality": "one",
          "type": _capture_catalog_request_type(include_parent=include_parent,
-                                               include_derived_from=include_derived_from)},
+                                               include_derived_from=include_derived_from,
+                                               include_file_source=include_file_source)},
         {"id": "value", "direction": "out", "mode": "value", "cardinality": "one",
          "type": {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
                   "properties": {"kind": {"const": "json"}, "value": {}}}}],
@@ -546,11 +563,21 @@ class FileStore:
                                  "body": self._file_metadata(row)} for row in rows],
                     "total": total, "offset": offset, "limit": limit}
 
-    def query_captures(self, *, file=None, parent=None, derived_from=None, offset=0, limit=50):
+    def query_captures(self, *, file=None, parent=None, derived_from=None, file_source=None,
+                       offset=0, limit=50):
         """Observe a live ID-ordered page of retained metadata, without bodies."""
         _capture_catalog_parameters(self.workspace, file=file, parent=parent,
-                                    derived_from=derived_from, offset=offset, limit=limit)
+                                    derived_from=derived_from, file_source=file_source,
+                                    offset=offset, limit=limit)
         clauses, parameters = [], []
+        if file_source is not None:
+            file = file_source["ref"]
+            selection = file_source.get("selection")
+            if selection is not None and selection["end"] > MAX_BYTES:
+                clauses.append("0")
+            else:
+                clauses.extend(("digest=?", "selection IS ?"))
+                parameters.extend((file_source["sha256"], _json(selection) if selection is not None else None))
         for column, ref in (("file_id", file), ("parent", parent)):
             if ref is not None:
                 clauses.append(column + "=?")
