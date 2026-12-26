@@ -31,8 +31,10 @@ explicit trigger and rechecks current inputs at its own consequence boundary.
 max_total_bytes=None)` returns a frozen `PollResult` with `observations` and
 `state` tuples. Paths accept text strings or
 text `os.PathLike` objects in an iterable. A bare string/path, byte paths, empty
-paths, embedded NULs and paths longer than 4096 characters are refused. Paths
-become absolute, lexically normalized names, with platform case normalization.
+paths, embedded NULs and paths longer than 4096 characters are refused. Reads
+use absolute, lexically normalized names without changing case. Generic `poll`
+observations and state use platform case-normalized keys for comparison, not
+for opening files. Pass the original names in `paths` on each call.
 Symlinks are followed during reads but their selected names are retained;
 aliases through symlinks or hard links are separate selections. Relative names
 use the working directory of that call. Duplicate normalized names are refused.
@@ -256,7 +258,9 @@ Read the execution's `result` port with `kind="execution_output"`. Its tagged
 JSON payload contains `capture` and `file` references, `file_revision` (the
 File metadata revision at inspection, not a content hash), `baseline` (the
 original full SHA-256), `selection` (the saved range or null) and one
-`observation` as described above. A deleted file reports `missing`; `error`
+`observation`. Here `observation.path` preserves the registered File spelling,
+even when another name has the same case-normalized key. Deleting the registered
+file reports `missing` even if that other file still exists. An `error`
 with `size_limit` or `uncertain` confirms no current digest. Neither result
 replaces the baseline. Correct the problem and explicitly check again.
 

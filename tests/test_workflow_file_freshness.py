@@ -49,7 +49,7 @@ def test_same_size_edit_after_capture(tmp_path, monkeypatch):
     original = manifest.stat()
     baseline = sha256(b"alpha").hexdigest()
     changed = sha256(b"bravo").hexdigest()
-    path = os.path.normcase(str(manifest))
+    path = str(manifest)
     with serving(workspace) as server:
         runtime = server.runtime
         root = page(runtime)
@@ -124,6 +124,76 @@ def test_same_size_edit_after_capture(tmp_path, monkeypatch):
         assert polls == [[path], [path]] and not manifest.exists()
 
 
+def test_registered_spelling_selects_only_the_original_file(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    manifest = tmp_path / "\U00010400manifest.txt"
+    sibling = tmp_path / "\U00010428manifest.txt"
+    if os.name == "nt":
+        assert os.path.normcase(str(manifest)) == os.path.normcase(str(sibling))
+    manifest.write_bytes(b"alpha")
+    baseline = sha256(b"alpha").hexdigest()
+    changed = sha256(b"bravo").hexdigest()
+    with serving(workspace) as server:
+        runtime = server.runtime
+        root = page(runtime)
+        file = command(runtime, "file.reference", {"owner": root, "path": str(manifest)})["refs"]["file"]
+        snapshot = inspect(server, file)
+        assert snapshot["body"]["path"] == str(manifest)
+        capture = command(runtime, "source.capture", {"file": file})["refs"]["capture"]
+        watch, polls = publish_watch(runtime, root, monkeypatch)
+        node = edit(runtime, root, [add("check", watch, {
+            "capture": {"kind": "capture", "value": capture}, "max_bytes": json_value(5)})])["refs"]["check"]
+        captures, executions = counts(runtime)
+        stat, open_file = Path.stat, os.open
+        names = {manifest.name, sibling.name}
+
+        def check(identity, status, current):
+            boundaries = []
+
+            def trace_stat(selected, *args, **kwargs):
+                if selected.name in names:
+                    boundaries.append(("stat", str(selected)))
+                return stat(selected, *args, **kwargs)
+
+            def trace_open(selected, *args, **kwargs):
+                if os.path.basename(selected) in names:
+                    boundaries.append(("open", os.fspath(selected)))
+                return open_file(selected, *args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(Path, "stat", trace_stat)
+                patch.setattr(os, "open", trace_open)
+                receipt = play(server, request(runtime, node, identity))
+            saved = output(server, receipt)
+            assert saved["value"] == json_value({
+                "capture": capture, "file": file, "file_revision": snapshot["revision"],
+                "baseline": baseline, "selection": None, "observation": {
+                    "path": str(manifest), "status": status, "previous_revision": baseline,
+                    "current_revision": current, "error": None}})
+            operations = ["stat"] if status == "missing" else ["stat", "open", "stat"]
+            assert boundaries == [(operation, str(manifest)) for operation in operations]
+            return receipt, saved
+
+        check("alone", "unchanged", baseline)
+        sibling.write_bytes(b"bravo")
+        assert not os.path.samefile(manifest, sibling)
+        direct = file_watch.poll([manifest], max_paths=1, max_bytes=5, max_total_bytes=5)
+        assert direct.state == (file_watch.FileState(os.path.normcase(str(manifest)), baseline),)
+        check("distinct-sibling", "unchanged", baseline)
+        manifest.write_bytes(b"bravo")
+        sibling.write_bytes(b"alpha")
+        receipt, saved = check("original-edited", "changed", changed)
+        manifest.unlink()
+        check("only-sibling", "missing", None)
+        assert sibling.read_bytes() == b"alpha"
+        assert polls == [[str(manifest)]] * 4
+        assert counts(runtime) == (captures, executions + 4)
+
+    with serving(workspace) as reopened:
+        assert output(reopened, receipt) == saved
+        assert counts(reopened.runtime) == (captures, executions + 4)
+
+
 def test_excerpt_checks_whole_file_and_keeps_baseline(tmp_path, monkeypatch):
     manifest = tmp_path / "manifest.txt"
     manifest.write_bytes(b"alpha:yes")
@@ -142,7 +212,7 @@ def test_excerpt_checks_whole_file_and_keeps_baseline(tmp_path, monkeypatch):
         def check(identity, status, current=None, error=None):
             result = output(server, play(server, request(runtime, node, identity)))["value"]["value"]
             assert result["selection"] == selection and result["baseline"] == baseline
-            assert result["observation"] == {"path": os.path.normcase(str(manifest)), "status": status,
+            assert result["observation"] == {"path": str(manifest), "status": status,
                 "previous_revision": baseline, "current_revision": current, "error": error}
 
         manifest.write_bytes(b"bravo:yes")

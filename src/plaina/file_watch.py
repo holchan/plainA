@@ -42,17 +42,19 @@ def _bounded(values, limit):
     return entries
 
 
-def _path(value):
+def _poll_path(value):
+    """Return the path to open and the separate key for baseline matching."""
     value = os.fspath(value)
     if not isinstance(value, str):
         raise TypeError("File polling requires text paths")
     if not value or len(value) > 4096 or "\x00" in value:
         raise ValueError("File polling requires nonempty paths of at most 4096 characters")
     # Do not resolve symlinks: watch the selected name, including replacements.
-    normalized = os.path.normcase(os.path.abspath(value))
-    if len(normalized) > 4096:
+    absolute = os.path.abspath(value)
+    normalized = os.path.normcase(absolute)
+    if len(absolute) > 4096 or len(normalized) > 4096:
         raise ValueError("Normalized file polling paths must have at most 4096 characters")
-    return normalized
+    return absolute, normalized
 
 
 def _signature(info):
@@ -148,14 +150,18 @@ def poll(paths, previous=(), *, max_paths=64, max_bytes=1_048_576,
             and (type(max_total_bytes) is not int
                  or not 0 <= max_total_bytes <= 4_294_967_552)):
         raise ValueError("max_total_bytes must be None or an integer within 0..4294967552")
-    selected = tuple(_path(path) for path in _bounded(paths, max_paths))
-    if len(set(selected)) != len(selected):
-        raise ValueError("Selected file paths must be unique after normalization")
+    selected = {}
+    for value in _bounded(paths, max_paths):
+        absolute, key = _poll_path(value)
+        if key in selected:
+            raise ValueError("Selected file paths must be unique after normalization")
+        selected[key] = absolute
     prior = {}
     for entry in _bounded(previous, max_paths):
         if not isinstance(entry, FileState):
             raise TypeError("previous requires FileState entries")
-        if (_path(entry.path) != entry.path or entry.path in prior
+        _, key = _poll_path(entry.path)
+        if (key != entry.path or entry.path in prior
                 or (entry.revision is not None
                     and (type(entry.revision) is not str
                          or re.fullmatch(r"[0-9a-f]{64}", entry.revision) is None))):
@@ -164,10 +170,10 @@ def poll(paths, previous=(), *, max_paths=64, max_bytes=1_048_576,
     observations = []
     state = []
     budget = _ReadBudget(max_total_bytes) if max_total_bytes is not None else None
-    for path in selected:
+    for path, live_path in selected.items():
         old = prior.get(path)
         try:
-            revision = _revision(Path(path), max_bytes, budget)
+            revision = _revision(Path(live_path), max_bytes, budget)
         except (OSError, _ReadError) as error:
             code = error.code if isinstance(error, _ReadError) else "unreadable"
             observations.append(Observation(path, "error", old, None, code))
@@ -268,15 +274,16 @@ def execute_capture_watch(context, inputs):
         raise DispatchRefused("invalid_selection", "Capture requires an external File")
     validate_record("Digest", retained["sha256"], "integrity_error")
     try:
-        path = _path(metadata["path"])
-        baseline = FileState(path, retained["sha256"])
+        path = metadata["path"]
+        _, key = _poll_path(path)
+        baseline = FileState(key, retained["sha256"])
         result = poll([path], [baseline], max_paths=1, max_bytes=limit, max_total_bytes=limit)
     except (TypeError, ValueError):
         raise DispatchRefused("invalid_selection", "Invalid File path, digest or byte limit") from None
     return {"result": {"kind": "json", "value": {
         "capture": capture, "file": file, "file_revision": snapshot["revision"],
         "baseline": baseline.revision, "selection": retained["selection"],
-        "observation": asdict(result.observations[0]),
+        "observation": {**asdict(result.observations[0]), "path": path},
     }}}
 
 
