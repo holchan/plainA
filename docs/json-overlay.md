@@ -61,6 +61,45 @@ and the same envelope for `overrides`. It returns the output port map
 `{"value":{"kind":"json","value":result}}`. Runtime retains provenance.
 No registration, alternative executor or new Runtime command is needed.
 
+## Wire a provider's preconditions
+
+To connect Overlay to an operation with a stricter input, copy the complete
+port type from its `external_definition`, not the untagged precondition rule.
+For example, given the operation definition `provider` and Overlay's retained
+Code record `code`:
+
+```py
+from plaina.definitions import ports
+from plaina.json_overlay import overlay_definition
+
+pin = ports(provider)["preconditions"]["type"]
+overlay = overlay_definition(code, value_schema=pin)
+```
+
+The keyword pins only `value`. Both inputs stay generic. The factory checks
+and detaches the supported schema without rewriting its root `$defs` or local
+references. A reference must name a checked schema, such as `#/$defs/approval`,
+not the `$defs` map itself or data inside `const` or `enum`. Those targets fail
+with `unsupported_schema` before publication. Literal data stays opaque.
+The envelope must be a closed object with exactly `kind` and
+`value` required and declared, and `kind` constant `json`. Omitting the keyword
+keeps the generic output. Runtime checks the complete emitted Value on preview
+and consumption; the pin does not coerce data or relax wire compatibility.
+
+Set `base` to `{"approved":false}` as tagged JSON. Connect captured manifest
+text through Decode JSON to `overrides`, then `value` to `preconditions`. If the
+operation requires `approved` constant `true`, previewing Overlay with
+`{"approved":true}` succeeds; `false` and numeric `1` each give HTTP 400
+`invalid_result` on `/api/evaluate`. Correct the file, capture it again and
+select that capture on the text node. Preview sends no work.
+
+Run the provider explicitly. A compatible replacement can reuse the wire, but
+the provider still checks current native conditions and can decline even with
+`approved:true`. Inspect each execution's `inputs.preconditions.sources` for
+the consumed capture and definition revisions. Read its saved `evidence` port
+for the original request and `native.status`; local success can retain a native
+failure. Adopting a new definition does not rewrite earlier evidence.
+
 ## Editable installed-package example
 
 Run the following with an installed candidate wheel on `PYTHONPATH` from a
@@ -212,10 +251,13 @@ Behavioral tests require that installed candidate on `PYTHONPATH` and exercise
 real FileStore commands, complete SQLite preimages, scratch sink bytes, code and
 state revisions, replay, correction and actual workspace close/reopen.
 
-From the checkout, with that target on `PYTHONPATH`, run:
+`tests/test_workflow_preconditions.py` uses the installed loopback host and
+two deterministic providers, not a live service. It checks preview, correction,
+adoption and saved evidence after reopening. From the checkout, with that
+target on `PYTHONPATH`, run:
 
 ```powershell
-C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -B -m pytest tests/test_json_overlay.py tests/test_node_library.py tests/test_serialization.py tests/test_definitions.py -q -p no:cacheprovider
+python -B -m pytest tests/test_json_overlay.py tests/test_workflow_preconditions.py tests/test_node_library.py tests/test_serialization.py tests/test_definitions.py -q -p no:cacheprovider
 ```
 
 Build from a temporary source copy with `python -I -m pip wheel --no-index

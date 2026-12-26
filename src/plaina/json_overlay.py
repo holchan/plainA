@@ -1,12 +1,13 @@
 """Bounded shallow object overrides through the ordinary pure leaf ABI."""
 
-from plaina.api import ApiError, detached
+from plaina.api import ApiError, check_schema, detached
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
 __all__ = ["overlay_objects", "overlay_definition", "execute_overlay"]
 
 _LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 _MESSAGE = "JSON object overlay rejected the request"
+_UNSET = object()
 
 
 def _copy(value):
@@ -41,8 +42,52 @@ def overlay_objects(base, overrides):
     return _copy({"kind": "json", "value": result})["value"]
 
 
-def overlay_definition(code):
-    """Declare a stateless pure overlay without reading or registering code."""
+def _check_reference_targets(schema):
+    """Restrict resolved pointers to locations visited by check_schema, not literal data."""
+    locations = set()
+    references = set()
+
+    def visit(node, path):
+        locations.add(path)
+        if type(node) is not dict:
+            return
+        if "$ref" in node:
+            references.add(node["$ref"])
+        for keyword in ("properties", "$defs"):
+            for name, child in node.get(keyword, {}).items():
+                visit(child, path + (keyword, name))
+        for keyword in ("items", "additionalProperties", "not", "if", "then", "else"):
+            if keyword in node:
+                visit(node[keyword], path + (keyword,))
+        for keyword in ("oneOf", "anyOf", "allOf"):
+            for index, child in enumerate(node.get(keyword, ())):
+                visit(child, path + (keyword, str(index)))
+
+    visit(schema, ())
+    for reference in references:
+        path = tuple(part.replace("~1", "/").replace("~0", "~")
+                     for part in reference[2:].split("/"))
+        if path not in locations:
+            raise ApiError("unsupported_schema", "Reference does not name a schema location")
+
+
+def _output_schema(schema):
+    schema = detached(schema)
+    check_schema(schema)
+    _check_reference_targets(schema)
+    if (type(schema) is not dict or schema.get("type") != "object"
+            or schema.get("additionalProperties") is not False
+            or set(schema.get("required", ())) != {"kind", "value"}
+            or set(schema.get("properties", {})) != {"kind", "value"}):
+        raise ApiError("invalid_declaration", "Overlay requires a closed tagged JSON Value schema")
+    tag = schema["properties"]["kind"]
+    if type(tag) is not dict or tag.get("const") != "json":
+        raise ApiError("invalid_declaration", "Overlay output must declare kind as constant json")
+    return schema
+
+
+def overlay_definition(code, *, value_schema=_UNSET):
+    """Declare a pure overlay, optionally pinning the consumer's complete Value schema."""
     code = detached(code)
     code["entrypoint"] = "execute_overlay"
     schema = {"type": "object", "required": ["kind", "value"],
@@ -56,7 +101,8 @@ def overlay_definition(code):
         ] + [
             {"id": "run", "direction": "in", "type": {"type": "null"},
              "cardinality": "one", "mode": "action"},
-            {"id": "value", "direction": "out", "type": schema,
+            {"id": "value", "direction": "out",
+             "type": schema if value_schema is _UNSET else _output_schema(value_schema),
              "cardinality": "one", "mode": "value"},
         ],
         "defaults": {},
