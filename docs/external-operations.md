@@ -67,6 +67,55 @@ provider must also enforce the expected native revision, current permissions and
 material preconditions at its actual consequence boundary. An editable preview or
 an earlier local receipt grants no authority over changed native state.
 
+## Preview a wired request
+
+Publish two ordinary definitions for the same operation. Use a Code record for
+the installed `plaina.external_operations` source for the preview and one for
+`plaina.external_nodes` for the explicit invoke leaf:
+
+```python
+from plaina.external_operations import request_preview_definition
+from plaina.external_nodes import external_definition
+
+preview = request_preview_definition(preview_code, operation, "reports")
+invoke = external_definition(invoke_code, operation, "reports")
+```
+
+For a tool taking a JSON manifest, wire the same Decode JSON output to both
+`in.manifest` ports. Supply the same `preconditions` to both and connect a Text
+label such as `draft-7` to the preview's `draft_id`. The preview copies the
+invoke definition's constant binding and exact input schemas, including local
+references. To switch tools, explicitly adopt both compatible definitions;
+changing one placement does not change the other.
+
+Evaluate the preview's `value` port with `frame: null` at `POST /api/evaluate`.
+The tagged JSON payload is the complete request described above, including the
+original input Observations and their sources. Its `invocation_id` is only the
+draft label. Invalid preconditions or an oversized combined request return an
+error without a partial draft. Correct the inputs and evaluate again.
+
+If the declared port accepts JSON `null`, both nodes treat it as `{}` when
+building the request. The empty object must also satisfy the declaration.
+The captured input remains `null`; a raw `invoke` request still requires an
+object for `preconditions`.
+
+Each input Observation keeps its own source list intact. In the outer preview
+Observation, independent inputs such as the manifest and draft label may
+contribute their sources in either order. Readback of a retained preview
+preserves the exact recorded order.
+
+Evaluation uses the pinned declaration even after reopening without provider
+capabilities. It creates no occurrence. To keep a draft, deliberately submit
+the preview's `run` action and read that execution's `value` later. Its receipt
+records local retention, not native approval. Neither path calls the provider.
+
+Do not send the draft or reuse its label to invoke. Run the separate invoke
+node with the matching host capability attached. It resolves its own inputs
+and builds a fresh request using the accepted execution identity. Check
+`evidence.native` for the provider's current decision, including any refusal
+after permissions changed. Replaying the identical runtime command ID returns
+the original receipt; that is not provider-side idempotency.
+
 ## Observe native lifecycle
 
 Every provider method returns either `None` (no observation) or a native record:
@@ -158,6 +207,10 @@ From the repository root in its configured Python environment, run:
 ```powershell
 python -B -m pytest tests/test_external_operations.py -q -o pythonpath=src
 ```
+
+With `PYTHONPATH` pointing to an isolated installation of the candidate wheel,
+run `python -B -m pytest tests/test_workflow_request_preview.py -q -p no:cacheprovider`
+for the loopback preview, adoption, retention, reopen and refusal scenarios.
 
 The two independent deterministic fixture providers cover an immediate word-count
 tool and a stateful build harness, including inert editing, native preconditions,
