@@ -8,7 +8,8 @@ from plaina.run_history import RunHistory
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 from plaina.sources import SourceError, validate_owned_relative_path
 
-__all__ = ["capture_definition", "execute_capture", "execute_text", "retain_text_definition", "execute_retain_text"]
+__all__ = ["capture_definition", "execute_capture", "execute_text", "excerpt_definition",
+           "execute_excerpt", "retain_text_definition", "execute_retain_text"]
 
 _LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 _REF = {"type": "object", "required": ["workspace", "object"],
@@ -60,6 +61,15 @@ def capture_definition(code, operation):
     })
 
 
+def excerpt_definition(code):
+    """Declare a retained Text reader with a required selection-relative range."""
+    body = capture_definition(code, "text")
+    body["ports"].insert(1, {"id": "range", "direction": "in", "type": detached(_JSON),
+                             "cardinality": "one", "mode": "value"})
+    body["implementation"]["code"]["entrypoint"] = "execute_excerpt"
+    return body
+
+
 def retain_text_definition(code):
     """Declare an explicit immutable File writer with its initial capture."""
     return detached({
@@ -88,12 +98,44 @@ def _detach(value):
         raise ApiError(code, "Capture adapter rejected: " + code) from None
 
 
-def _execute(context, inputs, capturing):
+def _interval(value, code):
+    validate_record("Selection", value, code)
+    start, end = value["start"], value["end"]
+    if type(start) is not int or type(end) is not int or not 0 <= start <= end:
+        raise ApiError(code, "Invalid capture interval")
+    return start, end
+
+
+def _excerpt_selection(runtime, capture, observation):
+    validate_record("Observation", observation, "invalid_selection")
+    validate_schema(_JSON, observation["value"], "invalid_selection")
+    start, end = _interval(observation["value"]["value"], "invalid_selection")
+    snapshot = runtime.inspect(capture)
+    if "error" in snapshot:
+        validate_record("Failure", snapshot, "invalid_result")
+        raise ApiError(snapshot["error"]["code"], "Cannot inspect capture")
+    validate_record("Snapshot", snapshot, "invalid_result")
+    body = snapshot["body"]
+    if snapshot["ref"] != capture or body.get("kind") != "capture":
+        raise ApiError("capture_missing", "Expected a retained capture")
+    if "selection" not in body:
+        raise ApiError("integrity_error", "Missing capture selection")
+    if body["selection"] is not None:
+        base, limit = _interval(body["selection"], "integrity_error")
+        if end > limit - base:
+            raise ApiError("invalid_selection", "Excerpt exceeds saved selection")
+        start, end = base + start, base + end
+    return {"start": start, "end": end}
+
+
+def _execute(context, inputs, operation):
+    capturing = operation == "capture"
     refused = True
     try:
         inputs = _detach(inputs)
         name = "request" if capturing else "capture"
-        if type(inputs) is not dict or set(inputs) != {name}:
+        expected = {name, "range"} if operation == "excerpt" else {name}
+        if type(inputs) is not dict or set(inputs) != expected:
             raise ApiError("invalid_selection", "Invalid capture input")
         observation = inputs[name]
         validate_record("Observation", observation, "invalid_selection")
@@ -105,15 +147,13 @@ def _execute(context, inputs, capturing):
                     or set(payload) - {"file", "selection"}):
                 raise ApiError("invalid_selection", "Invalid capture request")
             request = {"kind": "file_current", **payload}
+            if "selection" in request:
+                _interval(request["selection"], "invalid_selection")
         else:
-            # Omit selection: the retained identity owns its saved interval.
             request = {"kind": "capture", "capture": payload}
+            if operation == "excerpt":
+                request["selection"] = _excerpt_selection(context.runtime, payload, inputs["range"])
         validate_record("ReadRequest", request, "invalid_selection")
-        if "selection" in request:
-            selection = request["selection"]
-            if (any(type(selection[key]) is not int for key in ("start", "end"))
-                    or selection["start"] > selection["end"]):
-                raise ApiError("invalid_selection", "Invalid capture interval")
         # A thrown exception or invalid acknowledgement may follow retention.
         # Only a validated public refusal establishes that delegation refused.
         refused = False
@@ -137,12 +177,17 @@ def _execute(context, inputs, capturing):
 
 def execute_capture(context, inputs):
     """Retain one current File read; retention and execution commit separately."""
-    return _execute(context, inputs, True)
+    return _execute(context, inputs, "capture")
 
 
 def execute_text(context, inputs):
     """Read one retained capture without refreshing its original File."""
-    return _execute(context, inputs, False)
+    return _execute(context, inputs, "text")
+
+
+def execute_excerpt(context, inputs):
+    """Read only the requested code points within a retained selection."""
+    return _execute(context, inputs, "excerpt")
 
 
 def _publication_outputs(runtime, args, refs):
