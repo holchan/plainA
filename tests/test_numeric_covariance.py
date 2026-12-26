@@ -422,15 +422,23 @@ def test_retained_paired_graph_edits_failure_correction_replay_and_reopen(tmp_pa
             "left": {"value": tagged([1, 2]), "sources": revised_sources["left"]},
             "right": {"value": tagged([5, 3]), "sources": revised_sources["right"]}}
         change_text(runtime, nodes["right_text"], "[5,3,1]")
+        failed_sources = consumed(runtime, nodes, definitions)
+        assert failed_sources["left"] == upstream["left"]
+        assert failed_sources["right"] != revised_sources["right"]
         failed_request = request(runtime, nodes["covariance"], "unequal")
         failed_receipt = runtime.invoke(failed_request)
         assert failed_receipt["disposition"] == "accepted" and failed_receipt["error"] is None
         failed = evidence(runtime, failed_receipt)
         assert failed["status"] == "failed" and failed["outputs"] is None
-        assert failed["inputs"]["right"]["value"] == tagged([5, 3, 1])
+        assert failed["definition"] == definitions["covariance"]
+        assert failed["inputs"] == {
+            "left": {"value": tagged([1, 2]), "sources": failed_sources["left"]},
+            "right": {"value": tagged([5, 3, 1]), "sources": failed_sources["right"]}}
         assert failed["error"]["code"] == "invalid_selection"
         assert saved(runtime, failed_receipt)["error"]["code"] == "execution_unsuccessful"
         baseline = rows(runtime)
+        assert len(baseline) == 4
+    workspace = workspace.rename(tmp_path / "reopened")
     with open_workspace(workspace) as runtime:
         with leaf_calls() as calls:
             for original_command, expected in ((original_request, receipt), (revised_request, revised),
@@ -455,13 +463,15 @@ def test_retained_paired_graph_edits_failure_correction_replay_and_reopen(tmp_pa
             "right": {"value": tagged([3, 5]), "sources": corrected_sources["right"]}}
         assert evidence(runtime, receipt) == original and evidence(runtime, failed_receipt) == failed
         assert runtime.inspect(original["closure"])["body"] == closure
-        assert len(rows(runtime)) == 5 and sink.read_text() == "0.5\n"
+        final_rows = rows(runtime)
+        assert len(final_rows) == 5 and sink.read_text() == "0.5\n"
     with open_workspace(workspace) as runtime:
         with leaf_calls() as calls:
             assert runtime.invoke(corrected_request) == corrected
             assert saved(runtime, corrected)["value"] == tagged(1)
             assert saved(runtime, receipt) == output
         assert calls == [] and evidence(runtime, failed_receipt) == failed
+        assert rows(runtime) == final_rows and sink.read_text() == "0.5\n"
 
 
 def test_admission_refusals_and_source_artifact_mismatch(tmp_path):

@@ -158,8 +158,10 @@ Errors contain only `Numeric covariance rejected: <code>`.
 There is no partial result, coercion, truncation or reference resolution.
 
 Missing required inputs and wrong tags are refused before admission and create no
-occurrence. An admitted semantic failure retains failed status, consumed inputs
-and null outputs. Inspect status before using an accepted receipt. Correct the
+occurrence. An admitted semantic failure retains failed status, both series and
+their source revisions, and null outputs. For example, changing only the right
+Text to `[5,3,1]` retains that new revision alongside the unchanged left revision.
+Inspect status before using an accepted receipt. Correct the
 Text or settings and submit a fresh command ID; the original failure and successes
 remain readable after reopen. Identical-ID replay returns the original receipt
 without evaluating leaves or repeating effects. Changed arguments under the same
