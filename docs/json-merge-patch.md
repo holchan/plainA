@@ -65,6 +65,56 @@ additional properties; there are no defaults; behavior is pure with `effects: []
 and returns `{"value":{"kind":"json","value":result}}`. Runtime owns retention
 and progression; no new registry or execution command is needed.
 
+## Send the complete manifest to an operation
+
+For an operation with a strict `in.manifest` port, copy its **entire** tagged
+Value type, not just the schema under `properties.value`. Given the operation's
+`external_definition` body and the retained Merge Patch Code record:
+
+```python
+from plaina.definitions import ports
+from plaina.json_merge_patch import patch_definition
+
+manifest_type = ports(operation_body)["in.manifest"]["type"]
+patch_body = patch_definition(patch_code, output_type=manifest_type)
+```
+
+The keyword-only `output_type` defaults to generic JSON. A supplied type must
+declare a closed object with exactly `kind` and `value`, both required, and
+`kind` constrained by `{"const":"json"}`. The factory checks and detaches the
+schema, preserving local `$defs` and `$ref` paths. Only the output changes;
+the two inputs still accept generic JSON. Graph compatibility remains exact.
+
+For example, capture this File and wire Capture Text through Decode JSON into
+`document`. Wire editable Text through a second Decode JSON into `patch`.
+Connect `value` to `in.manifest`, whose payload requires exactly a string
+`message`, a closed `options` object with a string `region`, and an integer
+array `values`.
+
+```json
+{"message":"inventory","options":{"obsolete":true,"region":"west"},"values":[2,3,7]}
+```
+
+Set the patch Text to `{"options":{"obsolete":null,"region":"east"}}`.
+Preview the patch's `value` with `POST /api/evaluate` (`frame: null`). The
+payload is `{"message":"inventory","options":{"region":"east"},"values":[2,3,7]}`.
+Omitting the deletion leaves `obsolete` in place. Adding `"later":1` or
+deleting `message` also fails with `invalid_result`: Runtime checks the whole
+result without filtering keys or converting types. A Run on the operation
+with that invalid input is rejected before admission; no provider is called.
+
+Correct only the patch Text and submit a fresh `execution.submit` to the
+operation's `run` port with `inputs: {}`. Adopt a compatible replacement with
+`graph.edit` and run again with a new ID. Only those explicit runs invoke the
+injected providers. After further edits or reopen, use `POST /api/read` with
+`kind: execution_output`, the original execution Ref and `port: evidence` to
+recover its request, capture digest, patch state revision and definition
+revisions. A `command_receipt` read recovers the earlier rejection summary.
+Exact command replay does not retry. Check `dispatch` and `native.status`;
+reconcile unknown effects with the provider before considering another run.
+The loopback reader needs no provider; the invoking Runtime needs the matching
+host capabilities and exclusive workspace ownership.
+
 ## Editable request workflow
 
 With an installed wheel, capture the actual installed `plaina.text`,
@@ -126,16 +176,18 @@ From this checkout, build a wheel from a temporary source copy and install it
 with `python -I -m pip install --no-index --no-deps --no-compile --target
 <task-target> <actual-wheel>`. Build with `python -I -m pip wheel --no-index
 --no-deps --no-build-isolation --wheel-dir <task-wheels> <task-source>`.
-Keep source, build, target, `TEMP`/`TMP` and pytest scratch directories under the
-assigned checkout or `C:/tmp/`. Set `PYTHONPATH` to the installed target, then run:
+Keep the disposable copy, build, target and pytest directories in the assigned
+scratch directory. Set `PYTHONPATH` to the installed target, then run:
 
 ```powershell
-C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -B -m pytest tests/test_json_merge_patch.py -q -p no:cacheprovider
+python -B -m pytest tests/test_json_merge_patch.py tests/test_workflow_manifest_patch.py -q -p no:cacheprovider
 ```
 
 The suite independently compares shipped source bytes and wheel artifact identity
 with the candidate, captures installed code through FileStore, and exercises the
 editable workflow, complete results, code/topology pins, correction, replay and
 real workspace close/reopen. It also executes the helper example above against
-the installed wheel. Do not install the candidate into the shared dependency
-cache or use an editable install for this evidence. See [development](development.md).
+the installed wheel. The closed-wire tests use real loopback HTTP and SQLite
+with deterministic providers, not a live external service. Do not install the
+candidate into the shared dependency cache or use an editable install for this
+evidence. See [development](development.md).

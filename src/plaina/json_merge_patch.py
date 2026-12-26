@@ -1,6 +1,6 @@
 """Bounded RFC 7396 JSON Merge Patch through the ordinary pure leaf ABI."""
 
-from plaina.api import ApiError, detached, validate_record
+from plaina.api import ApiError, check_schema, detached, validate_record
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
 __all__ = ["merge_patch", "patch_definition", "execute_patch"]
@@ -48,8 +48,20 @@ def merge_patch(document, patch):
     return _copy({"kind": "json", "value": result})["value"]
 
 
-def patch_definition(code):
-    """Declare a stateless pure leaf; the caller owns source capture/publication."""
+def _output_schema(schema):
+    schema = detached(schema)
+    check_schema(schema)
+    if (type(schema) is not dict or schema.get("type") != "object"
+            or schema.get("additionalProperties") is not False
+            or set(schema.get("required", [])) != {"kind", "value"}
+            or set(schema.get("properties", {})) != {"kind", "value"}
+            or schema["properties"]["kind"] != {"const": "json"}):
+        raise ApiError("invalid_declaration", "Merge Patch requires a closed tagged JSON Value output")
+    return schema
+
+
+def patch_definition(code, *, output_type=None):
+    """Declare a pure patch, optionally pinning the consumer's complete Value schema."""
     code = detached(code)
     validate_record("Code", code, "invalid_declaration")
     code["entrypoint"] = "execute_patch"
@@ -64,7 +76,8 @@ def patch_definition(code):
         ] + [
             {"id": "run", "direction": "in", "type": {"type": "null"},
              "cardinality": "one", "mode": "action"},
-            {"id": "value", "direction": "out", "type": schema,
+            {"id": "value", "direction": "out",
+             "type": schema if output_type is None else _output_schema(output_type),
              "cardinality": "one", "mode": "value"},
         ],
         "defaults": {},
