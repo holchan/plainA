@@ -25,6 +25,44 @@ composition, malformed selection, or integrity mismatch returns an explicit
 error and no partial value. Runtime's existing output limits bound the complete
 result.
 
+## Follow a captured input wire
+
+Use `occurrence_wiring_definition(code)` from `plaina.occurrence_source` when
+you know the operation placement but not the preparation node. This companion
+`read` / `local_read` leaf takes a tagged JSON `request` and returns a tagged
+JSON `value`. For example, given the saved execution Ref `run` and the operation
+instance Ref `op`, set the request to:
+
+```python
+{"kind": "json", "value": {"execution": run, "node": op, "port": "in.manifest"}}
+```
+
+The payload contains `execution` and `closure` Refs, `owner` (the composition's
+`node` Ref and `definition` DefinitionRef), `target` (its child's `child` key,
+`node`, `definition` and `port`), and `bindings`. Each row has those same four
+endpoint fields for the source, plus `read` (`current` or `result`), `order`
+and `request` (`execution` and source `node` Refs). Rows follow increasing
+binding order, not placement order or display names. The observation cites the
+captured owner, target and upstream definitions as Sources.
+
+Connect `value` to Select's `input`, set its JSON `path` to
+`["bindings", 0, "request"]`, and wire Select's `value` to the source reader's
+`request`. If the original connection was `prep-a.value` and a later edit
+wired `prep-b.value`, the first execution still selects `prep-a` and its old
+Python text. Use the wiring reader's `run` action to retain the observation;
+read that execution's `value` via `execution_output` after reopening.
+
+This is declared topology, not evidence that a producer ran or supplied a
+value. A submitted override does not remove a wire. A valid input without a
+direct binding returns `bindings: []`, including when a setting or exposed
+input could supply it. Do not select index zero from an empty list. The reader
+does not follow exposures, evaluate sources, or traverse further upstream.
+Only a child value input in the named closure is valid. Missing, foreign or
+later placements, action or output ports, inconsistent captured endpoints and
+oversized data fail without partial rows. The same 65,536-byte, depth-16,
+16,384-value limits apply to the complete input and the leaf's output map,
+including its Sources. Runtime adds inherited and reader Sources separately.
+
 ## Catalog and provider boundaries
 
 Catalog inspection describes an authored definition. This reader starts from a
