@@ -1,6 +1,6 @@
 """Literal report oracles and installed FileStore/Runtime durability boundaries."""
 
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from copy import deepcopy
 from decimal import Decimal, ROUND_UP, localcontext
 import hashlib
@@ -8,7 +8,6 @@ import importlib
 import inspect
 import json
 from pathlib import Path
-import sqlite3
 import sys
 from textwrap import dedent
 from uuid import uuid4
@@ -94,11 +93,14 @@ def test_strict_numbers_modes_and_precision_reject_without_coercion():
         refuses(lambda item: reports.format_number(item, "fixed", 2), value)
     for mode in ("FIXED", "f", ".2f", "n", "private-mode", None, [], StringSubclass("fixed")):
         refuses(lambda item: reports.format_number(2, item, 2), mode)
-    for precision in (-1, 19, True, 2.0, "2", None, IntSubclass(2)):
+    for precision in (-1, 19, (1 << 4096) - 1, True, 2.0, "2", None, IntSubclass(2)):
         refuses(lambda item: reports.format_number(2, "fixed", item), precision)
+        refuses(execute, observations(precision=precision))
     for number in (1 << 4096, -(1 << 4096), 1 << 100000):
         refuses(lambda item: reports.format_number(item, "fixed", 0), number, "size_limit")
         refuses(execute, observations(number), "size_limit")
+        refuses(lambda item: reports.format_number(2, "fixed", item), number, "size_limit")
+        refuses(execute, observations(precision=number), "size_limit")
     # 4096 bits admitted exactly; all 1234 digits are preserved in fixed mode.
     integer = (1 << 4096) - 1
     assert reports.format_number(integer, "fixed", 18) == str(integer) + "." + "0" * 18
@@ -265,12 +267,12 @@ def saved(runtime, receipt):
 
 
 def rows(runtime):
-    with closing(sqlite3.connect(runtime.workspace.database)) as database:
+    with runtime.workspace.read() as database:
         return database.execute("SELECT * FROM executions ORDER BY id").fetchall()
 
 
 def persisted(runtime, ref):
-    with closing(sqlite3.connect(runtime.workspace.database)) as database:
+    with runtime.workspace.read() as database:
         return database.execute("SELECT body FROM objects WHERE id=?", (ref["object"],)).fetchone()[0]
 
 

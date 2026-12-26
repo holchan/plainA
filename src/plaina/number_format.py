@@ -76,6 +76,7 @@ def format_number(value: int | float, mode: str, precision: int) -> str:
     locale, grouping or caller-supplied format language is supported.
     """
     _integer_budget(value)
+    _integer_budget(precision)
     request = _copy({"value": value, "mode": mode, "precision": precision})
     return _format(**request)["value"]["value"]
 
@@ -101,10 +102,13 @@ def format_definition(code):
 
 def execute_format(context, inputs):
     """Consume complete Observations; Runtime owns retained revisions/evidence."""
-    if type(inputs) is dict and type(inputs.get("input")) is dict:
-        tagged = inputs["input"].get("value")
-        if type(tagged) is dict:
-            _integer_budget(tagged.get("value"))
+    if type(inputs) is dict:
+        for name in ("input", "precision"):
+            observation = inputs.get(name)
+            if type(observation) is dict:
+                tagged = observation.get("value")
+                if type(tagged) is dict:
+                    _integer_budget(tagged.get("value"))
     request = _copy(inputs)
     if type(request) is not dict or set(request) != {"input", "mode", "precision"}:
         _refuse("invalid_command")

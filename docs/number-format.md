@@ -17,8 +17,11 @@ digits. Integer scientific formatting rounds the original integer once through
 Decimal with a private nearest-even context. `1250` at two scientific digits is
 `1.25e+03`. Scientific exponents have a sign and at least two digits.
 
-Integer operands are limited to 4096 magnitude bits before decimal conversion;
-the complete output length is preflighted. Complete combined direct requests,
+Format checks both integer measurements and integer precision selectors against
+a 4096-bit magnitude limit before decimal conversion. A larger operand returns
+`size_limit`; a precision within that budget but outside 0..18 returns
+`invalid_command`. Format bounds the full output before returning it.
+Combined direct requests,
 Runtime Observations (including every Source), and tagged output maps are
 validated and detached with public serialization limits of 65536 bytes, depth 16
 and 32768 value occurrences. Runtime's existing record and cumulative execution
