@@ -176,6 +176,17 @@ def test_output_map_and_combined_helper_budgets():
     assert segments.concat_octets([fitting]) == fitting
 
 
+def test_codec_errors_in_unselected_members_and_malformed_envelopes():
+    frame = [0, "private-payload\ud800"]
+    rejects(segments.extract_octets, frame, 0, 0, code="invalid_utf8")
+    rejects(segments.concat_octets, [[], frame], code="invalid_utf8")
+    rejects(segments.execute_extract, None, extract_request(frame, 0, 0), code="invalid_utf8")
+    rejects(segments.execute_concat, None, concat_request([[], frame]), code="invalid_utf8")
+    request = extract_request()
+    request["count"]["value"]["extra"] = "x" * 65536
+    rejects(segments.execute_extract, None, request, code="size_limit")
+
+
 def test_envelopes_unicode_depth_values_and_public_limits(monkeypatch):
     for request in (None, {}, {"input": {}}, {**extract_request(), "extra": observation(0)}):
         rejects(segments.execute_extract, None, request)

@@ -1,7 +1,7 @@
 """Bounded exact octet ranges and ordered segments through ordinary pure leaves."""
 
 from plaina.api import ApiError, detached, validate_record
-from plaina.serialization import Limits, SerializationError, decode_json, encode_json
+from plaina.serialization import Limits, SerializationError, encode_json
 
 __all__ = ["extract_octets", "concat_octets", "segments_definition",
            "execute_extract", "execute_concat"]
@@ -19,9 +19,9 @@ def _reject(code="invalid_command"):
     raise ApiError(code, _MESSAGE)
 
 
-def _copy(value):
+def _check_budget(value):
     try:
-        return decode_json(encode_json(value, limits=_LIMITS), limits=_LIMITS)
+        encode_json(value, limits=_LIMITS)
     except SerializationError as error:
         if error.code in {"byte_limit", "depth_limit", "value_limit", "number_limit"}:
             code = "size_limit"
@@ -49,7 +49,7 @@ def _selector(value):
         _reject("size_limit")
 
 
-def _parts(parts):
+def _concat(parts):
     if type(parts) is not list:
         _reject()
     total = 0
@@ -59,10 +59,22 @@ def _parts(parts):
     # Check the combined count before allocating any flattened result.
     if len(parts) > 256 or total > 16384:
         _reject("size_limit")
+    return _result([octet for part in parts for octet in part])
 
 
 def _result(octets):
-    return _copy({"value": {"kind": "json", "value": octets}})
+    result = {"value": {"kind": "json", "value": octets}}
+    _check_budget(result)
+    return result
+
+
+def _extract(frame, start, count):
+    _octets(frame)
+    _selector(start)
+    _selector(count)
+    if start > len(frame) or count > len(frame) - start:
+        _reject("invalid_selection")
+    return _result(frame[start:start + count])
 
 
 def extract_octets(input, start, count):
@@ -70,21 +82,14 @@ def extract_octets(input, start, count):
 
     Callers must not mutate arguments during validation. Results are detached.
     """
-    _octets(input)
-    _selector(start)
-    _selector(count)
-    request = _copy({"input": input, "start": start, "count": count})
-    supplied = request["input"]
-    if start > len(supplied) or count > len(supplied) - start:
-        _reject("invalid_selection")
-    return _result(supplied[start:start + count])["value"]["value"]
+    _check_budget({"input": input, "start": start, "count": count})
+    return _extract(input, start, count)["value"]["value"]
 
 
 def concat_octets(parts):
     """Concatenate up to 256 complete built-in octet lists in supplied order."""
-    _parts(parts)
-    supplied = _copy({"parts": parts})["parts"]
-    return _result([octet for part in supplied for octet in part])["value"]["value"]
+    _check_budget({"parts": parts})
+    return _concat(parts)["value"]["value"]
 
 
 def segments_definition(code, operation):
@@ -117,41 +122,27 @@ def _tagged(value):
     return value["value"]
 
 
-def _inputs(inputs, operation):
-    keys = {"input", "start", "count"} if operation == "extract" else {"parts"}
+def _inputs(inputs, keys):
+    _check_budget(inputs)
     if type(inputs) is not dict or set(inputs) != keys:
         _reject()
-    values = {}
-    for key, observation in inputs.items():
-        if (type(observation) is not dict or set(observation) != {"value", "sources"}
-                or type(observation["sources"]) is not list):
-            _reject()
-        values[key] = _tagged(observation["value"])
-    if operation == "extract":
-        _octets(values["input"])
-        _selector(values["start"])
-        _selector(values["count"])
-    else:
-        # Runtime wraps a many port's ordered tagged Values in one Observation.
-        if type(values["parts"]) is not list:
-            _reject()
-        _parts([_tagged(part) for part in values["parts"]])
-    request = _copy(inputs)
     try:
-        for observation in request.values():
+        for observation in inputs.values():
             validate_record("Observation", observation)
     except ApiError:
         raise ApiError("invalid_command", _MESSAGE) from None
-    return {key: observation["value"]["value"] for key, observation in request.items()}
+    return {key: _tagged(observation["value"]) for key, observation in inputs.items()}
 
 
 def execute_extract(context, inputs):
     """Consume complete Observations; Runtime owns execution and provenance."""
-    values = _inputs(inputs, "extract")
-    return _result(extract_octets(values["input"], values["start"], values["count"]))
+    values = _inputs(inputs, {"input", "start", "count"})
+    return _extract(values["input"], values["start"], values["count"])
 
 
 def execute_concat(context, inputs):
     """Preserve Runtime's resolved binding order without sorting or deduplication."""
-    values = _inputs(inputs, "concat")
-    return _result(concat_octets([part["value"] for part in values["parts"]]))
+    parts = _inputs(inputs, {"parts"})["parts"]
+    if type(parts) is not list:
+        _reject()
+    return _concat([_tagged(part) for part in parts])

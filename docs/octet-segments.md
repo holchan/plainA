@@ -36,8 +36,10 @@ also bound the entire request including all Observations and Sources. JSON keys,
 punctuation and envelope overhead count. A count-valid request can therefore
 exceed the byte budget. Codec/count excess raises `size_limit`, invalid Unicode
 raises `invalid_utf8`, and malformed types or envelopes raise `invalid_command`.
-Errors contain no payload. Runtime budgets and generic JSON array limits remain
-unchanged.
+The codec checks the complete request before field selection or envelope
+validation, so even an unselected member with invalid Unicode raises
+`invalid_utf8`. Errors contain no payload. Runtime budgets and generic JSON
+array limits remain unchanged.
 
 ## Publish, wire, retain and correct
 
@@ -189,14 +191,15 @@ are admissible semantic failures. Original failed evidence remains available.
 
 ## Verify the installed candidate
 
-From the checkout in PowerShell, use a fresh task-owned scratch directory:
+From the checkout in PowerShell, use the development interpreter with the
+declared build and test dependencies and a task-owned `TEMP` directory:
 
 ```powershell
-$python = 'C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe'
-& $python -B tests/test_octet_segments.py C:/tmp/plaina-octet-candidate
-$env:PYTHONPATH = 'C:/tmp/plaina-octet-candidate/target'
-$env:TEMP = 'C:/tmp/plaina-octet-candidate/temporary'
-$env:TMP = $env:TEMP
+$python = (Get-Command python).Source
+$scratch = Join-Path $env:TEMP ([guid]::NewGuid())
+& $python -B tests/test_octet_segments.py $scratch
+if ($LASTEXITCODE) { throw 'Candidate installation failed' }
+$env:PYTHONPATH = Join-Path $scratch 'target'
 & $python -B -m pytest tests/test_octet_segments.py tests/test_hex_nodes.py tests/test_base32_nodes.py tests/test_byte_crc32.py -q -p no:cacheprovider
 ```
 
