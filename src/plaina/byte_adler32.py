@@ -71,28 +71,24 @@ def adler32_definition(code):
         "implementation": {"kind": "python", "code": code}})
 
 
-def _value_field(record, inputs):
-    """Only look up and copy two-field records with built-in string keys."""
-    if type(record) is not dict or len(record) != 2:
+def _record(record, fields, inputs):
+    """Bound malformed envelopes before rejecting them or copying any fields."""
+    if (type(record) is not dict or len(record) != len(fields)
+            or any(type(key) is not str for key in record) or record.keys() != fields):
         _bounded(inputs)
         _reject("invalid_command")
-    if any(type(key) is not str for key in record):
-        _reject("invalid_command")
-    return record.get("value")
+    return record.copy()
 
 
 def execute_adler32(context, inputs):
     """Consume full bounded Observations; Runtime owns provenance and retention."""
-    if type(inputs) is not dict or len(inputs) != 1:
-        _reject("invalid_command")
-    port, observation = next(iter(inputs.items()))
-    if type(port) is not str:
-        _reject("invalid_command")
-    tagged = _value_field(observation, inputs)
-    snapshot = _octets(_value_field(tagged, inputs))
-    request = _bounded({port: {**observation, "value": {**tagged, "value": snapshot}}})
-    if port != "input":
-        _reject("invalid_command")
+    request = _record(inputs, {"input"}, inputs)
+    observation = _record(request["input"], {"value", "sources"}, inputs)
+    tagged = _record(observation["value"], {"kind", "value"}, inputs)
+    tagged["value"] = _octets(tagged["value"])
+    observation["value"] = tagged
+    request["input"] = observation
+    request = _bounded(request)
     try:
         validate_record("Observation", request["input"])
     except ApiError:

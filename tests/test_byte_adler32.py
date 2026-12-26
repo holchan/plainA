@@ -203,16 +203,25 @@ def test_value_key_subclasses_are_rejected_without_comparison(record):
     refused(lambda: execute_adler32(None, supplied), "invalid_command")
 
 
-@pytest.mark.parametrize("record", ["observation", "tagged"])
+@pytest.mark.parametrize("record", ["ports", "observation", "tagged"])
 def test_oversized_records_exhaust_the_budget_before_octet_validation(record, monkeypatch):
     calls = checksum_calls(monkeypatch)
     supplied = observed([0])
     observation = supplied["input"]
-    fields = observation if record == "observation" else observation["value"]
+    fields = {"ports": supplied, "observation": observation, "tagged": observation["value"]}[record]
     fields.update((str(index), None) for index in range(20000))
     refused(lambda: execute_adler32(None, supplied), "size_limit")
     observation["value"]["value"] = [False]
     refused(lambda: execute_adler32(None, supplied), "size_limit")
+    assert calls == []
+
+
+def test_invalid_unicode_in_extra_port_or_replaced_tagged_key(monkeypatch):
+    calls = checksum_calls(monkeypatch)
+    extra = {**observed(CHECK), "\ud800": None}
+    replaced = {"input": {"value": {"kind": "json", "\udfff": CHECK}, "sources": []}}
+    for request in (extra, replaced):
+        refused(lambda: execute_adler32(None, request), "invalid_utf8")
     assert calls == []
 
 
@@ -433,7 +442,14 @@ def editable_composition_retains_original_numeric_evidence_after_reopen(tmp_path
         prior_calls = len(calls)
         assert saved(runtime, receipt) == original and runtime.invoke(original_request) == receipt
         assert rows(runtime) == before and len(calls) == prior_calls
+    with open_workspace(workspace) as runtime:
+        assert saved(runtime, receipt) == original and runtime.invoke(original_request) == receipt
+        assert rows(runtime) == before and len(calls) == prior_calls
+        assert runtime.evaluate({"node": refs["adler"], "port": "value"})["value"] == tagged(1)
+        assert rows(runtime) == before and sink.read_bytes() == b"sentinel|"
         later = submit(runtime, refs["adler"], "fresh")
+        later_inputs = runtime.inspect(later["refs"]["execution"])["body"]["inputs"]
+        assert later_inputs["input"]["value"] == tagged([])
         later_output = {"value": tagged(1), "sources": [
             {"kind": "state", "ref": refs["source"], "revision": revision},
             definition_source(declarations["source"]), definition_source(declarations["encode"]),

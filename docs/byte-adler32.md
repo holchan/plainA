@@ -35,11 +35,11 @@ and bounds and detaches the complete tagged output map. Metadata consumes the
 same direct-call budget; it cannot bypass validation by being unused. Runtime's
 existing observation and cumulative execution limits remain unchanged.
 
-The Observation (`value`, `sources`) and tagged value (`kind`, `value`) each
-require two built-in string keys. The leaf checks key types before lookup.
-If the field count is wrong, the public codec checks the original input map
-for resource and encoding errors before the leaf rejects it. The leaf never
-copies extra fields into the octet snapshot.
+The port map (`input`), Observation (`value`, `sources`) and tagged value
+(`kind`, `value`) require exactly those built-in string keys. The leaf checks
+key types before lookup. A missing, extra or renamed field still counts toward
+the original request's encoding and resource limits. For example, an extra
+port containing 65,536 characters causes `size_limit`, not `invalid_command`.
 
 All budgets are inclusive. Count and encoded size apply independently: 16,384
 zeroes fit, whereas 16,385 do not. For the helper, `[25] + [255] * 16377` has
@@ -102,9 +102,9 @@ Code identity in its execution closure.
 
 Edit Text to empty with revision-checked `state.compare_set`. Current Adler32
 preview becomes `1`, while the original retained checksum stays `38600999`.
-Close and reopen the workspace to read the same evidence. Reading retained
-outputs and replaying the exact original command reevaluate nothing. Submit a
-fresh command to retain the changed input separately. Reusing a command ID with
+Close and reopen the workspace before submitting again. Reading retained
+outputs and replaying the exact original command reevaluate nothing. A fresh
+command retains `[]` and checksum `1` separately. Reusing a command ID with
 different arguments returns `command_conflict`.
 
 A well-typed oversized input, such as 16,385 zero octets, reaches the leaf. A
