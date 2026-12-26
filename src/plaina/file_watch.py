@@ -42,17 +42,19 @@ def _bounded(values, limit):
     return entries
 
 
-def _path(value):
+def _poll_path(value):
+    """Return the path to open and the separate key for baseline matching."""
     value = os.fspath(value)
     if not isinstance(value, str):
         raise TypeError("File polling requires text paths")
     if not value or len(value) > 4096 or "\x00" in value:
         raise ValueError("File polling requires nonempty paths of at most 4096 characters")
     # Do not resolve symlinks: watch the selected name, including replacements.
-    normalized = os.path.normcase(os.path.abspath(value))
-    if len(normalized) > 4096:
+    absolute = os.path.abspath(value)
+    normalized = os.path.normcase(absolute)
+    if len(absolute) > 4096 or len(normalized) > 4096:
         raise ValueError("Normalized file polling paths must have at most 4096 characters")
-    return normalized
+    return absolute, normalized
 
 
 def _signature(info):
@@ -148,14 +150,18 @@ def poll(paths, previous=(), *, max_paths=64, max_bytes=1_048_576,
             and (type(max_total_bytes) is not int
                  or not 0 <= max_total_bytes <= 4_294_967_552)):
         raise ValueError("max_total_bytes must be None or an integer within 0..4294967552")
-    selected = tuple(_path(path) for path in _bounded(paths, max_paths))
-    if len(set(selected)) != len(selected):
-        raise ValueError("Selected file paths must be unique after normalization")
+    selected = {}
+    for value in _bounded(paths, max_paths):
+        absolute, key = _poll_path(value)
+        if key in selected:
+            raise ValueError("Selected file paths must be unique after normalization")
+        selected[key] = absolute
     prior = {}
     for entry in _bounded(previous, max_paths):
         if not isinstance(entry, FileState):
             raise TypeError("previous requires FileState entries")
-        if (_path(entry.path) != entry.path or entry.path in prior
+        _, key = _poll_path(entry.path)
+        if (key != entry.path or entry.path in prior
                 or (entry.revision is not None
                     and (type(entry.revision) is not str
                          or re.fullmatch(r"[0-9a-f]{64}", entry.revision) is None))):
@@ -164,10 +170,10 @@ def poll(paths, previous=(), *, max_paths=64, max_bytes=1_048_576,
     observations = []
     state = []
     budget = _ReadBudget(max_total_bytes) if max_total_bytes is not None else None
-    for path in selected:
+    for path, live_path in selected.items():
         old = prior.get(path)
         try:
-            revision = _revision(Path(path), max_bytes, budget)
+            revision = _revision(Path(live_path), max_bytes, budget)
         except (OSError, _ReadError) as error:
             code = error.code if isinstance(error, _ReadError) else "unreadable"
             observations.append(Observation(path, "error", old, None, code))
@@ -231,28 +237,94 @@ def execute(context, inputs):
     }}}
 
 
+def _inspect_source(runtime, ref, kind):
+    from plaina.api import DispatchRefused, validate_record
+
+    snapshot = runtime.inspect(ref)
+    if "error" in snapshot:
+        raise DispatchRefused(snapshot["error"]["code"], "Cannot inspect the selected source")
+    validate_record("Snapshot", snapshot, "integrity_error")
+    body = snapshot["body"]
+    if snapshot["ref"] != ref or type(body) is not dict or body.get("kind") != kind:
+        raise DispatchRefused("invalid_selection", "Expected a retained capture and its external File")
+    return snapshot
+
+
+def execute_capture_watch(context, inputs):
+    """Compare a retained capture with its own external File, without recapturing."""
+    from plaina.api import DispatchRefused, validate_record
+
+    if context.execution is None:
+        raise DispatchRefused("activation_required", "File observation requires an explicit occurrence")
+    if type(inputs) is not dict or set(inputs) != {"capture", "max_bytes"}:
+        raise DispatchRefused("invalid_selection", "Supply a capture and a byte limit")
+    for name, kind in (("capture", "capture"), ("max_bytes", "json")):
+        validate_record("Observation", inputs[name], "invalid_selection")
+        if inputs[name]["value"]["kind"] != kind:
+            raise DispatchRefused("invalid_selection", "Expected a tagged capture and JSON byte limit")
+    capture = inputs["capture"]["value"]["value"]
+    limit = inputs["max_bytes"]["value"]["value"]
+    retained = _inspect_source(context.runtime, capture, "capture")["body"]
+    file = retained["file"]
+    if file is None:
+        raise DispatchRefused("invalid_selection", "Capture has no backing File")
+    snapshot = _inspect_source(context.runtime, file, "file")
+    metadata = snapshot["body"]
+    if metadata["owned"] is not False or not os.path.isabs(metadata["path"]):
+        raise DispatchRefused("invalid_selection", "Capture requires an external File")
+    validate_record("Digest", retained["sha256"], "integrity_error")
+    try:
+        path = metadata["path"]
+        _, key = _poll_path(path)
+        baseline = FileState(key, retained["sha256"])
+        result = poll([path], [baseline], max_paths=1, max_bytes=limit, max_total_bytes=limit)
+    except (TypeError, ValueError):
+        raise DispatchRefused("invalid_selection", "Invalid File path, digest or byte limit") from None
+    return {"result": {"kind": "json", "value": {
+        "capture": capture, "file": file, "file_revision": snapshot["revision"],
+        "baseline": baseline.revision, "selection": retained["selection"],
+        "observation": {**asdict(result.observations[0]), "path": path},
+    }}}
+
+
 def file_watch_definition(code: dict, *, include_max_total_bytes=False) -> dict:
     """Declare an explicit stateless observer from a retained copy of this module.
 
     Runtime validates the caller's source capture, source digest and artifact
     identity. All inputs are required resolved ports or instance settings.
     """
-    from plaina.api import detached
-
     if type(include_max_total_bytes) is not bool:
         raise ValueError("include_max_total_bytes must be a boolean")
+    names = ("paths", "previous", "max_paths", "max_bytes")
+    if include_max_total_bytes:
+        names += ("max_total_bytes",)
+    return _watch_definition(code, "execute", names)
+
+
+def capture_watch_definition(code: dict) -> dict:
+    """Declare a single-File observer with a retained capture as its baseline."""
+    return _watch_definition(code, "execute_capture_watch", ("capture", "max_bytes"))
+
+
+def _watch_definition(code, entrypoint, names):
+    from plaina.api import detached
+
     code = detached(code)
-    code["entrypoint"] = "execute"
+    code["entrypoint"] = entrypoint
     json_type = {"type": "object", "required": ["kind", "value"],
                  "additionalProperties": False,
                  "properties": {"kind": {"const": "json"}, "value": {}}}
+    capture_type = detached(json_type)
+    capture_type["properties"] = {"kind": {"const": "capture"}, "value": {
+        "type": "object", "required": ["workspace", "object"], "additionalProperties": False,
+        "properties": {"workspace": {"type": "string", "minLength": 1},
+                       "object": {"type": "string", "minLength": 1}}}}
     return {
         "ports": [{"id": "run", "direction": "in", "mode": "action",
                    "cardinality": "one", "type": {"type": "null"}}]
                  + [{"id": name, "direction": "in", "mode": "value",
-                     "cardinality": "one", "type": detached(json_type)}
-                    for name in (("paths", "previous", "max_paths", "max_bytes")
-                                 + (("max_total_bytes",) if include_max_total_bytes else ()))]
+                     "cardinality": "one", "type": capture_type if name == "capture" else detached(json_type)}
+                    for name in names]
                  + [{"id": "result", "direction": "out", "mode": "value",
                      "cardinality": "one", "type": detached(json_type)}],
         "defaults": {},
