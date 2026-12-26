@@ -47,6 +47,41 @@ its full-body SHA-256, along with the selection; the selection does not change t
 digest to a selected-text digest. New explicit captures have different identities
 even over equal bytes. Text never refreshes the original locator.
 
+## Read a smaller excerpt after capture
+
+Use `plaina.capture_nodes.excerpt_definition(code)` when the saved Text is too
+large for the reader or only a fragment belongs in a request. Publish and place
+it like Text. It has the same `capture` input, Text `value` output, null `run`
+action and `read` / `local_read` behavior. Supply the additional required `range`
+input as tagged JSON, for example:
+
+```json
+{"kind":"json","value":{"start":70000,"end":70003}}
+```
+
+Offsets are zero-based Unicode code points **relative to the saved selection**
+(or the whole capture if none was saved). Only `start` and `end` are allowed.
+Both must be integers, not booleans or floats. The start is inclusive and the
+end exclusive; `0 <= start <= end <= saved length`. An empty interval at the
+end is valid. The reader inspects capture metadata and requests the absolute
+interval from the retained body, never the current File. The Source identifies
+the original capture, full-body digest and absolute interval, not a new capture.
+
+For 70,000 `x` characters followed by `A🚀B` and five `y` characters,
+the example reads `A🚀B` (three code points) after deleting the File and
+reopening. For a capture saved with `[69999,70004)`, set `range` to
+`{"kind":"json","value":{"start":1,"end":4}}` instead. Both reads report
+`[70000,70003)`. Wire `value` to Join `parts` before a Text `!`, then wire
+Join `value` to a Text `in.manifest` port. Previewing Join does not invoke the
+operation. Explicitly run the operation to retain its consumed Text and Sources.
+
+The ordinary whole reader still returns HTTP 413 for this manifest. The excerpt
+reader applies the same limits to the complete inputs and selected output,
+including provenance. A range outside the saved interval (`invalid_selection`)
+or an oversized result (`size_limit`) returns no partial Text. Edit the range
+separately and preview again. Editing does not change a prior execution; replay
+of its command ID reads the original receipt rather than running the new range.
+
 ## Compose and read
 
 Build a composition with an entry `run` route to Capture.run, then a route from
