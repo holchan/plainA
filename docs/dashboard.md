@@ -115,6 +115,24 @@ Focus moves to **Remove parent filter**, which keeps other filters and returns
 focus to the parent action if visible, or to search otherwise. **Clear filters**
 returns to the entire supplied page. Neither action changes the chosen order.
 
+## Compare runs of one placed action
+
+Choose **Same action** on an invocation row to compare runs before and after a
+provider change. Open **Execution details** on each match to compare captured
+definition revisions alongside the local receipt and dispatch observation.
+If you started in **Show direct children**, remove the parent filter to see
+matches from other reports.
+
+The button requires nonempty strings for `target.node.workspace`,
+`target.node.object` and `target.port`. All three must match literally, including
+case and whitespace. A shared title or definition does not identify a placement.
+The selection survives `setState` even if the original row disappears. An empty
+result describes only the supplied page; the dashboard never requests more history.
+
+Tab to **Same action** and press Enter. Focus moves to **Remove action filter**.
+Removing it preserves other filters and order, and returns focus to the original
+button if still visible for that action, or to search otherwise.
+
 ## Telemetry semantics
 
 Rows show Execution, Status, Local receipt, Dispatch, Elapsed and Usage columns.
@@ -205,7 +223,7 @@ A rejected refresh preserves the prior search results and query. This is local
 snapshot filtering; it adds no host request or runtime filtering.
 
 Search combines with the **Execution status** group selector, **Exact execution
-status**, **Exact dispatch observation** and the optional parent filter using AND:
+status**, **Exact dispatch observation** and the optional parent and action filters using AND:
 a row must satisfy every active predicate. For example, exact `failed` excludes succeeded and
 interrupted executions even when their labels or captured identities contain
 `failed`. Captured identities do not change either status predicate.
@@ -230,7 +248,7 @@ existing verbatim text and fallback behavior, including whitespace-only strings.
 Status, receipt, label and ID text never supplies a dispatch match. Dispatch does
 not change execution status classification or summary counts.
 
-Clear filters resets all three selectors, search and the parent filter, restores all rows and
+Clear filters resets all three selectors, search and both parent and action filters, restores all rows and
 focuses the search field. It retains the independent **Execution order** choice.
 All controls have visible labels and keyboard access.
 The summary counts always cover the full supplied snapshot; **Showing** and the
@@ -279,6 +297,7 @@ Chromium or Edge installed:
 ```powershell
 node --test tests/browser/test_dashboard_order.mjs tests/browser/test_dashboard.mjs tests/browser/test_dashboard_search.mjs
 python -B -m pytest tests/test_workflow_dashboard_children.py::test_direct_actions_of_one_report -q -p no:cacheprovider
+python -B -m pytest -q -p no:cacheprovider tests/test_dashboard_placed_action.py::test_follow_action_across_adoption
 ```
 
 Set `PLAINA_BROWSER` to an executable path if it is outside the known platform
@@ -297,12 +316,16 @@ retained disclosures/focus/scroll and independent mount cleanup with no requests
 Test diagnostics identify Node/Chromium versions, asset paths and served JS/CSS
 SHA-256 hashes.
 Missing prerequisites fail visibly; no browser scenarios are silently skipped.
-The focused Python check runs two reports with deterministic provider bindings,
+The direct-children check runs two reports with deterministic provider bindings,
 reopens the workspace through `WorkspaceServer`, and explicitly supplies one
 `/api/telemetry` page to `mountWorkspace` via `setState`. It checks the visible
 children against `RunHistory.page(parent=...)` and verifies that navigation leaves
 persisted records and fixture calls unchanged. This is not a live provider test or
 automatic telemetry delivery by the workspace shell.
+The placed-action check runs the installed example with two fixture providers,
+reopens the installed host and supplies one telemetry page to the workspace view.
+It compares the two visible invocations with persisted history and checks that
+filtering sends no requests and changes neither SQLite rows nor the fixture ledger.
 The standalone browser suite supplies synthetic snapshots. The
 [telemetry checks](telemetry.md#verification) also deliver canonical snapshots
 from persisted succeeded executions and a child-process crash/reopen scenario

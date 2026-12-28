@@ -36,9 +36,16 @@ function sameRef(candidate, selected) {
   return candidate && candidate.workspace === selected.workspace && candidate.object === selected.object;
 }
 
+function sameAction(candidate, selected) {
+  return candidate && sameRef(candidate.node, selected.node) && candidate.port === selected.port;
+}
+
 function capturedEvidence(execution) {
   const target = record(execution.target);
   const node = record(target.node);
+  const nodeRef = capturedRef(node);
+  const action = nodeRef && typeof target.port === 'string' && target.port
+    ? { node: nodeRef, port: target.port } : null;
   const definition = record(execution.definition);
   const ref = record(definition.ref);
   const parent = record(execution.parent);
@@ -69,7 +76,7 @@ function capturedEvidence(execution) {
       : Number.isInteger(parent.iteration) && parent.iteration >= 0 ? String(parent.iteration) : 'Unknown'],
     field('Execution error code', execution.error_code, 'No error code recorded'),
   ];
-  return { details, searchValues, parentRef: capturedRef(parentExecution) };
+  return { details, searchValues, action, parentRef: capturedRef(parentExecution) };
 }
 
 function snapshot(state) {
@@ -91,6 +98,7 @@ function snapshot(state) {
     return {
       id: execution.id,
       details: captured.details,
+      action: captured.action,
       parentRef: captured.parentRef,
       ref: capturedRef(execution.ref),
       searchValues: [execution.id, execution.label, execution.status, ...captured.searchValues]
@@ -147,6 +155,7 @@ export function mountDashboard({ container, state, now = Date.now }) {
   let executions = snapshot(state);
   let disposed = false;
   let selectedParent = null;
+  let selectedAction = null;
   const document = container.ownerDocument;
   const element = (tag, text, className) => {
     const node = document.createElement(tag);
@@ -205,6 +214,11 @@ export function mountDashboard({ container, state, now = Date.now }) {
   const removeParent = element('button', 'Remove parent filter');
   removeParent.type = 'button';
   navigation.append(parentLabel, removeParent);
+  const actionFilter = element('p');
+  const actionLabel = element('span');
+  const removeAction = element('button', 'Remove action filter');
+  removeAction.type = 'button';
+  actionFilter.append(actionLabel, removeAction);
   const scroll = element('div', undefined, 'plaina-dashboard-table');
   scroll.tabIndex = 0;
   scroll.setAttribute('role', 'region');
@@ -223,7 +237,7 @@ export function mountDashboard({ container, state, now = Date.now }) {
   table.append(caption, head, body);
   scroll.append(table);
   const empty = element('p');
-  root.append(summary, controls, navigation, result, scroll, empty);
+  root.append(summary, controls, navigation, actionFilter, result, scroll, empty);
   const rows = new Map();
   const events = new document.defaultView.AbortController();
 
@@ -260,6 +274,7 @@ export function mountDashboard({ container, state, now = Date.now }) {
     const focused = document.activeElement;
     let shown = 0;
     let hasChildren = false;
+    let hasAction = false;
     let cursor = body.firstChild;
     const ordered = order.value === 'supplied' ? executions : [...executions].sort((a, b) => {
       // Unknown starts stay last; stable sorting preserves supplied ties in both directions.
@@ -290,20 +305,23 @@ export function mountDashboard({ container, state, now = Date.now }) {
         details.append(element('summary', 'Execution details'), fields);
         const children = element('button', 'Show direct children');
         children.type = 'button';
-        identity.append(label, id, details, children);
+        const follow = element('button', 'Same action');
+        follow.type = 'button';
+        identity.append(label, id, details, children, follow);
         const status = element('td');
         const localReceipt = element('td');
         const dispatch = element('td');
         const elapsed = element('td');
         const usage = element('td');
         node.append(identity, status, localReceipt, dispatch, elapsed, usage);
-        row = { node, label, id, values, status, localReceipt, dispatch, elapsed, usage, children };
+        row = { node, label, id, values, status, localReceipt, dispatch, elapsed, usage, children, follow };
         rows.set(execution.id, row);
       }
       row.label.textContent = execution.label;
       row.id.textContent = execution.label === execution.id ? '' : execution.id;
       execution.details.forEach(([, value], index) => { row.values[index].textContent = value; });
       row.children.hidden = !execution.ref;
+      row.follow.hidden = !execution.action;
       row.status.textContent = execution.status;
       row.localReceipt.textContent = execution.localReceipt;
       row.dispatch.textContent = execution.dispatch;
@@ -312,8 +330,10 @@ export function mountDashboard({ container, state, now = Date.now }) {
         ? execution.usage.map(([key, value]) => `${key}: ${value === null ? 'Unknown' : value}`).join('; ')
         : 'Unknown';
       const matchesParent = !selectedParent || sameRef(execution.parentRef, selectedParent);
+      const matchesAction = !selectedAction || sameAction(execution.action, selectedAction.target);
       if (matchesParent) hasChildren = true;
-      row.node.hidden = !matchesParent || (filter.value !== 'all' && filter.value !== execution.group)
+      if (matchesAction) hasAction = true;
+      row.node.hidden = !matchesParent || !matchesAction || (filter.value !== 'all' && filter.value !== execution.group)
         || (exact.value !== '' && exact.value !== `status:${execution.exactStatus}`)
         || (dispatch.value !== '' && dispatch.value !== `dispatch:${execution.exactDispatch}`)
         || !execution.searchValues.some(value => value.includes(query));
@@ -333,10 +353,16 @@ export function mountDashboard({ container, state, now = Date.now }) {
     if (result.textContent !== message) result.textContent = message;
     empty.hidden = shown > 0;
     empty.textContent = selectedParent && !hasChildren ? 'No direct children in this supplied page.'
+      : selectedAction && !hasAction ? 'No executions of this action in this supplied page.'
       : executions.length ? 'No executions match the filters.' : 'No executions yet.';
     navigation.hidden = !selectedParent;
     parentLabel.textContent = selectedParent
       ? 'Direct children of ' + selectedParent.object + ' in workspace ' + selectedParent.workspace + ' ' : '';
+    actionFilter.hidden = !selectedAction;
+    if (selectedAction) {
+      const { node, port } = selectedAction.target;
+      actionLabel.textContent = 'Same action: ' + port + ' on ' + node.object + ' in workspace ' + node.workspace + ' ';
+    }
     // Moving a retained row can blur its summary in browsers using insertBefore.
     if (body.contains(focused) && !focused.closest('[hidden]') && document.activeElement !== focused) {
       focused.focus({ preventScroll: true });
@@ -356,6 +382,7 @@ export function mountDashboard({ container, state, now = Date.now }) {
     exact.value = '';
     dispatch.value = '';
     selectedParent = null;
+    selectedAction = null;
     render();
     search.focus();
   }, { signal: events.signal });
@@ -363,12 +390,26 @@ export function mountDashboard({ container, state, now = Date.now }) {
     const button = event.target.closest('button');
     if (!button) return;
     const id = button.closest('tr').dataset.executionId;
-    const ref = executions.find(execution => execution.id === id)?.ref;
-    if (!ref) return;
-    selectedParent = ref;
+    const execution = executions.find(execution => execution.id === id);
+    const row = rows.get(id);
+    if (button === row?.follow && execution?.action) {
+      selectedAction = { target: execution.action, origin: id };
+    } else if (button === row?.children && execution?.ref) {
+      selectedParent = execution.ref;
+    } else return;
     render();
     scroll.scrollTop = 0;
-    removeParent.focus();
+    (button === row.follow ? removeAction : removeParent).focus();
+  }, { signal: events.signal });
+  removeAction.addEventListener('click', () => {
+    if (!selectedAction) return;
+    const { origin, target } = selectedAction;
+    selectedAction = null;
+    render();
+    const row = rows.get(origin);
+    if (row && !row.node.hidden && sameAction(executions.find(item => item.id === origin)?.action, target)) {
+      row.follow.focus();
+    } else search.focus();
   }, { signal: events.signal });
   removeParent.addEventListener('click', () => {
     if (!selectedParent) return;
