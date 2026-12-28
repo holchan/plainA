@@ -1,10 +1,11 @@
-"""Bounded RFC 6901 string conversion and document-aware Select paths."""
+"""Bounded RFC 6901 conversion, document-aware Select paths and checklists."""
 
 from plaina.api import ApiError, detached
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
 __all__ = ["encode_pointer", "decode_pointer", "pointer_definition",
-           "execute_encode", "execute_decode", "path_definition", "execute_path"]
+           "execute_encode", "execute_decode", "path_definition", "execute_path",
+           "checklist_definition", "execute_checklist"]
 
 _LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 _JSON = {"type": "object", "required": ["kind", "value"],
@@ -77,6 +78,11 @@ def path_definition(code):
     return _definition(code, "execute_path", {"document": _JSON, "pointer": _TEXT}, _PATH)
 
 
+def checklist_definition(code):
+    """Declare a pure presence check whose records connect to Projection.input."""
+    return _definition(code, "execute_checklist", {"document": _JSON, "pointers": _JSON}, _JSON)
+
+
 def _definition(code, entrypoint, inputs, output_type):
     code = detached(code)
     code["entrypoint"] = entrypoint
@@ -124,23 +130,46 @@ def execute_decode(context, inputs):
     return {"value": {"kind": "json", "value": decode_pointer(_input(inputs, "text"))}}
 
 
-def execute_path(context, inputs):
-    """Verify every segment against the supplied document, without reading a URI."""
-    operands = _operands(inputs, {"document": "json", "pointer": "text"})
-    current = operands["document"]
+def _resolve(document, pointer):
+    """Return a typed path or None for a well-formed but unresolved pointer."""
+    current = document
     path = []
-    for token in decode_pointer(operands["pointer"]):
+    for token in decode_pointer(pointer):
         if type(current) is dict and token in current:
             segment = token
         elif type(current) is list:
             if (len(token) > len(str(len(current))) or not token.isascii() or not token.isdecimal()
                     or (len(token) > 1 and token.startswith("0"))):
-                _refuse("invalid_selection")
+                return None
             segment = int(token)
             if segment >= len(current):
-                _refuse("invalid_selection")
+                return None
         else:
-            _refuse("invalid_selection")
+            return None
         path.append(segment)
         current = current[segment]
+    return path
+
+
+def execute_path(context, inputs):
+    """Verify every segment against the supplied document, without reading a URI."""
+    operands = _operands(inputs, {"document": "json", "pointer": "text"})
+    path = _resolve(operands["document"], operands["pointer"])
+    if path is None:
+        _refuse("invalid_selection")
     return {"value": _copy({"kind": "json", "value": path})}
+
+
+def execute_checklist(context, inputs):
+    """Report each requested address in order, including roots and repetitions."""
+    operands = _operands(inputs, {"document": "json", "pointers": "json"})
+    pointers = operands["pointers"]
+    if type(pointers) is not list:
+        _refuse()
+    if len(pointers) > 128:
+        _refuse("size_limit")
+    records = []
+    for pointer in pointers:
+        path = _resolve(operands["document"], pointer)
+        records.append({"pointer": pointer, "present": path is not None, "path": path})
+    return {"value": _copy({"kind": "json", "value": records})}
