@@ -1,26 +1,21 @@
 """Follow retained contributors through the loopback host and reopen the evidence."""
 
-from hashlib import sha256
-from pathlib import Path
+from contextlib import closing
+import sqlite3
+from unittest.mock import call, patch
+
+import pytest
 
 from plaina import capture_ancestry, node_library
 from test_capture_catalog import expected_capture, measured
-from test_capture_derivation import capture_source, evaluate, place, put, requests
+from test_capture_derivation import capture_source, evaluate, place, publish, requests
 from test_host import api, command, inspect, play, serving
 from test_runtime import add, binding
 
 
-def publish(server, root, module, declare):
-    path = Path(module.__file__)
-    file = command(server, "file.reference", {"owner": root, "path": str(path)})["refs"]["file"]
-    capture = command(server, "source.capture", {"file": file})["refs"]["capture"]
-    digest = sha256(path.read_bytes()).hexdigest()
-    code = {"source": capture, "sha256": digest, "artifact_sha256": api(server)["artifact_sha256"] or digest}
-    return put(server, declare(code))
-
-
 def trace_node(server, root):
-    definition = publish(server, root, capture_ancestry, capture_ancestry.capture_ancestry_definition)
+    definition = publish(server, root, capture_ancestry, "execute_capture_ancestry",
+                         capture_ancestry.capture_ancestry_definition)
     body = inspect(server, definition["ref"])["body"]
     assert body["execution"] == {"behavior": "read", "effects": ["local_read"]}
     return definition
@@ -66,7 +61,8 @@ def test_reopen_multihop_request_contributors(tmp_path, monkeypatch, requests):
             expected_capture(store, manifest, original, file=file, selection=selection),
         ]
         trace = trace_node(server, root)
-        select = publish(server, root, node_library, lambda code: node_library.node_definition(code, "select"))
+        select = publish(server, root, node_library, "execute_select",
+                         lambda code: node_library.node_definition(code, "select"))
         nodes = place(server, root, [
             add("trace", trace, settings({**final, "object": "missing"})),
             add("pick", select, {"path": {"kind": "json", "value": ["vertices", 4, "ref"]}}),
@@ -123,23 +119,53 @@ def test_reopen_multihop_request_contributors(tmp_path, monkeypatch, requests):
         assert server.runtime.sources.query_captures()["total"] == count + 1
 
 
-def test_inclusive_bounds_and_no_partial_report(tmp_path):
-    with serving(tmp_path) as server:
-        root = command(server, "composition.create", {"name": "Limits"})["refs"]["composition"]
-        store = server.runtime.sources
-        leaves = [store.retain(b"same") for _ in range(127)]
-        wide = store.retain(b"wide", derived_from=leaves)
-        node = place(server, root, [add("trace", trace_node(server, root), settings(wide))])["trace"]
-        assert [item["ref"] for item in evaluate(server, node)["value"]["value"]["vertices"]] == [wide, *leaves]
-        choose(server, root, store.retain(b"overflow", derived_from=[wide]))
-        refused(server, node, 413, "size_limit")
-        shared = store.retain(b"shared", derived_from=leaves[:1] * 256)
-        dense = store.retain(b"dense", derived_from=[shared] * 255 + leaves[:1])
-        choose(server, root, dense)
+def assert_ordered_report(server, node, vertices, edges):
+    with patch.object(server.runtime, "inspect", wraps=server.runtime.inspect) as inspected:
         report = evaluate(server, node)["value"]["value"]
-        assert len(report["vertices"]) == 3 and len(report["edges"]) == 512
-        choose(server, root, store.retain(b"overflow", derived_from=[dense]))
+    assert inspected.call_args_list == [call(ref) for ref in vertices]
+    assert report["root"] == vertices[0]
+    assert report["vertex_count"] == len(vertices)
+    assert [item["ref"] for item in report["vertices"]] == vertices
+    assert report["edge_count"] == len(edges)
+    assert report["edges"] == edges
+
+
+def test_vertex_limit_and_no_partial_report(tmp_path):
+    """Keep the WAL open without a transaction to isolate Windows last-close churn."""
+    with serving(tmp_path) as server:
+        root = command(server, "composition.create", {"name": "Vertices"})["refs"]["composition"]
+        store = server.runtime.sources
+        uri = store.database.as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, autocommit=True)) as peer:
+            assert peer.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+            assert not peer.in_transaction
+            leaves = [store.retain(b"same") for _ in range(127)]
+            wide = store.retain(b"wide", derived_from=leaves)
+            overflow = store.retain(b"overflow", derived_from=[wide])
+            node = place(server, root, [add("trace", trace_node(server, root), settings(overflow))])["trace"]
+            refused(server, node, 413, "size_limit")
+            choose(server, root, wide)
+            assert_ordered_report(server, node, [wide, *leaves], [
+                {"consumer": wide, "contributor": leaf, "index": index}
+                for index, leaf in enumerate(leaves)])
+
+
+def test_edge_limit_and_no_partial_report(tmp_path):
+    with serving(tmp_path) as server:
+        root = command(server, "composition.create", {"name": "Edges"})["refs"]["composition"]
+        store = server.runtime.sources
+        leaf = store.retain(b"same")
+        shared = store.retain(b"shared", derived_from=[leaf] * 256)
+        inputs = [shared] * 255 + [leaf]
+        dense = store.retain(b"dense", derived_from=inputs)
+        overflow = store.retain(b"overflow", derived_from=[dense])
+        node = place(server, root, [add("trace", trace_node(server, root), settings(overflow))])["trace"]
         refused(server, node, 413, "size_limit")
+        choose(server, root, dense)
+        edges = [{"consumer": dense, "contributor": ref, "index": index} for index, ref in enumerate(inputs)]
+        edges.extend({"consumer": shared, "contributor": leaf, "index": index} for index in range(256))
+        assert len(edges) == 512
+        assert_ordered_report(server, node, [dense, shared, leaf], edges)
 
 
 def test_refuse_corrupt_contributors_and_selection(tmp_path, monkeypatch):
@@ -164,7 +190,101 @@ def test_refuse_corrupt_contributors_and_selection(tmp_path, monkeypatch):
             ({"derived_from": [{**leaf, "object": "missing"}]}, 404, "capture_missing"),
             ({"derived_from": [{**leaf, "workspace": "foreign"}]}, 404, "missing_reference"),
             ({"derived_from": [{"object": "incomplete"}]}, 400, "integrity_error"),
+            ({"file": joined}, 400, "integrity_error"),
             ({"selection": {"start": 4, "end": 2}}, 400, "integrity_error"),
             ({"sha256": "0" * 64}, 400, "integrity_error"),
         ):
             refused(server, node, status, code)
+
+
+def create_file(server, root, name):
+    return command(server, "file.create", {
+        "owner": root, "relative_path": name, "content": "same", "encoding": "utf-8",
+        "immutable": True})["refs"]
+
+
+def test_validate_parent_links_only_between_contributors(tmp_path, monkeypatch):
+    with serving(tmp_path) as server:
+        root = command(server, "composition.create", {"name": "History"})["refs"]["composition"]
+        first = create_file(server, root, "first.txt")
+        second = create_file(server, root, "second.txt")
+        store = server.runtime.sources
+        prior = first["capture"]
+        other = second["capture"]
+        detached = store.retain(b"same")
+        revision = store.retain(b"revision", file=first["file"], parent=prior, derived_from=[prior])
+        final = store.retain(b"request", derived_from=[revision, other, detached])
+        node = place(server, root, [add("trace", trace_node(server, root), settings(final))])["trace"]
+        report = evaluate(server, node)["value"]["value"]
+        assert [vertex["ref"] for vertex in report["vertices"]] == [final, revision, other, detached, prior]
+        assert report["vertices"][1]["body"]["parent"] == prior
+        assert report["edge_count"] == 4
+        assert report["edges"][-1] == {"consumer": revision, "contributor": prior, "index": 0}
+
+        original = server.runtime.inspect
+
+        def corrupt_history(ref):
+            snapshot = original(ref)
+            if ref == child:
+                snapshot["body"]["parent"] = parent
+            return snapshot
+
+        monkeypatch.setattr(server.runtime, "inspect", corrupt_history)
+        for child, parent in ((revision, other), (revision, detached), (prior, revision)):
+            refused(server, node, 400, "integrity_error")
+            execution = play(server, node, "invalid-history-" + parent["object"])["refs"]["execution"]
+            terminal = inspect(server, execution)["body"]
+            assert terminal["status"] == "failed" and terminal["outputs"] is None
+            assert terminal["error"]["code"] == "integrity_error"
+
+
+def test_matching_siblings_do_not_expand_history(tmp_path, monkeypatch):
+    with serving(tmp_path) as server:
+        root = command(server, "composition.create", {"name": "Siblings"})["refs"]["composition"]
+        refs = create_file(server, root, "original.txt")
+        store = server.runtime.sources
+        children = [store.retain(data, file=refs["file"], parent=refs["capture"])
+                    for data in (b"first", b"second")]
+        request = store.retain(b"both", derived_from=children)
+        node = place(server, root, [add("trace", trace_node(server, root), settings(request))])["trace"]
+        with measured(store, monkeypatch, []) as counts:
+            report = evaluate(server, node)["value"]["value"]
+            assert counts["begin"] == 3
+        assert [vertex["ref"] for vertex in report["vertices"]] == [request, *children]
+        assert [edge["contributor"] for edge in report["edges"]] == children
+        assert all(child["body"]["parent"] == refs["capture"] for child in report["vertices"][1:])
+
+
+@pytest.mark.parametrize("conflict", ["different_file", "no_file", "file_as_parent"])
+def test_reject_contradictory_parent_only_claims(tmp_path, monkeypatch, conflict):
+    with serving(tmp_path) as server:
+        root = command(server, "composition.create", {"name": "Parent claims"})["refs"]["composition"]
+        first = create_file(server, root, "first.txt")
+        store = server.runtime.sources
+        parent = first["capture"]
+        child = store.retain(b"child", file=first["file"], parent=parent)
+        invalid = {**child, "object": "capture-conflict"}
+        file_id = None
+        if conflict == "different_file":
+            file_id = create_file(server, root, "second.txt")["file"]["object"]
+        parent_id = parent["object"]
+        with closing(sqlite3.connect(store.database)) as database, database:
+            database.execute("PRAGMA foreign_keys=ON")
+            insert = """INSERT INTO source_captures (id, file_id, digest, parent, derivation)
+                        SELECT ?, ?, digest, ?, '[]' FROM source_captures WHERE id=?"""
+            if conflict == "file_as_parent":
+                file_id = parent_id = first["file"]["object"]
+                database.execute(insert, (parent_id, file_id, None, parent["object"]))
+            database.execute(insert, (invalid["object"], file_id, parent_id, parent["object"]))
+            assert not database.execute("PRAGMA foreign_key_check").fetchall()
+        request = invalid if conflict == "file_as_parent" else store.retain(b"both", derived_from=[invalid, child])
+        node = place(server, root, [add("trace", trace_node(server, root), settings(request))])["trace"]
+        with measured(store, monkeypatch, []) as counts:
+            refused(server, node, 400, "integrity_error")
+            assert counts["begin"] == (1 if conflict == "file_as_parent" else 3)
+        execution = play(server, node, "invalid-parent")["refs"]["execution"]
+        terminal = inspect(server, execution)["body"]
+        assert terminal["status"] == "failed" and terminal["outputs"] is None
+        assert terminal["error"]["code"] == "integrity_error"
+    with serving(tmp_path) as server:
+        assert inspect(server, execution)["body"] == terminal

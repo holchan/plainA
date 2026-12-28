@@ -24,11 +24,15 @@ def capture_ancestry_definition(code):
     return body
 
 
+def _key(ref):
+    return ref["workspace"], ref["object"]
+
+
 def _identity(ref, workspace):
     validate_record("Ref", ref, "integrity_error")
     if ref["workspace"] != workspace:
         raise ApiError("missing_reference", "Capture ancestry requires local references")
-    return ref["workspace"], ref["object"]
+    return _key(ref)
 
 
 def _vertex(runtime, ref):
@@ -62,10 +66,31 @@ def _vertex(runtime, ref):
     return {"ref": ref, "revision": snapshot["revision"], "body": body}
 
 
+def _check_relationships(vertices, discovered):
+    expected_files = {_key(vertex["ref"]): vertex["body"]["file"] for vertex in vertices}
+    files = {_key(file) for file in expected_files.values() if file is not None}
+    dependencies = TopologicalSorter()
+    for vertex in vertices:
+        key, body = _key(vertex["ref"]), vertex["body"]
+        dependencies.add(key, *map(_key, body["derived_from"]))
+        if body["parent"] is None:
+            continue
+        parent = _key(body["parent"])
+        if expected_files.setdefault(parent, body["file"]) != body["file"]:
+            raise ApiError("integrity_error", "Capture parent belongs to another File")
+        if parent in discovered:
+            dependencies.add(key, parent)
+    if not files.isdisjoint(expected_files):
+        raise ApiError("integrity_error", "A capture cannot serve as a File")
+    try:
+        dependencies.prepare()
+    except CycleError:
+        raise ApiError("integrity_error", "Capture relationships form a cycle") from None
+
+
 def _trace(runtime, root, workspace):
     pending = deque([root])
     discovered = {_identity(root, workspace)}
-    dependencies = TopologicalSorter()
     vertices, edges = [], []
     remaining = MAX_BYTES
     while pending:
@@ -79,7 +104,6 @@ def _trace(runtime, root, workspace):
         vertices.append(vertex)
         for index, contributor in enumerate(contributors):
             key = _identity(contributor, workspace)
-            dependencies.add(consumer["object"], contributor["object"])
             edge = {"consumer": consumer, "contributor": contributor, "index": index}
             remaining -= len(encode(edge))
             if remaining < 0:
@@ -90,10 +114,7 @@ def _trace(runtime, root, workspace):
                     raise ApiError("size_limit", "Capture ancestry exceeds the vertex limit")
                 discovered.add(key)
                 pending.append(contributor)
-    try:
-        dependencies.prepare()
-    except CycleError:
-        raise ApiError("integrity_error", "Capture contributors form a cycle") from None
+    _check_relationships(vertices, discovered)
     return {"root": root, "vertices": vertices, "edges": edges,
             "vertex_count": len(vertices), "edge_count": len(edges)}
 
