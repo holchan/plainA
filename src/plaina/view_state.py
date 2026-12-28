@@ -56,16 +56,25 @@ _REQUEST = {**_JSON, "properties": {
 
 def view_state_definition(code):
     """Declare an ordinary read leaf backed by a caller-retained module capture."""
+    return _read_definition(code, "execute_load", ["value"])
+
+
+def workflow_tabs_definition(code):
+    """Declare an opt-in reader for views keyed by root composition IDs."""
+    return _read_definition(code, "execute_workflow_tabs", ["tabs", "revision", "observed"])
+
+
+def _read_definition(code, entrypoint, outputs):
     code = detached(code)
-    code["entrypoint"] = "execute_load"
+    code["entrypoint"] = entrypoint
     return detached({
         "ports": [
             {"id": "run", "direction": "in", "mode": "action", "cardinality": "one",
              "type": {"type": "null"}},
             {"id": "request", "direction": "in", "mode": "value", "cardinality": "one",
-             "type": _REQUEST},
-            {"id": "value", "direction": "out", "mode": "value", "cardinality": "one",
-             "type": _JSON}],
+             "type": _REQUEST}] + [
+            {"id": name, "direction": "out", "mode": "value", "cardinality": "one",
+             "type": _JSON} for name in outputs],
         "defaults": {},
         "state": {"schema": {"type": "object", "additionalProperties": False},
                   "initial": {}},
@@ -116,20 +125,64 @@ def _native_path(path):
     return os.path.normpath(os.path.abspath(path))
 
 
-def execute_load(context, inputs):
-    """Observe the selected saved presentation without adopting or saving it."""
-    path = _request(inputs, {"path"})["path"]
+def _load_snapshot(path):
     try:
-        snapshot = ViewStateStore(path).load()
+        return ViewStateStore(path).load()
     except ViewStateError as error:
         code = "invalid_version" if error.code == "incompatible" else "invalid_state"
         raise ApiError(code, "Saved presentation rejected") from None
     except OSError:
         raise ApiError("conflict", "Saved presentation unavailable") from None
+
+
+def execute_load(context, inputs):
+    """Observe the selected saved presentation without adopting or saving it."""
+    path = _request(inputs, {"path"})["path"]
+    snapshot = _load_snapshot(path)
     result = _adapter_json({"kind": "json", "value": {
         "path": path, "revision": snapshot.revision, "state": snapshot.state}})
     validate_record("Observation", {"value": result, "sources": []}, "invalid_result")
     return {"value": result}
+
+
+def execute_workflow_tabs(context, inputs):
+    """Resolve a pinned presentation in saved order without running its workflows."""
+    request = _request(inputs, {"path", "workspace", "expected_revision"})
+    expected = request["expected_revision"]
+    runtime = context.runtime
+    if not _revision(expected) or request["workspace"] != runtime.workspace.id:
+        raise ApiError("invalid_selection", "Select the open workspace and a saved view revision")
+    snapshot = _load_snapshot(request["path"])
+    if snapshot.revision != expected:
+        raise ApiError("conflict", "Saved view revision unavailable; reload the presentation")
+    active = snapshot.state["active_tab"]
+    if snapshot.state["tabs"] and active is None:
+        raise ApiError("invalid_state", "Select an active workflow in the saved view")
+
+    tabs, observed = [], []
+    title_bytes = 0
+    for identity in snapshot.state["tabs"]:
+        ref = runtime.workspace.ref(identity)
+        target = runtime.inspect(ref)
+        if "error" in target:
+            code = target["error"]["code"]
+            if code == "capture_missing":
+                code = "missing_reference"
+            raise ApiError(code, "Cannot inspect a saved workflow")
+        body = target["body"]
+        if (body.get("kind") != "instance" or body.get("implementation_kind") != "composition"
+                or body.get("owner", False) is not None or type(body.get("name")) is not str):
+            raise ApiError("invalid_selection", "Saved tabs must identify top-level compositions")
+        title_bytes += len(body["name"].encode("utf-8"))
+        if title_bytes > _ADAPTER_LIMITS.max_bytes:
+            raise ApiError("size_limit", "Workflow titles exceed the presentation budget")
+        tabs.append({"id": identity, "title": body["name"]})
+        observed.append({"ref": ref, "revision": target["revision"]})
+    return _adapter_json({
+        "tabs": {"kind": "json", "value": {"tabs": tabs, "activeId": active}},
+        "revision": {"kind": "json", "value": snapshot.revision},
+        "observed": {"kind": "json", "value": observed},
+    })
 
 
 def execute_save(context, inputs):
