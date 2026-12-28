@@ -173,6 +173,8 @@ def validate_graph(body, definitions):
         port = ports(body).get(key)
         if port is None or port["mode"] != "value":
             raise ApiError("invalid_declaration", "Unknown exposed value port")
+        if port["direction"] == "out" and sum(entry["gate"] is None for entry in entries) > 1:
+            raise ApiError("invalid_declaration", "Exposed output has multiple unconditional sources")
         for entry in entries:
             target = endpoint(entry["source"], port["direction"])
             source_type, target_type = (port["type"], target["type"]) if port["direction"] == "in" else (target["type"], port["type"])
