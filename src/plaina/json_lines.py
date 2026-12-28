@@ -1,12 +1,13 @@
 """Bounded LF framing of strict JSON values through ordinary pure leaves."""
 
-from plaina.api import ApiError, detached
+from plaina.api import ApiError, check_schema, detached, validate_record
 from plaina.serialization import (
     Limits, SerializationError, decode_json, encode_json, encode_text,
 )
 
 __all__ = ["decode_lines", "encode_lines", "json_lines_definition",
-           "execute_decode", "execute_encode"]
+           "ordered_json_lines_definition", "execute_decode", "execute_encode",
+           "execute_ordered"]
 
 _LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 _MAX_RECORDS = 1024
@@ -122,6 +123,43 @@ def json_lines_definition(code: dict, operation: str) -> dict:
         "execution": {"behavior": "pure", "effects": []},
         "implementation": {"kind": "python", "code": code},
     }
+
+
+def ordered_json_lines_definition(code: dict, *, value_schema: dict) -> dict:
+    """Encode ordered bindings of one exact tagged JSON Value type as Text."""
+    schema = detached(value_schema)
+    check_schema(schema)
+    if (type(schema) is not dict or schema.get("type") != "object"
+            or schema.get("additionalProperties") is not False
+            or set(schema.get("required", ())) != {"kind", "value"}
+            or set(schema.get("properties", {})) != {"kind", "value"}):
+        raise ApiError("invalid_declaration", "Expected a closed tagged JSON Value schema")
+    tag = schema["properties"]["kind"]
+    if type(tag) is not dict or tag.get("const") != "json":
+        raise ApiError("invalid_declaration", "Records must declare kind as constant json")
+    definition = json_lines_definition(code, "encode")
+    definition["ports"][0].update(id="records", cardinality="many", type=schema)
+    definition["implementation"]["code"]["entrypoint"] = "execute_ordered"
+    return definition
+
+
+def execute_ordered(context, inputs):
+    """Unwrap the Runtime's many Observation without changing binding order."""
+    if type(inputs) is not dict or set(inputs) != {"records"}:
+        _reject("invalid_command")
+    observation = validate_record("Observation", inputs["records"])
+    envelope = observation["value"]
+    if envelope["kind"] != "json" or type(envelope["value"]) is not list:
+        _reject("invalid_command")
+    if len(envelope["value"]) > _MAX_RECORDS:
+        _reject("size_limit")
+    records = []
+    for member in envelope["value"]:
+        validate_record("Value", member)
+        if member["kind"] != "json":
+            _reject("invalid_command")
+        records.append(member["value"])
+    return {"value": {"kind": "text", "value": encode_lines(records)}}
 
 
 def execute_decode(context, inputs):
