@@ -124,6 +124,52 @@ a store, call `recover()` explicitly (or `start()`) to retain unknown items befo
 observing them. Unknown is terminal for observation and still requires deliberate
 effect readback and reconciliation.
 
+### Review a whole selection together
+
+Use `wait_all(item_ids, timeout=None)` when review needs every selected local
+outcome. For example, after admitting two `execution.submit` commands to a
+running scheduler whose callback returns `runtime.invoke(item["payload"])`:
+
+```python
+reports = scheduler.wait_all(["A", "B"], timeout=30)
+for result in reports:
+    if result.status == "completed" and result.value is None:
+        print(result.id, "No local receipt; inspect the saved command by ID")
+        continue
+    if result.status != "completed" or result.value["disposition"] != "accepted":
+        print(result.id, result.status, result.error, result.value)
+        continue
+    execution = result.value["refs"]["execution"]
+    evidence = runtime.read({"kind": "execution_output", "port": "evidence",
+                             "execution": execution})
+    if "error" in evidence:
+        print(result.id, execution, evidence["error"])
+        continue
+    print(result.id, evidence["value"]["value"]["native"]["status"])
+```
+
+The selection rules match `wait_any`, including duplicate rejection. One
+monotonic budget covers the whole batch. A zero poll raises `TimeoutError` if
+even one selected item is unfinished; no timeout returns a partial batch or
+stops work. Once all are terminal together, the result is a tuple in caller
+order, with detached queue evidence and original callback values and errors.
+Forgetting a selected item before that check raises `KeyError`, even if
+reconciliation restores the same ID before the waiter wakes. A new wait can
+observe the restored record. A callback on this scheduler can only observe a
+batch that is already entirely terminal.
+
+Both submissions can be locally completed even if B finished first with a
+`succeeded` report and A still has a `running` native job. Waiting never starts
+the scheduler, polls a provider or advances a job. An `unknown` member is a
+terminal local observation, not permission to replay. Explicit recovery before
+start wakes blocked observers when it publishes a newly unknown item.
+An accepted command can still lack a successful execution output. Keep its
+execution reference for inspection and continue reviewing the other reports.
+Durable readback can confirm completion without restoring the callback receipt.
+Reopening does not restore local waiters. Use the original command ID and
+workspace to inspect `command_receipt`, durable attempts and saved execution
+evidence before reconciliation. Do not resubmit to recover a missing receipt.
+
 ## State and evidence
 
 Each ID moves through `accepted`, `running`, then `completed`, `failed`,
