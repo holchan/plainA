@@ -269,6 +269,34 @@ file. A check retains no new source bytes, starts no provider and authorizes
 no later submission. If the change matters, deliberately capture the current
 File and select that new identity for subsequent work.
 
+## Check several saved revisions at once
+
+Publish `capture_review_definition(code)` from the same retained module. For
+each report, select its original capture execution with a saved-output reader
+as above. Wire the readers' `value` ports to `captures` (1–16 bindings, `many`)
+and set `max_bytes` as for a single check. Rows follow binding order, not
+capture time. Exposed composition inputs can carry these wires. Unlike the
+single-capture check, a `captures` setting cannot replace a wire. Disconnecting
+the last wire makes the next run refuse with `invalid_selection` before it
+accesses a live File. Preview returns `activation_required`.
+
+On `run`, this explicit `local_read` node inspects the captures before polling.
+They must refer to **the same external File Ref**. Two registrations of the
+same path are different Files, even if their bytes match. The node polls the
+registered spelling once under one byte budget, without recapturing or running
+the providers.
+
+The `result` JSON contains `file`, `file_revision`, one `observation` and
+ordered `rows`. The poll has no single previous revision, so `appeared` means
+the file was observed, not that it was newly created. Each row pairs its
+`capture` and `selection` with the original whole-file SHA-256 (`baseline`)
+and `comparison`. For example, wire an excerpt of `alpha` first and a capture
+of `bravo` second. With `bravo` on disk, the comparisons are `changed` and
+`unchanged`. If absent, every row says `missing`; on an uncertain or oversized
+read, every row says `error` and `observation.error` gives the reason. Neither
+case advances any baseline. Reopen the saved result or replay the original
+command ID without polling; use a new ID for a fresh check.
+
 ## Verification
 
 From a checkout with its `src` directory on `PYTHONPATH`, using the configured
@@ -286,8 +314,8 @@ append that target after checkout `src` on `PYTHONPATH`. Do not install the
 project into the shared dependency cache.
 
 With only the installed target on `PYTHONPATH`, run
-`python -B -m pytest tests/test_workflow_file_freshness.py -q -p no:cacheprovider`
-for the loopback capture, check, replay and reopen workflow.
+`python -B -m pytest tests/test_workflow_file_freshness.py tests/test_manifest_revision_review.py -q -p no:cacheprovider`
+for the loopback single- and multi-capture checks, replay and reopen.
 
 The file tests use real temporary files for same-length edits, deletion and
 recreation, binary/chunked reads, size bounds and duplicate observations. Controlled

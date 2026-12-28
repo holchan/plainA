@@ -237,54 +237,125 @@ def execute(context, inputs):
     }}}
 
 
-def _inspect_source(runtime, ref, kind):
+def _inspect_snapshot(runtime, ref, kind):
     from plaina.api import DispatchRefused, validate_record
 
     snapshot = runtime.inspect(ref)
     if "error" in snapshot:
-        raise DispatchRefused(snapshot["error"]["code"], "Cannot inspect the selected source")
+        raise DispatchRefused(snapshot["error"]["code"], f"Cannot inspect the selected {kind}")
     validate_record("Snapshot", snapshot, "integrity_error")
     body = snapshot["body"]
     if snapshot["ref"] != ref or type(body) is not dict or body.get("kind") != kind:
-        raise DispatchRefused("invalid_selection", "Expected a retained capture and its external File")
+        raise DispatchRefused("invalid_selection", f"Expected a {kind} snapshot")
     return snapshot
 
 
-def execute_capture_watch(context, inputs):
-    """Compare a retained capture with its own external File, without recapturing."""
+def _capture_wire_count(context):
+    """Follow exposed inputs to the ordered bindings pinned at acceptance."""
+    execution = _inspect_snapshot(context.runtime, context.execution, "execution")["body"]
+    nodes = _inspect_snapshot(context.runtime, execution["closure"], "closure")["body"]["nodes"]
+    node = nodes[context.instance["object"]]
+    port = "captures"
+    while node["instance"]["owner"] is not None:
+        owner = nodes[node["instance"]["owner"]["object"]]
+        graph = owner["definition"]["implementation"]
+        if graph["kind"] != "composition":
+            break
+        child = next(key for key, ref in owner["instance"]["children"].items() if ref == node["ref"])
+        target = {"child": child, "port": port}
+        count = sum(binding["target"] == target for binding in graph["bindings"])
+        if count:
+            return count
+        port = next((name for name, entries in graph["exposed"].items()
+                     if any(entry["source"] == target for entry in entries)), None)
+        if port is None:
+            break
+        node = owner
+    return 0
+
+
+def _capture_baseline(runtime, tagged):
+    from plaina.api import DispatchRefused, validate_record
+
+    validate_record("Value", tagged, "invalid_selection")
+    if tagged["kind"] != "capture":
+        raise DispatchRefused("invalid_selection", "Expected a retained capture")
+    capture = tagged["value"]
+    snapshot = _inspect_snapshot(runtime, capture, "capture")
+    retained = snapshot["body"]
+    file = retained.get("file")
+    if file is None:
+        raise DispatchRefused("invalid_selection", "Capture has no backing File")
+    validate_record("Ref", file, "integrity_error")
+    validate_record("Digest", retained.get("sha256"), "integrity_error")
+    if snapshot["revision"] != retained["sha256"] or "selection" not in retained:
+        raise DispatchRefused("integrity_error", "Incomplete or inconsistent capture metadata")
+    selection = retained["selection"]
+    if selection is not None:
+        validate_record("Selection", selection, "integrity_error")
+        if selection["end"] < selection["start"]:
+            raise DispatchRefused("integrity_error", "Invalid capture selection")
+    return file, {"capture": capture, "selection": selection, "baseline": retained["sha256"]}
+
+
+def _observe_captures(context, inputs, port):
     from plaina.api import DispatchRefused, validate_record
 
     if context.execution is None:
         raise DispatchRefused("activation_required", "File observation requires an explicit occurrence")
-    if type(inputs) is not dict or set(inputs) != {"capture", "max_bytes"}:
-        raise DispatchRefused("invalid_selection", "Supply a capture and a byte limit")
-    for name, kind in (("capture", "capture"), ("max_bytes", "json")):
+    if type(inputs) is not dict or set(inputs) != {port, "max_bytes"}:
+        raise DispatchRefused("invalid_selection", "Supply retained captures and a byte limit")
+    single = port == "capture"
+    for name, kind in ((port, "capture" if single else "json"), ("max_bytes", "json")):
         validate_record("Observation", inputs[name], "invalid_selection")
         if inputs[name]["value"]["kind"] != kind:
-            raise DispatchRefused("invalid_selection", "Expected a tagged capture and JSON byte limit")
-    capture = inputs["capture"]["value"]["value"]
+            raise DispatchRefused("invalid_selection", "Expected tagged captures and a JSON byte limit")
+    value = inputs[port]["value"]
+    captures = [value] if single else value["value"]
+    if type(captures) is not list or not 1 <= len(captures) <= 16:
+        raise DispatchRefused("invalid_selection", "Connect 1 to 16 retained captures")
+    if not single and _capture_wire_count(context) != len(captures):
+        raise DispatchRefused("invalid_selection", "Connect capture wires instead of a literal setting")
     limit = inputs["max_bytes"]["value"]["value"]
-    retained = _inspect_source(context.runtime, capture, "capture")["body"]
-    file = retained["file"]
-    if file is None:
-        raise DispatchRefused("invalid_selection", "Capture has no backing File")
-    snapshot = _inspect_source(context.runtime, file, "file")
+    rows = []
+    file = None
+    for tagged in captures:
+        ref, row = _capture_baseline(context.runtime, tagged)
+        if file is not None and file != ref:
+            raise DispatchRefused("invalid_selection", "Select captures of the same registered File")
+        file = ref
+        rows.append(row)
+    snapshot = _inspect_snapshot(context.runtime, file, "file")
     metadata = snapshot["body"]
-    if metadata["owned"] is not False or not os.path.isabs(metadata["path"]):
+    path = metadata.get("path")
+    if metadata.get("owned") is not False or type(path) is not str or not os.path.isabs(path):
         raise DispatchRefused("invalid_selection", "Capture requires an external File")
-    validate_record("Digest", retained["sha256"], "integrity_error")
     try:
-        path = metadata["path"]
-        _, key = _poll_path(path)
-        baseline = FileState(key, retained["sha256"])
-        result = poll([path], [baseline], max_paths=1, max_bytes=limit, max_total_bytes=limit)
+        previous = [FileState(_poll_path(path)[1], rows[0]["baseline"])] if single else []
+        result = poll([path], previous, max_paths=1, max_bytes=limit, max_total_bytes=limit)
     except (TypeError, ValueError):
         raise DispatchRefused("invalid_selection", "Invalid File path, digest or byte limit") from None
-    return {"result": {"kind": "json", "value": {
-        "capture": capture, "file": file, "file_revision": snapshot["revision"],
-        "baseline": baseline.revision, "selection": retained["selection"],
-        "observation": {**asdict(result.observations[0]), "path": path},
-    }}}
+    return {"file": file, "file_revision": snapshot["revision"],
+            "observation": {**asdict(result.observations[0]), "path": path}}, rows
+
+
+def execute_capture_watch(context, inputs):
+    """Compare a retained capture with its own external File, without recapturing."""
+    current, rows = _observe_captures(context, inputs, "capture")
+    return {"result": {"kind": "json", "value": {**current, **rows[0]}}}
+
+
+def execute_capture_review(context, inputs):
+    """Compare each wired baseline to the same whole-File observation."""
+    current, rows = _observe_captures(context, inputs, "captures")
+    observation = current["observation"]
+    digest = observation["current_revision"]
+    for row in rows:
+        if digest is None:
+            row["comparison"] = observation["status"]
+        else:
+            row["comparison"] = "unchanged" if digest == row["baseline"] else "changed"
+    return {"result": {"kind": "json", "value": {**current, "rows": rows}}}
 
 
 def file_watch_definition(code: dict, *, include_max_total_bytes=False) -> dict:
@@ -306,6 +377,11 @@ def capture_watch_definition(code: dict) -> dict:
     return _watch_definition(code, "execute_capture_watch", ("capture", "max_bytes"))
 
 
+def capture_review_definition(code: dict) -> dict:
+    """Declare an ordered review of up to 16 captures of one external File."""
+    return _watch_definition(code, "execute_capture_review", ("captures", "max_bytes"))
+
+
 def _watch_definition(code, entrypoint, names):
     from plaina.api import detached
 
@@ -323,7 +399,8 @@ def _watch_definition(code, entrypoint, names):
         "ports": [{"id": "run", "direction": "in", "mode": "action",
                    "cardinality": "one", "type": {"type": "null"}}]
                  + [{"id": name, "direction": "in", "mode": "value",
-                     "cardinality": "one", "type": capture_type if name == "capture" else detached(json_type)}
+                     "cardinality": "many" if name == "captures" else "one",
+                     "type": capture_type if name in ("capture", "captures") else detached(json_type)}
                     for name in names]
                  + [{"id": "result", "direction": "out", "mode": "value",
                      "cardinality": "one", "type": detached(json_type)}],
