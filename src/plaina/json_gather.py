@@ -1,9 +1,10 @@
-"""Bounded ordered selection from an already supplied JSON array."""
+"""Bounded ordered selection from a supplied JSON array or object."""
 
-from plaina.api import ApiError, detached
+from plaina.api import ApiError, detached, validate_record
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
-__all__ = ["gather_values", "gather_definition", "execute_gather"]
+__all__ = ["gather_values", "gather_definition", "execute_gather",
+           "gather_keys", "key_gather_definition", "execute_key_gather"]
 
 _LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 _MESSAGE = "JSON gather request rejected"
@@ -51,8 +52,34 @@ def gather_values(values, indices):
 
 def gather_definition(code):
     """Declare a stateless pure leaf using detached retained Python Code."""
+    return _definition(code, "execute_gather", ("input", "indices"))
+
+
+def gather_keys(index, keys):
+    """Select literal object members in manifest order, including repeats and nulls."""
+    if type(index) is not dict or type(keys) is not list:
+        raise ApiError("invalid_command", _MESSAGE)
+    if len(index) > 1024 or len(keys) > 1024:
+        raise ApiError("size_limit", _MESSAGE)
+    if any(type(key) is not str for key in keys):
+        raise ApiError("invalid_command", _MESSAGE)
+    request = _copy({"index": index, "keys": keys})
+    result = []
+    for key in request["keys"]:
+        if key not in request["index"]:
+            raise ApiError("invalid_selection", _MESSAGE)
+        result.append(request["index"][key])
+    return _copy({"kind": "json", "value": result})["value"]
+
+
+def key_gather_definition(code):
+    """Declare ordered object selection on two generic tagged JSON inputs."""
+    return _definition(code, "execute_key_gather", ("index", "keys"))
+
+
+def _definition(code, entrypoint, operands):
     code = detached(code)
-    code["entrypoint"] = "execute_gather"
+    code["entrypoint"] = entrypoint
     schema = {"type": "object", "required": ["kind", "value"],
               "additionalProperties": False,
               "properties": {"kind": {"const": "json"}, "value": {}}}
@@ -60,7 +87,7 @@ def gather_definition(code):
         "ports": [
             {"id": name, "direction": "in", "type": schema,
              "cardinality": "one", "mode": "value"}
-            for name in ("input", "indices")
+            for name in operands
         ] + [
             {"id": "run", "direction": "in", "type": {"type": "null"},
              "cardinality": "one", "mode": "action"},
@@ -88,3 +115,19 @@ def execute_gather(context, inputs):
             raise ApiError("invalid_command", _MESSAGE)
         values[name] = value["value"]
     return {"value": {"kind": "json", "value": gather_values(values["input"], values["indices"])}}
+
+
+def execute_key_gather(context, inputs):
+    """Validate complete Observations before resolving the manifest."""
+    inputs = _copy(inputs)
+    if type(inputs) is not dict or set(inputs) != {"index", "keys"}:
+        raise ApiError("invalid_command", _MESSAGE)
+    for observation in inputs.values():
+        try:
+            validate_record("Observation", observation)
+        except ApiError as error:
+            raise ApiError(error.error["code"], _MESSAGE) from None
+        if observation["value"]["kind"] != "json":
+            raise ApiError("invalid_command", _MESSAGE)
+    result = gather_keys(inputs["index"]["value"]["value"], inputs["keys"]["value"]["value"])
+    return {"value": {"kind": "json", "value": result}}
