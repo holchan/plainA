@@ -1,4 +1,4 @@
-# Gather array members in a chosen order
+# Gather JSON members by position or key
 
 Use `plaina.json_gather.gather_values(values, indices)` to prepare selected report
 rows or batch items. Positions are zero based. Their supplied order and deliberate
@@ -109,6 +109,58 @@ outputs. Correct index Text to `[2,1]` and submit a fresh command ID to retain
 after reopen. Missing required inputs or wrong tags are rejected before admission
 and create no occurrence. Correct those inputs before submitting again.
 
+## Order a report by captured IDs
+
+Use `gather_keys(index, keys)` when discovery order may change. Index the complete
+records by ID, then select in the order of an independently editable manifest:
+
+```python
+from plaina.json_gather import gather_keys
+from plaina.json_index import index_records
+from plaina.json_projection import project_values
+
+records = [{"id": "z", "n": 2}, {"id": "a", "n": 3}]
+keys = ["a", "z", "a"]
+batch = gather_keys(index_records(records, ["id"]), keys)
+assert project_values(batch, ["n"]) == [3, 2, 3]
+```
+
+`index` must be a built-in object (dict) with at most 1024 members. `keys` must
+be a built-in list of at most 1024 built-in strings. Keys are literal: `"0"`,
+`"a.b"` and `"a/b"` are names, not positions or paths. No case folding or Unicode
+normalization occurs. A present null is selected; repeats are independent copies.
+The same byte, depth and value limits apply to the entire `{"index": index,
+"keys": keys}` request, including ignored data, and separately to the tagged
+result. The leaf also checks the complete input Observations, including sources.
+
+Publish `key_gather_definition(code)` from the same captured module as positional
+Gather. It has the same pure, stateless contract and `run` action, with generic
+tagged JSON inputs `index` and `keys` and output `value`. Wire two captured text
+readers through separate Decode JSON placements:
+
+```text
+records -> Decode JSON -> Index (path ["id"]) -> Gather.index
+IDs     -> Decode JSON -----------------------> Gather.keys
+Gather.value -> Project (path ["n"]) -> Object (key "values") -> Merge.items[0]
+                      Object (key "message", input "ordered") -> Merge.items[1]
+Merge.value -> immediate report.in.manifest
+```
+
+Preview Merge with `/api/evaluate`: reversing the records and selecting a new
+records capture still gives `{"message":"ordered","values":[3,2,3]}`. Gather
+never searches files or starts jobs. Only an explicit report run with the
+[example provider](external-workflow.md) bound and `approved: true` sends the
+request. The deterministic fixture reports total `8`. Reopen and read the
+execution's `evidence` port via `/api/read` to recover the original ordered
+request and its capture and definition revisions, even after later edits.
+
+An absent ID anywhere rejects the whole batch with `invalid_selection`. Preview
+creates no execution; submitting the downstream report fails before dispatch.
+An explicit Gather run retains the failure with no output. Capture corrected IDs,
+point the IDs reader at that capture and submit a fresh command. Replaying an
+identical command only recovers its original receipt. If an external effect is
+unknown, reconcile it before sending again; a new capture does not settle it.
+
 ## Focused installed-candidate check
 
 From the repository root, copy `src`, `pyproject.toml`, `README.md` and
@@ -119,11 +171,11 @@ configured dependency interpreter, and install only into an isolated target:
 & $python -I -m pip wheel --no-index --no-deps --no-build-isolation --wheel-dir $wheels $source
 & $python -I -m pip install --no-index --no-deps --no-compile --target $target $wheel
 $env:PYTHONPATH = $target
-& $python -m pytest tests/test_json_gather.py -q
+& $python -B -m pytest tests/test_json_gather.py tests/test_workflow_key_gather.py -q -p no:cacheprovider
 ```
 
 Here `$python` is the configured CPython 3.13+ interpreter; all other variables
-refer to owned scratch paths (on Windows, under `C:/tmp/` or the assigned checkout).
+refer to owned scratch paths in the assigned temporary directory.
 Never install into the shared dependency cache. The focused tests verify the real
 artifact hash and matching installed module bytes before exercising the literal
 limits, graph, retention, reopen, replay and failure recovery described above.
