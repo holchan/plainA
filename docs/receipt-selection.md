@@ -129,3 +129,50 @@ To preserve the lookup, explicitly run `selector.run` as described above.
 After editing the selector or reopening, inspect that lookup execution for
 its request and definition revision. Use `/api/read` with `kind: "execution_output"`,
 that execution Ref and `port: "pair"` to recover the earlier choice.
+
+## Recover an external File when registration lost its reply
+
+If [File registration](files.md) saved no output, reopen the workspace and
+use the **original registration execution Ref**. If you only have the submit
+command ID, read its receipt and take `refs.execution`. Do not submit again
+or choose a File by path: another node may have registered the same manifest.
+
+Publish and place a local reader and an explicit Capture as described above:
+
+```python
+from plaina.receipt_selection import registration_readback_definition
+from plaina.capture_nodes import capture_definition
+
+recover_body = registration_readback_definition(selector_code)
+capture_body = capture_definition(capture_code, "capture")
+```
+
+Set `recover.execution` to the tagged Ref, with no path or owner override:
+
+```json
+{"kind":"json","value":{"workspace":"workspace-example","object":"execution-example"}}
+```
+
+Preview `recover.value` via `POST /api/evaluate` with `frame: null`. The
+reader verifies the original `run` target and pinned File reference definition
+in the execution closure. It uses the exact captured Text path and that
+instance, not current settings. Read the three observations separately:
+
+- `status: "interrupted"` and `dispatch: "unknown"` describe the original
+  execution. Its outputs remain null.
+- `inner_disposition` describes `reference:execution-example`. Inspect
+  `recover.decision` for the full command decision. A rejected receipt can
+  follow a committed registration; a missing receipt gives null disposition.
+- `registration: "registered"` means FileStore verified the operation,
+  external File, owner and locator. `recover.ready` is true and
+  `recover.request` carries exactly `{"kind":"json","value":{"file":Ref}}`,
+  even with a rejected receipt. This does not prove the path still exists.
+
+A missing operation gives `registration: "unknown"`, false readiness and no
+`request` output (`missing_port`). Conflicting fingerprints, changed File
+metadata or an accepted decision naming a different File fail the lookup.
+Reconcile missing or inconsistent evidence; none of these results permits replay.
+
+Connect `recover.request` to `capture.request` with `read: "current"`.
+Preview neither opens the manifest nor creates a File or capture. Only play
+Capture when you intend to read and retain the File's **current** bytes.
