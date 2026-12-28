@@ -108,6 +108,54 @@ or timed-out process does not erase or upgrade its separately retained outcome,
 completeness and truncation facts. This is local bounded protocol composition,
 not streaming or live-provider completion detection.
 
+## Publish a history from ordered wires
+
+Use `ordered_json_lines_definition` instead of Encode lines when each wire
+supplies one record rather than a single array. For example, keep both the
+accepted response and the later successful inspection of `job-1`. Use the
+published Invoke definition's `evidence` type for both saved readers and the
+encoder. Supply retained Code for each module as described above.
+
+```python
+from plaina.capture_nodes import retain_text_definition
+from plaina.definitions import ports
+from plaina.json_lines import ordered_json_lines_definition
+from plaina.saved_outputs import saved_output_definition
+
+schema = ports(invoke_body)["evidence"]["type"]
+reader = saved_output_definition(reader_code, "json", value_schema=schema)
+history = ordered_json_lines_definition(lines_code, value_schema=schema)
+writer = retain_text_definition(capture_code)
+```
+
+Place two instances of `reader`. Set each `request` to tagged JSON containing
+`{"execution": ref, "port": "evidence"}` with the respective local execution
+Ref, not the native job handle. Connect their `value` outputs as follows:
+
+```text
+Inspect evidence -> records (order 30) ┐
+Invoke evidence  -> records (order 20) ┴-> history.value -> writer.content
+```
+
+The pure `execute_ordered` leaf has a `run` action, a many `records` input and
+a Text `value` output. Supply a complete closed tagged JSON schema, including
+any local definitions. Runtime checks each wire against that exact type and
+resolves the Observation in binding order, regardless of insertion order.
+Each tagged payload becomes one compact line, including duplicates and nulls
+when allowed by the schema. No status is interpreted. Sources embedded in the
+payload stay there; Runtime carries the input and definition Sources separately
+on the Text Observation. The same `encode_lines` aggregate and record limits
+apply, plus the receiving node's own Observation limits.
+
+Set `writer.relative_path` to Text `reports/job-1.jsonl`. Preview `history.value`
+to check the two lines without creating a File or contacting the provider.
+Submit **writer.run** once to publish the immutable File. After reopening, read
+the writer execution's `capture` output, then POST `{"kind":"capture",
+"capture":ref}` to `/api/read` using that capture Ref. Replaying the same
+command ID returns the original receipt. If a wire is incompatible, a saved
+port is unavailable or the later record exceeds the limit, no partial report
+is written. Correct the wire or selector, preview again and submit a fresh ID.
+
 ## Verification
 
 The new suite compares installed module bytes with candidate source, requires a
@@ -118,5 +166,5 @@ into a separate temporary directory, then put only that target on `PYTHONPATH`.
 Run the existing consumer suites unedited alongside the new suite:
 
 ```text
-python -B -m pytest tests/test_json_lines.py tests/test_serialization.py tests/test_node_library.py tests/test_definitions.py tests/test_text.py -q -p no:cacheprovider
+python -B -m pytest tests/test_workflow_observation_journal.py tests/test_json_lines.py tests/test_serialization.py tests/test_node_library.py tests/test_definitions.py tests/test_text.py -q -p no:cacheprovider
 ```
