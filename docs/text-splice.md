@@ -22,6 +22,51 @@ CR, LF and NUL remain exact. Splice performs no normalization, trimming, substri
 search, regex, template expansion or recursive interpretation. It operates on
 literal Text, separately from global replacement and JSON array splicing.
 
+## Apply a reviewed change to a request
+
+Use `apply_change_span` instead of the clamping operation when the old passage
+must still match. The guard compares only the selected code points. It neither
+searches for another match nor checks the identity of the whole document.
+
+```python
+from plaina.text_splice import apply_change_span
+
+span = {"start": 6, "delete_count": 1, "removed": "1", "inserted": "2"}
+assert apply_change_span("Send v1 now", span) == "Send v2 now"
+assert apply_change_span("Send v1 later", span) == "Send v2 later"
+```
+
+Publish `guarded_splice_definition(code)` with the same module pins as Splice.
+Its `execute_guarded_splice` entrypoint is pure, with no effects, defaults or
+state fields. It takes one Text `input` and one generic JSON `span`, produces
+Text `value`, and has the same null `run` action as Splice.
+
+1. Run [Change Span](text-change-span.md) on `Send v1 now` and `Send v2 now`.
+   Point a [saved JSON reader](saved-outputs.md) at that execution: set `request`
+   to `{"kind":"json","value":{"execution":<execution_ref>,"port":"value"}}`.
+   Wire its `value` to `span`. Editing the original drafts cannot change this record.
+2. Wire [retained Text](capture-nodes.md) `value` to `input` and the guard's
+   `value` to `in.text` on an [external operation](external-nodes.md). With a
+   `Send v9 now` capture, preview returns `conflict` (HTTP 409). A deliberate
+   guard run retains the failed edit and its inputs with no output. Submitting
+   the connected operation while stale fails before provider invocation.
+3. Select a capture of `Send v1 now` on the Text reader. Preview shows `Send v2 now`.
+   Run the guard with a fresh ID to retain this proposal separately. Neither
+   preview nor retention sends it. Explicitly submit the connected operation in
+   a host with its capability bound. This current wire checks the inputs again
+   at submission; it does not freeze the preview. Inspect the consumed request
+   and earlier executions after reopening. Replaying the identical accepted
+   command returns its receipt without another call. No capture is rewritten.
+
+The record requires exactly the four fields shown. The same strict selector
+and Unicode limits apply; `len(removed)` must equal `delete_count` or the record
+is `invalid_command`. A range extending beyond the input or differing from
+`removed` returns `conflict`. An empty removal permits insertion at any existing
+boundary, including the end, but cannot check surrounding context. The complete
+tagged `input` and `span` together (including `removed` and `inserted`) must fit
+the 64 KiB request budget before comparison. The result uses Splice's raw and
+tagged output checks. The two operations have separate request envelopes.
+
 ## Publish and wire an ordinary leaf
 
 Capture the actual installed `plaina.text_splice` module using public
@@ -115,7 +160,7 @@ install into a shared dependency environment. From the checkout, using the
 designated Python interpreter:
 
 ```powershell
-python -B -m pytest tests/test_text_splice.py -q -p no:cacheprovider
+python -B -m pytest tests/test_text_splice.py tests/test_guarded_request_span.py -q -p no:cacheprovider
 ```
 
 The tests require installed artifact identity and compare installed module bytes
@@ -125,3 +170,5 @@ They exercise real FileStore captures, public Runtime
 publication, independent SQLite readback, wired producers and Encode Text, an idle
 filesystem sink, exact retained evidence, replay, failure/correction, close/reopen,
 and real source/artifact mismatch refusals.
+The guarded workflow uses an installed loopback host for preview and a separately
+opened workspace with an injected protocol fixture for submission, not a live provider.
