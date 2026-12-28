@@ -6,6 +6,16 @@ strings and keys with double quotes. Use `{}` to clear all inputs. Invalid JSON,
 arrays or scalars at the top level, and numbers that overflow to infinity show
 an error beside the editor. Correct the JSON before applying.
 
+When you edit Inputs, each plain integer must convert exactly to a browser
+number and serialize back to the same JSON integer (except for the zero sign
+described below). This includes numbers inside objects and arrays. For example,
+`{"job":9007199254740992}` works, but `{"job":9007199254740993}` would round.
+**Integer would change** focuses Inputs on Apply and keeps both drafts without
+proposing either edit. Correct the number and apply again, or **Reset draft**.
+Use a quoted identifier only if the receiving input accepts strings. Fraction
+and exponent notation retain the usual finite-number rules. A label-only edit
+does not try to recover the original digits of numbers supplied by the caller.
+
 Labels, string values and object keys at every depth must be Unicode scalar text.
 Paired surrogate escapes such as `"\ud83d\ude80"` decode to the astral character
 `"🚀"`. Lone high or low surrogates, including escaped values and nested keys,
@@ -157,12 +167,14 @@ From the repository root, with Node.js 22+ and Chromium installed:
 
 ```powershell
 node --test tests/browser/test_inspector.mjs
+$env:PYTHONPATH = 'src'
+python -B -m pytest tests/test_workflow_integer_draft.py -q -p no:cacheprovider
 ```
 
 The tests use actual pointer/keyboard input through CDP, a loopback server and an
 isolated headless browser profile. Missing browser or asset prerequisites fail;
-there are no skipped acceptance cases. Windows scratch profiles live under
-`C:/tmp`. Set `PLAINA_BROWSER` to a Chromium executable outside the standard
+there are no skipped acceptance cases. Profiles use the system temporary
+directory. Set `PLAINA_BROWSER` to a Chromium executable outside the standard
 Chrome/Edge locations. Set `PLAINA_INSPECTOR_ASSETS` to an explicit `plaina/web`
 directory to exercise installed assets; missing files fail without source fallback.
 
@@ -178,5 +190,10 @@ instances and mutation-free callback teardown with reattached controls. Host
 capture cancellation is observed independently of callbacks for pointer and Tab/Enter
 Apply, including retained status, invalid drafts, explicit recovery and synchronous
 echo/override/destroy callbacks on the next eligible activation. Host selection
-wiring, durable workspace writes, definition validation,
-assistive technology and IME interaction need application-level verification.
+wiring for other selections, definition validation, assistive technology and IME
+interaction need application-level verification.
+
+The pytest case uses the loopback host and the Notes graph. It checks rejection,
+correction, Reset, raw browser storage and explicit Load after fresh navigation,
+with no command requests or SQLite executions. Save here is browser-local, not
+a server-side graph write or a provider call.

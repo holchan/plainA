@@ -3,7 +3,7 @@ import { after, before, beforeEach, test } from 'node:test';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -30,8 +30,14 @@ class CDP {
     this.pending = new Map();
     socket.addEventListener('message', event => {
       const value = JSON.parse(event.data);
+      if (value.method === 'Runtime.executionContextCreated' && value.params.context.auxData.isDefault) {
+        this.pageContext = value.params.context.uniqueId;
+      }
       if (value.method === 'Runtime.exceptionThrown') browserErrors.push(value.params.exceptionDetails.text);
-      if (value.method === 'Network.requestWillBeSent') networkRequests.push(value.params.request.url);
+      if (value.method === 'Network.requestWillBeSent') {
+        const {method, url} = value.params.request;
+        networkRequests.push({method, url: new URL(url)});
+      }
       if (!value.id) return;
       const request = this.pending.get(value.id);
       if (!request) return;
@@ -59,6 +65,17 @@ class CDP {
       this.pending.set(id, { resolve, reject, timer });
       this.socket.send(JSON.stringify({ id, method, params }));
     });
+  }
+
+  async inPage(browserFunction, ...args) {
+    const response = await this.call('Runtime.callFunctionOn', {
+      uniqueContextId: this.pageContext, functionDeclaration: browserFunction.toString(),
+      arguments: args.map(value => ({value})), awaitPromise: true, returnByValue: true,
+    });
+    if (response.exceptionDetails) {
+      throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text);
+    }
+    return response.result.value;
   }
 
   async evaluate(expression) {
@@ -124,7 +141,7 @@ before(async t => {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   origin = `http://127.0.0.1:${server.address().port}`;
-  profile = await mkdtemp(join(process.platform === 'win32' ? 'C:/tmp' : tmpdir(), 'plaina-inspector-browser-'));
+  profile = await mkdtemp(join(tmpdir(), 'plaina-inspector-browser-'));
   const browserPath = await executable();
   browser = spawn(browserPath, [
     '--headless=new', '--no-first-run', '--no-default-browser-check',
@@ -262,15 +279,21 @@ beforeEach(async () => {
   })()`);
 });
 
-async function click(selector) {
-  const point = await cdp.evaluate(`(() => {
-    const element = document.querySelector(${JSON.stringify(selector)});
+async function click(selector, caption = '') {
+  const point = await cdp.inPage((selector, caption) => {
+    const element = [...document.querySelectorAll(selector)]
+      .find(item => !caption || item.textContent === caption);
     element.scrollIntoView({block: 'center'});
     const box = element.getBoundingClientRect();
-    return {x: box.x + box.width / 2, y: box.y + box.height / 2};
-  })()`);
+    const point = {x: box.x + box.width / 2, y: box.y + box.height / 2};
+    if (!box.width || !box.height || !element.contains(document.elementFromPoint(point.x, point.y))) {
+      throw new Error('Control center is not reachable: ' + (caption || element.name));
+    }
+    return point;
+  }, selector, caption);
   await cdp.call('Input.dispatchMouseEvent', {type: 'mousePressed', ...point, button: 'left', clickCount: 1});
   await cdp.call('Input.dispatchMouseEvent', {type: 'mouseReleased', ...point, button: 'left', clickCount: 1});
+  return point;
 }
 
 async function key(key, modifiers = 0) {
@@ -301,6 +324,135 @@ async function draftState() {
 }
 
 const duplicateError = 'Duplicate property names are not allowed in the same JSON object. Rename or remove repeated names, or use Reset draft.';
+
+test('plain integers must survive both Number conversion and JSON serialization', async () => {
+  await edit(labelSelector, 'Pending job');
+  for (const raw of [
+    '{"job":9007199254740993}',
+    '{"batch":[' + '0,'.repeat(4096) + '{"ids":[1,-9007199254740993]}]}',
+    '{"job":1000000000000000100}',
+    '{"job":1000000000000000128}',
+    '{"job":' + '9'.repeat(16000) + '}',
+  ]) {
+    await edit(inputsSelector, raw);
+    await click('button[type="submit"]');
+    assert.deepEqual(await draftState(), {label: 'Pending job', inputs: raw, invalid: 'true',
+      error: 'Integer would change. Correct the number or use Reset draft.', status: '', calls: 0, runs: 0});
+    assert.equal(await cdp.inPage(() => document.activeElement === window.inputs), true);
+  }
+  const corrected = String.raw`{
+    "9007199254740993":"\"-9007199254740993\u0022", "job":"9007199254740993",
+    "ids":[9007199254740992,-9007199254740994,100000000000000000000],
+    "decimal":9007199254740993.5,"exp":9007199254740993e-16
+  }`;
+  await edit(inputsSelector, corrected);
+  await key('Tab');
+  await key('Enter');
+  assert.deepEqual(await cdp.inPage(() => window.changes.map(node => node.inputs)), [{
+    '9007199254740993': '"-9007199254740993"', job: '9007199254740993', ids: [9007199254740992, -9007199254740994, 1e20],
+    decimal: 9007199254740994, exp: 0.9007199254740993,
+  }]);
+});
+
+test('caller Numbers have no draft spelling until Inputs is edited', async () => {
+  await cdp.inPage(() => window.view.setState({node: {...window.host.node, inputs: {job: 1000000000000000128}}}));
+  const displayed = await cdp.inPage(() => window.inputs.value);
+  assert.equal(displayed, '{\n  "job": 1000000000000000100\n}');
+  await edit(labelSelector, 'Label only');
+  await click('button[type="submit"]');
+  assert.deepEqual(await cdp.inPage(() => window.changes.map(node => BigInt(node.inputs.job).toString())),
+    ['1000000000000000128']);
+  await edit(inputsSelector, displayed);
+  await click('button[type="submit"]');
+  assert.match((await draftState()).error, /Integer would change/);
+  await click(resetSelector);
+  assert.deepEqual(await draftState(), {label: 'Summarize notes', inputs: displayed,
+    invalid: 'false', error: '', status: '', calls: 1, runs: 0});
+});
+
+const workspaceURL = process.env.PLAINA_INTEGER_WORKSPACE_URL;
+if (workspaceURL) test('job integer roundtrip in Properties', async t => {
+  const label = '.wb-inspector textarea[name="label"]';
+  const inputs = '.wb-inspector textarea[name="inputs"]';
+  const state = () => cdp.inPage((labelSelector, inputsSelector) => {
+    const inputs = document.querySelector(inputsSelector);
+    const error = document.querySelector('.wb-inspector .plaina-inspector-error');
+    return {label: document.querySelector(labelSelector).value, inputs: inputs.value,
+      invalid: inputs.getAttribute('aria-invalid'), focused: document.activeElement === inputs,
+      error: error.textContent, errorHeight: error.getBoundingClientRect().height,
+      status: document.querySelector('.wb-status').textContent};
+  }, label, inputs);
+  const hits = {};
+  async function press(caption) {
+    hits[caption] = await click('.wb-toolbar button, .wb-inspector button', caption);
+  }
+  async function openNotes() {
+    const previous = cdp.pageContext;
+    await cdp.call('Page.navigate', {url: workspaceURL});
+    await until(() => cdp.pageContext !== previous && cdp.inPage((url, selector) =>
+      location.href === url && document.readyState === 'complete' &&
+      document.querySelector(selector)?.value === 'Release notes' &&
+      document.querySelector('.wb-status').textContent.startsWith('Local workspace.'),
+    workspaceURL, label), 'Notes did not open');
+  }
+  async function saveAndReload(name) {
+    await press('Save');
+    assert.equal((await state()).status, 'Saved workspace.');
+    const raw = await cdp.inPage(key => localStorage.getItem(key), 'plaina.workspace.v1');
+    await writeFile(name + '.json', raw);
+    await openNotes();
+    await press('Load');
+    const loaded = await state();
+    assert.equal(loaded.status, 'Loaded workspace.');
+    assert.equal(loaded.invalid, 'false');
+    return loaded;
+  }
+  async function reject(job) {
+    const draft = '{"job":' + job + '}';
+    const before = await state();
+    const pending = before.label === 'Pending job' ? 'Discard me' : 'Pending job';
+    await edit(label, pending);
+    await edit(inputs, draft);
+    await press('Apply changes');
+    const rejected = await state();
+    assert.match(rejected.error, /Integer would change/);
+    assert.ok(rejected.errorHeight > 0);
+    assert.equal(rejected.status, before.status);
+    assert.equal(rejected.invalid, 'true');
+    assert.equal(rejected.focused, true);
+    assert.equal(rejected.label, pending);
+    assert.equal(rejected.inputs, draft);
+    t.diagnostic(JSON.stringify(rejected));
+  }
+
+  await cdp.call('Emulation.setDeviceMetricsOverride', {width: 1440, height: 1080, deviceScaleFactor: 1, mobile: false});
+  const start = networkRequests.length;
+  await openNotes();
+  const original = await state();
+  await reject('9007199254740993');
+  await writeFile('refused.png', Buffer.from((await cdp.call('Page.captureScreenshot')).data, 'base64'));
+  const unchanged = await saveAndReload('unchanged');
+  assert.equal(unchanged.label, original.label);
+  assert.equal(unchanged.inputs, original.inputs);
+
+  await reject('9007199254740993');
+  await edit(inputs, '{"job":9007199254740991}');
+  await press('Apply changes');
+  assert.match((await state()).status, /^Local changes/);
+  const accepted = await saveAndReload('accepted');
+  assert.equal(accepted.label, 'Pending job');
+  assert.equal(accepted.inputs, '{\n  "job": 9007199254740991\n}');
+  await writeFile('loaded.png', Buffer.from((await cdp.call('Page.captureScreenshot')).data, 'base64'));
+  await reject('-9007199254740993');
+  await press('Reset draft');
+  assert.deepEqual(await state(), accepted);
+  const requests = networkRequests.slice(start);
+  assert.equal(requests.filter(({url}) => url.pathname === '/api/command').length, 0);
+  assert.ok(requests.some(({url}) => url.pathname === '/inspector.js'));
+  assert.ok(requests.every(({method, url}) => method === 'GET' && url.origin === new URL(workspaceURL).origin
+    && !url.pathname.startsWith('/api/')));
+  t.diagnostic(JSON.stringify({hits, accepted, requests: requests.length}));
+});
 
 // Authored independently of the formatter and of the host object below. In
 // particular, JSON.stringify is not an oracle for either zero sign.
