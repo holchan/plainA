@@ -101,6 +101,47 @@ Ref and capture readers return the saved identity without dereferencing its
 target. A saved successful decision is data; reading it grants no fresh dispatch
 permission and establishes no provider completion.
 
+## Wire a saved Text report to a constrained input
+
+The default Text reader declares any string. It cannot connect to an operation's
+`in.text` port limited to 1–12 characters, even if the selected report fits.
+Graph admission compares declarations, not the current value. Take the exact
+input schema from the published operation definition `invoke_ref` and use the
+retained `plaina.saved_outputs` code record `code`:
+
+```python
+from plaina.saved_outputs import saved_output_definition
+
+body = runtime.inspect(invoke_ref["ref"])["body"]
+schema = next(port["type"] for port in body["ports"] if port["id"] == "in.text")
+reader = saved_output_definition(code, "text", value_schema=schema)
+```
+
+Publish and place `reader`. Set `request` to the tagged JSON selection above,
+using the producing execution Ref and its literal `value` port. Connect the
+reader's `value` to `in.text` with a `current` binding. After reopening, preview
+`value`: a saved `ALPHA BETA` returns unchanged with its original Sources.
+Only an explicit operation run with the matching capability submits the report.
+Neither a successful preview nor a local receipt proves remote completion.
+
+Selecting `REPORT TOO LONG` or a JSON string instead of Text fails with
+`invalid_result` before dispatch. The producer does not run again. Correct the
+selection and preview again; to retain a corrected reader occurrence, submit
+`run` with a fresh command ID. The failed occurrence stays failed.
+
+`value_schema` is keyword-only for Text and JSON. Supply a complete object
+schema with `additionalProperties: false`, exactly the two required properties
+`kind` and `value`, and a `kind` constant matching the reader (`text` or `json`).
+The reader copies the supported schema intact, including local `$defs` and
+`$ref`. It never infers a schema from history or converts values. Ref and
+capture readers have fixed identity schemas and reject this option.
+
+In a Text pin, each local `$ref` must name a checked subschema. For example,
+`#/$defs/report~1~0` selects the definition named `report/~`. A pointer to
+the `$defs` or `properties` map itself, or into literal data such as
+`#/$defs/sample/const`, fails with `unsupported_schema` when you declare the
+reader. A `$ref` key inside a `const` or `enum` literal remains ordinary data.
+
 ## Wire retained JSON to a typed input
 
 The default JSON reader declares any JSON payload. For a consumer with a
@@ -126,10 +167,7 @@ the saved request, handle and status, not a live status check. To inspect
 the job, reopen with the matching capability and explicitly run Inspect.
 Inspect retains its own observation without changing the original evidence.
 
-`value_schema` is keyword-only and JSON-only. It must declare a closed object
-with required `kind` (constant `json`) and `value` properties. The reader copies
-the supported schema intact, including local `$defs` and `$ref`. It never infers
-a schema from history or converts values. Selecting a saved scalar such as `7`
+Selecting a saved scalar such as `7`
 for an object input fails with `invalid_result` before dispatch. Correct the
 selector to the original execution and port, then preview again.
 
@@ -188,7 +226,7 @@ Build a wheel from a task-owned temporary source copy, then install with
 declared dependency interpreter. Set `PYTHONPATH` to that target before running:
 
 ```text
-python -B -m pytest tests/test_workflow_available_ports.py tests/test_saved_outputs.py tests/test_saved_output_schema_wire.py tests/test_node_library.py tests/test_run_history.py tests/test_runtime.py tests/test_definitions.py -q -p no:cacheprovider
+python -B -m pytest tests/test_workflow_available_ports.py tests/test_saved_outputs.py tests/test_saved_output_schema_wire.py tests/test_saved_text_schema.py tests/test_node_library.py tests/test_run_history.py tests/test_runtime.py tests/test_definitions.py -q -p no:cacheprovider
 ```
 
 The saved-output suite requires a non-null artifact identity, compares installed
