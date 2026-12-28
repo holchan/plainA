@@ -1,13 +1,14 @@
-"""Read declared input wiring and retained Python source from execution closures."""
+"""Read declared value wiring and retained Python source from execution closures."""
 
 import hashlib
 
 from plaina.api import ApiError, detached, validate_record
-from plaina.definitions import ports
+from plaina.definitions import children as declared_children, ports
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
 __all__ = ["occurrence_source_definition", "execute_occurrence_source",
-           "occurrence_wiring_definition", "execute_occurrence_wiring"]
+           "occurrence_wiring_definition", "execute_occurrence_wiring",
+           "occurrence_consumers_definition", "execute_occurrence_consumers"]
 
 _LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 
@@ -47,7 +48,7 @@ def _snapshot(runtime, ref, kind):
     return body
 
 
-def _selection(runtime, inputs, *, wiring=False):
+def _selection(runtime, inputs, *, port_kind=None):
     bounded = _copy(inputs)
     if type(bounded) is not dict or set(bounded) != {"request"}:
         raise ApiError("invalid_selection", "Expected one occurrence request")
@@ -57,11 +58,11 @@ def _selection(runtime, inputs, *, wiring=False):
         request = request_value["value"] if request_value["kind"] == "json" else None
     except (ApiError, KeyError, TypeError):
         raise ApiError("invalid_selection", "Occurrence source request must be a JSON Observation") from None
-    fields = {"execution", "node", "port"} if wiring else {"execution", "node"}
+    fields = {"execution", "node", "port"} if port_kind else {"execution", "node"}
     if type(request) is not dict or set(request) != fields:
         raise ApiError("invalid_selection", "Unexpected occurrence request fields")
-    if wiring and (type(request["port"]) is not str or not request["port"]):
-        raise ApiError("invalid_selection", "Input port must be a nonempty string")
+    if port_kind and (type(request["port"]) is not str or not request["port"]):
+        raise ApiError("invalid_selection", f"{port_kind} port must be a nonempty string")
     execution_ref, node_ref = request["execution"], request["node"]
     try:
         validate_record("Ref", execution_ref, "invalid_selection")
@@ -162,65 +163,86 @@ def _member(nodes, ref, workspace):
     return member
 
 
-def _wiring(request, closure, nodes, target):
+def _wiring(request, closure, nodes, selected_member, *, consumers):
     node = request["node"]
-    owner_ref = target["instance"]["owner"]
+    owner_ref = selected_member["instance"]["owner"]
     if owner_ref is None:
         raise ApiError("invalid_selection", "Expected a child of a composition", [node])
     owner = _member(nodes, owner_ref, node["workspace"])
     graph = owner["definition"]["implementation"]
-    if graph["kind"] != "composition":
-        raise ApiError("invalid_selection", "Input owner is not a composition", [owner_ref])
+    if graph["kind"] == "composition":
+        graph_bindings = graph["bindings"]
+    elif consumers and graph["kind"] == "repeat":
+        graph_bindings = ()
+    else:
+        kind = "Output" if consumers else "Input"
+        raise ApiError("invalid_selection", f"{kind} owner is not a composition", [owner_ref])
     children = owner["instance"]["children"]
-    declared = {child["key"]: child["definition"] for child in graph["children"]}
-    if (set(children) != set(declared) or len(declared) != len(graph["children"])
+    declarations = declared_children(owner["definition"])
+    declared = {child["key"]: child["definition"] for child in declarations}
+    if (set(children) != set(declared) or len(declared) != len(declarations)
             or len({ref["object"] for ref in children.values()}) != len(children)):
         raise ApiError("integrity_error", "Ambiguous captured composition children")
 
-    def endpoint(key, port, direction):
+    selected_role, other_role = ("source", "target") if consumers else ("target", "source")
+
+    def endpoint(key, port, role):
         ref = children[key]
         member = _member(nodes, ref, node["workspace"])
         instance = member["instance"]
         if instance["owner"] != owner_ref or instance["definition"] != declared[key]:
             raise ApiError("integrity_error", "Child differs from its captured declaration", [ref])
         declaration = ports(member["definition"]).get(port, {})
+        direction = "out" if role == "source" else "in"
         if declaration.get("direction") != direction or declaration.get("mode") != "value":
-            code = "missing_port" if direction == "in" else "integrity_error"
+            code = "missing_port" if role == selected_role else "integrity_error"
             raise ApiError(code, "Expected a declared value endpoint", [ref])
         return {"child": key, "node": ref, "definition": declared[key], "port": port}
 
-    target_key = next(key for key, ref in children.items() if ref == node)
-    selected = endpoint(target_key, request["port"], "in")
+    selected_key = next(key for key, ref in children.items() if ref == node)
+    selected = endpoint(selected_key, request["port"], selected_role)
     owner_identity = {"node": owner_ref, "definition": owner["instance"]["definition"]}
     bindings = []
-    for binding in graph["bindings"]:
+    for binding in graph_bindings:
         validate_record("Binding", binding, "integrity_error")
-        if binding["target"] == {"child": target_key, "port": request["port"]}:
+        if binding[selected_role] == {"child": selected_key, "port": request["port"]}:
             bindings.append(binding)
-    if (len({binding["order"] for binding in bindings}) != len(bindings)
-            or len(bindings) > 1 and ports(target["definition"])[request["port"]]["cardinality"] != "many"):
-        raise ApiError("integrity_error", "Ambiguous captured binding order or cardinality")
+    if not consumers:
+        if (len({binding["order"] for binding in bindings}) != len(bindings)
+                or len(bindings) > 1 and ports(selected_member["definition"])[request["port"]]["cardinality"] != "many"):
+            raise ApiError("integrity_error", "Ambiguous captured binding order or cardinality")
+        bindings.sort(key=lambda item: item["order"])
     rows = []
-    for binding in sorted(bindings, key=lambda item: item["order"]):
-        source = binding["source"]
-        row = endpoint(source["child"], source["port"], "out")
-        rows.append({**row, "read": binding["read"], "order": binding["order"],
-                     "request": {"execution": request["execution"], "node": row["node"]}})
+    for binding in bindings:
+        other = binding[other_role]
+        row = endpoint(other["child"], other["port"], other_role)
+        row.update(read=binding["read"], order=binding["order"])
+        if not consumers:
+            row["request"] = {"execution": request["execution"], "node": row["node"]}
+        rows.append(row)
     value = {"execution": request["execution"], "closure": closure, "owner": owner_identity,
-             "target": selected, "bindings": rows}
+             selected_role: selected, "bindings": rows}
     sources = [{"kind": "definition", **item["definition"]} for item in [owner_identity, selected, *rows]]
     return {"value": {"kind": "json", "value": value}, "sources": sources}
 
 
-def execute_occurrence_wiring(context, inputs):
-    selection = _selection(context.runtime, inputs, wiring=True)
+def _read_wiring(context, inputs, *, consumers):
+    selection = _selection(context.runtime, inputs, port_kind="Output" if consumers else "Input")
     try:
-        observation = _wiring(*selection)
+        observation = _wiring(*selection, consumers=consumers)
     except (KeyError, TypeError, StopIteration, AttributeError):
         raise ApiError("integrity_error", "Incomplete captured wiring") from None
     result = _copy({"value": observation})
     validate_record("Observation", result["value"], "integrity_error")
     return result
+
+
+def execute_occurrence_wiring(context, inputs):
+    return _read_wiring(context, inputs, consumers=False)
+
+
+def execute_occurrence_consumers(context, inputs):
+    return _read_wiring(context, inputs, consumers=True)
 
 
 def _definition(code, entrypoint, outputs):
@@ -251,3 +273,8 @@ def occurrence_source_definition(code: dict) -> dict:
 def occurrence_wiring_definition(code: dict) -> dict:
     """Declare a read-only leaf for an input's direct captured bindings."""
     return _definition(code, "execute_occurrence_wiring", {"value": _value_type("json", {})})
+
+
+def occurrence_consumers_definition(code: dict) -> dict:
+    """Declare a read-only leaf for an output's direct captured value consumers."""
+    return _definition(code, "execute_occurrence_consumers", {"value": _value_type("json", {})})
