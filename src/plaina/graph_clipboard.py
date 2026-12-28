@@ -126,8 +126,7 @@ def _graph_snapshot(graph: object) -> dict:
     return snapshot
 
 
-def _selection(records: list[dict], selected_ids: object, limit: int) -> set[str]:
-    selected = _detach(selected_ids)
+def _unique_ids(selected: object, limit: int) -> set[str]:
     if type(selected) is not list or len(selected) > limit:
         raise ClipboardError("invalid_selection")
     identities = set()
@@ -136,6 +135,11 @@ def _selection(records: list[dict], selected_ids: object, limit: int) -> set[str
         if identity in identities:
             raise ClipboardError("duplicate_selection")
         identities.add(identity)
+    return identities
+
+
+def _selection(records: list[dict], selected_ids: object, limit: int) -> set[str]:
+    identities = _unique_ids(_detach(selected_ids), limit)
     if not identities <= {record["id"] for record in records}:
         raise ClipboardError("unknown_selection")
     return identities
@@ -268,6 +272,64 @@ def execute_selection(context, inputs):
         code = ("size_limit" if error.code in {"byte_limit", "depth_limit", "value_limit", "graph_limit"}
                 else "invalid_result")
         raise ApiError(code, "Graph selection rejected: " + error.code) from None
+
+
+def paste_definition(code: dict) -> dict:
+    """Declare a pure proposal accepting the selection leaf's value directly."""
+    definition = selection_definition(code)
+    definition["implementation"]["code"]["entrypoint"] = "execute_paste"
+    definition["ports"].insert(1, {"id": "selection", "direction": "in", "mode": "value",
+                                   "cardinality": "one", "type": _selection_value_type()})
+    return definition
+
+
+def _paste_payload(observation: dict, fields: set[str]) -> dict:
+    validate_record("Observation", observation, "invalid_result")
+    tagged = observation["value"]
+    validate_schema(_selection_value_type(), tagged, "invalid_result")
+    if tagged["value"].keys() != fields:
+        raise ClipboardError("invalid_fields")
+    return tagged["value"]
+
+
+def execute_paste(context, inputs):
+    """Propose a paste using only the caller's exact, data-only identity maps."""
+    try:
+        inputs = _detach(inputs)
+        if type(inputs) is not dict or inputs.keys() != {"selection", "request"}:
+            raise ClipboardError("invalid_inputs")
+        selection = _paste_payload(inputs["selection"], {"graph", "excluded_edge_ids"})
+        request = _paste_payload(inputs["request"], {"destination", "offset", "node_ids", "edge_ids"})
+        graph = selection["graph"]
+        _validate_graph(graph)
+        if graph.keys() != {"nodes", "edges"}:
+            raise ClipboardError("invalid_graph")
+        excluded = _unique_ids(selection["excluded_edge_ids"], MAX_EDGES)
+        if len(excluded) + len(graph["edges"]) > MAX_EDGES:
+            raise ClipboardError("graph_limit")
+        maps = {"node": request["node_ids"], "edge": request["edge_ids"]}
+        for kind, mapping in maps.items():
+            if type(mapping) is not dict or mapping.keys() != {item["id"] for item in graph[kind + "s"]}:
+                raise ClipboardError("invalid_id_map")
+        if excluded.intersection(maps["edge"]):
+            raise ClipboardError("invalid_selection")
+
+        def allocate(kind, old_id):
+            identity = _identity(maps[kind][old_id])
+            if identity in excluded:
+                raise ClipboardError("id_collision")
+            return identity
+
+        pasted = paste_selection(request["destination"], graph, id_factory=allocate, offset=request["offset"])
+        result = {"value": {"kind": "json", "value": {
+            "graph": pasted.graph, "node_ids": pasted.node_ids, "edge_ids": pasted.edge_ids,
+            "excluded_edge_ids": selection["excluded_edge_ids"]}}}
+        encode_json(result, limits=GRAPH_LIMITS)
+        return result
+    except (ClipboardError, SerializationError) as error:
+        code = ("size_limit" if error.code in {"byte_limit", "depth_limit", "value_limit", "graph_limit"}
+                else "invalid_result")
+        raise ApiError(code, "Graph paste rejected: " + error.code) from None
 
 
 def translation_definition(code: dict) -> dict:
