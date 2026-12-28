@@ -6,7 +6,8 @@ from plaina.api import ApiError, detached, validate_record
 from plaina.node_library import node_definition
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
-__all__ = ["threshold_values", "threshold_definition", "execute_threshold"]
+__all__ = ["threshold_values", "threshold_definition", "execute_threshold",
+           "threshold_decisions", "threshold_decisions_definition", "execute_threshold_decisions"]
 
 _LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 _MESSAGE = "Literal JSON threshold rejected the request"
@@ -38,6 +39,15 @@ def threshold_values(values, path, threshold, relation):
     family, even in later/nonmatching rows. Validate and detach the entire
     combined request before traversal, including fields not used for selection.
     """
+    return _threshold_result(values, path, threshold, relation, decisions=False)
+
+
+def threshold_decisions(values, path, threshold, relation):
+    """Return one Boolean per source row under the same rules as threshold_values."""
+    return _threshold_result(values, path, threshold, relation, decisions=True)
+
+
+def _threshold_result(values, path, threshold, relation, *, decisions):
     if type(values) is not list or type(path) is not list:
         _refuse("invalid_command")
     if len(values) > 1024 or len(path) > 32:
@@ -73,7 +83,10 @@ def threshold_values(values, path, threshold, relation):
             _refuse("invalid_selection")
         # Python compares ints exactly, including mixed int/float comparisons;
         # Unicode strings use code point order without normalization or locale.
-        if compare(key, threshold):
+        matches = compare(key, threshold)
+        if decisions:
+            result.append(matches)
+        elif matches:
             result.append(record)
     tagged = _copy({"kind": "json", "value": result})
     validate_record("Observation", {"value": tagged, "sources": []})
@@ -100,8 +113,24 @@ def threshold_definition(code):
     return detached(body)
 
 
-def execute_threshold(context, inputs):
-    """Consume Runtime Observations and return one retained tagged JSON result."""
-    return {"value": {"kind": "json", "value": threshold_values(
+def threshold_decisions_definition(code):
+    """Declare the same pure ports with a positional Boolean result for Mask."""
+    body = threshold_definition(code)
+    body["implementation"]["code"]["entrypoint"] = "execute_threshold_decisions"
+    return body
+
+
+def _execute(operation, inputs):
+    return {"value": {"kind": "json", "value": operation(
         inputs["input"]["value"]["value"], inputs["path"]["value"]["value"],
         inputs["threshold"]["value"]["value"], inputs["relation"]["value"]["value"])}}
+
+
+def execute_threshold(context, inputs):
+    """Consume Runtime Observations and return one retained tagged JSON result."""
+    return _execute(threshold_values, inputs)
+
+
+def execute_threshold_decisions(context, inputs):
+    """Compare each row without discarding positions or reading the related array."""
+    return _execute(threshold_decisions, inputs)

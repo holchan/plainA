@@ -48,6 +48,41 @@ limits (including integer conversion limits). A malformed later row fails the
 whole operation even if earlier rows match; there is no partial/truncated result.
 Empty input still validates all supplied operands.
 
+## Select files by report position
+
+Use `threshold_decisions(values, path, threshold, relation)` when a second
+array holds the items to keep. It returns one Boolean per original position,
+not a shorter array of matching scores. The same path, comparison, validation
+and result limits apply. A missing or mixed-type key rejects the whole request;
+it never becomes a `false` decision.
+
+```python
+from plaina.json_mask import mask_values
+from plaina.json_threshold import threshold_decisions
+
+keep = threshold_decisions([2, 12, 2, 12], [], 10, "ge")
+assert keep == [False, True, False, True]
+assert mask_values(["a.txt", "b.txt", "c.txt", "d.txt"], keep) == ["b.txt", "d.txt"]
+```
+
+Publish `threshold_decisions_definition(code)` from the same installed source
+as Threshold. It selects `execute_threshold_decisions` with identical pure ports.
+
+1. Choose the report's exact execution and score port with a [saved JSON
+   output reader](saved-outputs.md). Wire `reader.value` to `decisions.input`.
+   Set JSON `path` to `[]`, JSON `threshold` to `10` and Text `relation` to `ge`.
+2. Wire `decisions.value` directly to [Mask](json-mask.md) `mask`. Read the
+   separately [captured manifest](capture-nodes.md) as Text, decode its JSON
+   array and wire the decoded `value` to Mask `input`. The arrays must describe
+   the same positions in the same order. Mask rejects unequal lengths with
+   `invalid_selection`; it cannot detect a reordered manifest of equal length.
+3. Preview Mask `value` to see `["b.txt", "d.txt"]` without capturing Files,
+   publishing results or calling the producer. Run Mask to retain the names
+   and its ordered `mask` input. Run Decisions separately to retain its exact
+   comparison inputs as well. Change the threshold to `13` and run again:
+   four `false` decisions select `[]`. Reopen the earlier executions by ID to
+   inspect the original selection and Sources without rerunning the report.
+
 ## Compose and correct a retained run
 
 `threshold_definition(code)` detaches an ordinary retained Code record and
@@ -157,7 +192,8 @@ outputs. See [Runtime](runtime.md) for the public command contract.
 
 ## Verification
 
-Run `python -m pytest tests/test_json_threshold.py -q` with `PYTHONPATH` pointing
+Run `python -m pytest tests/test_json_threshold.py tests/test_mask_supporting_captures.py -q`
+with `PYTHONPATH` pointing
 to a fresh isolated wheel target, using a scratch pytest base directory. Do not
 install into a shared dependency environment. The suite checks installed source
 bytes, real FileStore publication, exact consumed Observations, SQLite history,
