@@ -379,6 +379,7 @@ class Scheduler:
         self._session = uuid4().hex
         self._condition = Condition()
         self._records: OrderedDict[str, Observation] = OrderedDict()
+        self._retention_tokens: dict[str, object] = {}
         self._admitting: set[str] = set()
         self._uncertain_admissions: set[str] = set()
         self._uncertain_withdrawals: set[str] = set()
@@ -567,8 +568,7 @@ class Scheduler:
                 remaining = _wait_remaining(timeout, started)
                 if remaining == 0:
                     raise TimeoutError("Scheduler item is not terminal")
-                self._condition.wait(
-                    TIMEOUT_MAX if remaining is None else min(remaining, TIMEOUT_MAX))
+                self._wait_for_change_locked((item_id,), remaining)
 
     def wait_any(
         self, item_ids: list[str] | tuple[str, ...],
@@ -580,6 +580,24 @@ class Scheduler:
         even when another is terminal. Timeout semantics match :meth:`wait`;
         this method neither reads the queue nor advances work.
         """
+        return self._wait_selected(item_ids, timeout, require_all=False)[0]
+
+    def wait_all(
+        self, item_ids: list[str] | tuple[str, ...],
+        timeout: int | float | None = None,
+    ) -> tuple[Observation, ...]:
+        """Observe all selected local items together, in caller order.
+
+        Selection and timeout rules match :meth:`wait_any`. A single budget
+        covers the batch; timeout never returns partial results. Unknown is
+        locally terminal, not confirmation of an external outcome.
+        """
+        return self._wait_selected(item_ids, timeout, require_all=True)
+
+    def _wait_selected(
+        self, item_ids: list[str] | tuple[str, ...], timeout: int | float | None,
+        *, require_all: bool,
+    ) -> tuple[Observation, ...]:
         timeout = _wait_timeout(timeout)
         if type(item_ids) not in (list, tuple):
             raise ValueError("item_ids must be a nonempty built-in list or tuple")
@@ -603,16 +621,32 @@ class Scheduler:
                 # Resolve the entire selection before considering a terminal
                 # result so missing/forgotten IDs cannot be hidden by a tie.
                 observations = tuple(self._records[item_id] for item_id in selected)
-                for observation in observations:
-                    if observation.status in _TERMINAL:
-                        return self._detached(observation)
+                if require_all:
+                    if all(item.status in _TERMINAL for item in observations):
+                        return tuple(self._detached(item) for item in observations)
+                else:
+                    for observation in observations:
+                        if observation.status in _TERMINAL:
+                            return (self._detached(observation),)
                 if current_thread() in self._threads:
                     raise RuntimeError("A callback cannot wait for its own scheduler")
                 remaining = _wait_remaining(timeout, started)
                 if remaining == 0:
+                    if require_all:
+                        raise TimeoutError("Not all selected scheduler items are terminal")
                     raise TimeoutError("No selected scheduler item is terminal")
-                self._condition.wait(
-                    TIMEOUT_MAX if remaining is None else min(remaining, TIMEOUT_MAX))
+                self._wait_for_change_locked(selected, remaining)
+
+    def _wait_for_change_locked(
+        self, selected: tuple[str, ...], remaining: int | float | None,
+    ) -> None:
+        """Detect a forget even if durable readback restores the ID before wakeup."""
+        tokens = {item_id: self._retention_tokens.setdefault(item_id, object())
+                  for item_id in selected}
+        self._condition.wait(TIMEOUT_MAX if remaining is None else min(remaining, TIMEOUT_MAX))
+        for item_id, token in tokens.items():
+            if self._retention_tokens.get(item_id) is not token:
+                raise KeyError(item_id)
 
     def history(self) -> tuple[Observation, ...]:
         """Return detached immutable observations in admission/observation order."""
@@ -690,6 +724,7 @@ class Scheduler:
             if result.status == "unknown":
                 raise ValueError("Unknown observations require reconciliation before forgetting")
             del self._records[item_id]
+            self._retention_tokens.pop(item_id, None)
             self._uncertain_admissions.discard(item_id)
             self._retry_authorizations.pop(item_id, None)
             self._condition.notify_all()
@@ -816,6 +851,7 @@ class Scheduler:
         # The caller holds the lifecycle lock. Keep all merges private until
         # every source has been consumed, validated and detached successfully.
         staged = self._records.copy()
+        changed = False
         for source in sources:
             for row in source:
                 if not isinstance(row, dict):
@@ -827,15 +863,19 @@ class Scheduler:
                 if prior is None:
                     staged[item_id] = Observation(item_id, "unknown", item=deepcopy(row),
                         error=SchedulerError("durable work needs reconciliation"))
+                    changed = True
                 elif prior.status not in _TERMINAL:
                     staged[item_id] = replace(prior, status="unknown", item=deepcopy(row))
+                    changed = True
         # Count retained identities, including observations absent from these
         # sources. Ordered keys deduplicate overlap without moving prior records.
         if len(staged) > self._max_history:
             raise SchedulerCapacityError("Recovered scheduler history exceeds max_history")
         recovered = tuple(self._detached(observation) for observation in staged.values()
                           if observation.status == "unknown")
-        self._records = staged
+        if changed:
+            self._records = staged
+            self._condition.notify_all()
         return recovered
 
     def reconcile(self, item_id: str, *, outcome: str, evidence: Any = None) -> Observation:
