@@ -57,3 +57,44 @@ the retained receipt without evaluating the graph again.
 
 The module has no implicit effects and does not dereference values that happen
 to resemble plainA references.
+
+## Name a saved result using a captured manifest
+
+Use `named_pairs_definition(code)` instead of `zip_definition(code)` when
+the first array contains field names. It uses the same retained module and
+artifact pins. Its `names` and `values` inputs and `value` output carry
+generic tagged JSON. Unlike positional Zip, it emits ordered entry records:
+
+```python
+from plaina.json_zip import named_pairs
+from plaina.json_entries import object_from_entries
+
+entries = named_pairs(["total", "job", "checks"], [12, "J7", ["sum"]])
+assert entries[0] == {"key": "total", "value": 12}
+assert object_from_entries(entries) == {"total": 12, "job": "J7", "checks": ["sum"]}
+```
+
+1. Capture the UTF-8 manifest `["total","job","checks"]` with `source.capture`.
+   Set the Capture Text node's `capture` input to the tagged capture reference.
+   Wire its `value` through Decode JSON to Named Pairs `names`.
+2. Set `saved_output_definition(code, "json")`'s `request` to tagged JSON
+   containing the original `execution` reference and `port` (for example,
+   `out.vector`). Wire its `value` to Named Pairs `values`.
+3. Connect Named Pairs `value` to the `input` of From Entries
+   (`entries_definition(code, "from_entries")`), then its `value` to the
+   next operation's generic JSON input, for example `in.report`. Use each
+   node's own module capture when constructing its definition.
+4. Preview From Entries `value` with `/api/evaluate`. This reads the saved
+   result without running either provider. To retain the mapping and object,
+   explicitly run Named Pairs and From Entries. Run the downstream operation
+   separately when ready. Current wires are evaluated again at submission;
+   a preview is not a frozen request.
+
+Both complete arrays must fit the Zip budgets. Names are literal, distinct
+strings (no trimming, case folding or path lookup). A duplicate or non-string
+name gives `invalid_command`, unequal lengths give `invalid_selection`, and
+more than 1024 entries or an oversized tagged result gives `size_limit`.
+No partial mapping reaches the next operation. After a rejected request,
+correct the manifest, capture it again and select the new capture before
+submitting a fresh command. Previously retained executions still expose the
+original inputs, Sources, definition revisions and outputs after reopening.

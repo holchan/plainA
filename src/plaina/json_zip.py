@@ -1,9 +1,10 @@
-"""Bounded positional composition of two JSON arrays through a pure leaf."""
+"""Bounded positional and named pairing of two JSON arrays."""
 
 from plaina.api import ApiError, detached
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
 
-__all__ = ["zip_values", "zip_definition", "execute_zip"]
+__all__ = ["zip_values", "zip_definition", "execute_zip",
+           "named_pairs", "named_pairs_definition", "execute_named_pairs"]
 
 _LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 _MESSAGE = "Positional JSON zip rejected the request"
@@ -43,10 +44,24 @@ def zip_values(left, right):
     return _copy([[left[index], right[index]] for index in range(len(left))])
 
 
-def zip_definition(code):
-    """Declare the stateless pure positional zip leaf."""
+def named_pairs(names, values):
+    """Pair distinct literal names with values in input order for From Entries."""
+    if type(names) is not list or type(values) is not list:
+        raise ApiError("invalid_command", "Named pairs require two JSON arrays")
+    names, values = _copy([names, values])
+    if len(names) != len(values):
+        raise ApiError("invalid_selection", "Names and values must have equal lengths")
+    if len(names) > 1024:
+        raise ApiError("size_limit", "Named pairs support at most 1024 entries")
+    if any(type(name) is not str for name in names) or len(set(names)) != len(names):
+        raise ApiError("invalid_command", "Names must be distinct strings")
+    entries = [{"key": name, "value": value} for name, value in zip(names, values, strict=True)]
+    return _copy({"kind": "json", "value": entries})["value"]
+
+
+def _definition(code, entrypoint, operands):
     code = detached(code)
-    code["entrypoint"] = "execute_zip"
+    code["entrypoint"] = entrypoint
     schema = {"type": "object", "required": ["kind", "value"],
               "additionalProperties": False,
               "properties": {"kind": {"const": "json"}, "value": {}}}
@@ -54,7 +69,7 @@ def zip_definition(code):
         "ports": [
             {"id": name, "direction": "in", "type": schema,
              "cardinality": "one", "mode": "value"}
-            for name in ("left", "right")
+            for name in operands
         ] + [
             {"id": "run", "direction": "in", "type": {"type": "null"},
              "cardinality": "one", "mode": "action"},
@@ -69,8 +84,25 @@ def zip_definition(code):
     })
 
 
+def zip_definition(code):
+    """Declare the stateless pure positional zip leaf."""
+    return _definition(code, "execute_zip", ("left", "right"))
+
+
+def named_pairs_definition(code):
+    """Declare a pure names and values to entry records leaf."""
+    return _definition(code, "execute_named_pairs", ("names", "values"))
+
+
 def execute_zip(context, inputs):
     """Consume Runtime observations and return one tagged JSON array."""
     return {"value": {"kind": "json", "value": zip_values(
         inputs["left"]["value"]["value"], inputs["right"]["value"]["value"]
+    )}}
+
+
+def execute_named_pairs(context, inputs):
+    """Consume both Runtime observations without resolving reference-shaped values."""
+    return {"value": {"kind": "json", "value": named_pairs(
+        inputs["names"]["value"]["value"], inputs["values"]["value"]["value"]
     )}}
