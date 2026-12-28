@@ -104,6 +104,43 @@ Correct Text/path and submit a fresh command ID to recover. The old failed evide
 remains readable after reopen. Digest and installed-artifact checks remain enforced
 by Runtime; a declaration cannot bypass them.
 
+## Compare several native states
+
+Use `filter_any_definition(code)` for an editable `choices` port instead of
+`equals`. It selects `execute_filter_any` and keeps the same generic JSON
+ports, pure behavior and single `run` action. The original factory still
+accepts only one scalar. The direct equivalent is:
+
+```python
+from plaina.json_filter import filter_any_values
+
+reports = [{"native": {"handle": job, "status": status}} for job, status in [
+    ("J1", "running"), ("J2", "succeeded"), ("J3", "accepted"), ("J4", "running")]]
+choices = ["accepted", "running", "running", "unknown"]
+pending = filter_any_values(reports, ["native", "status"], choices)
+assert [row["native"]["handle"] for row in pending] == ["J1", "J3", "J4"]
+```
+
+For full reports, connect four [saved JSON readers](saved-outputs.md), each
+targeting an exact execution's `evidence` port, to Collect's `items` in that
+order. Wire Collect to `input`, supply `["native","status"]` to `path`, and
+wire Text through Decode JSON to `choices`. Preview a downstream Projection
+at `["native","handle"]` to see the three handles. Run only Filter to retain
+the complete records. Edit Text to `["succeeded"]`: preview now shows J2.
+After reopening, read the earlier execution's `value` for the original three
+reports and inspect its inputs for the original choices and source revisions.
+
+`choices` must be a built-in list of at most 1024 scalars, including repeats.
+Each input occurrence matches at most once, using the same exact equality as
+`equals`. The combined `{values, path, choices}` request and complete tagged
+JSON result each have the limits above. Even `[]` checks every path. A missing
+last status fails the whole selection; correct the input and use a new command
+ID. An explicit null status is present and matches only a null alternative.
+
+Local success is not native completion. An `unknown` report with a null handle
+is kept intact when selected. Filtering neither infers a job nor inspects,
+cancels or retries it. Reconcile uncertain effects with the provider separately.
+
 ## Verification
 
 `tests/test_json_filter.py` builds the candidate wheel into temporary task-owned
@@ -112,6 +149,6 @@ and independently compares installed module bytes with the candidate sources.
 The behavioral suite must itself run with an isolated installed candidate on
 `PYTHONPATH`; a source-tree run is refused. The tests use actual FileStore commands,
 SQLite preimages, retained code/state revisions, close/reopen and a filesystem sink.
-Run that suite together with `tests/test_node_library.py`,
+Run that suite together with `tests/test_workflow_status_set.py`, `tests/test_node_library.py`,
 `tests/test_serialization.py` and `tests/test_definitions.py` using `python -B -m
 pytest ... -q -p no:cacheprovider`.
