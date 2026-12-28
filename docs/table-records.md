@@ -261,3 +261,63 @@ UTF-8 workflow with literal rows/bytes, real captures, complete SQLite readback,
 revision edits, reopen/replay and correction. Run it with `test_table_records.py`,
 `test_csv_encode.py`, `test_serialization.py` and `test_definitions.py` against an
 isolated installed candidate as described in [development](development.md).
+
+## Report selected nested fields
+
+Use `plaina.table_records.path_table_definition(code)` instead of `table_definition`
+when the headings differ from the keys or a cell is inside an object or array.
+Capture the installed module as above. Both factories have the same generic JSON
+ports and pure `run` action. Path Table takes a list of object records on `input`
+and an ordered list on `columns`. For example, supply this JSON payload inside
+the `columns` Value:
+
+```json
+[
+  {"header":"Provider","path":["request","provider_id"]},
+  {"header":"Dispatch","path":["dispatch"]},
+  {"header":"State","path":["native","status"]}
+]
+```
+
+1. For each previously submitted operation, place a `saved_output_definition(code, "json")`
+   reader with `request` payload `{"execution": <execution Ref>, "port": "evidence"}`.
+   Wire both `value` ports to Collect's `items` in report order, then Collect's
+   `value` to Path Table's `input`. These are historical observations, not fresh
+   provider inspections. An observed dispatch need not mean native success.
+2. Preview `value`. For A still running and B succeeded, the result is
+   `[["Provider","Dispatch","State"],["A","observed","running"],["B","observed","succeeded"]]`.
+   Only selected strings reach the table. The full records, including request
+   bodies and notes, remain in consumed input evidence when you run the table.
+3. Wire `value` to CSV Encode with comma delimiter and its Text output to
+   `retain_text_definition(code)` on `content`. Set `relative_path` to the Text
+   `reports/status.csv`. Preview creates neither an execution nor a File. Submit
+   Path Table's `run` to save the rows. Separately submit the writer's `run` to
+   publish an immutable File and initial capture. Current wires resolve again at
+   submission; to publish a particular saved table after edits, put a saved JSON
+   reader for that execution's `value` before CSV Encode.
+
+Each entry has exactly `header` (a unique literal string) and `path` (a nonempty
+array). `["native.status"]` selects one dotted key, not `["native","status"]`.
+`["jobs",0,"name"]` uses the first array element; `"0"` would require an object
+key. Boolean, negative and fractional indices are invalid. Empty input still
+yields the header. Duplicate headers, missing cells, wrong containers and
+nonstring results including null fail the whole selection (`invalid_selection`).
+An admitted failed run retains no output rows. Correct the columns and submit
+with a fresh ID. Replaying an identical command returns its old receipt; it
+does not recompute or republish. Reconcile unknown publication outcomes before
+issuing a new command.
+
+`path_table_from_records(records, columns)` applies the same dimension limits as
+Table: 1,023 data rows plus the header, 1,024 columns and 16,384 cells including
+headings. The combined `{"records":records,"columns":columns}` including ignored
+data and the complete tagged JSON result must each fit 65,536 UTF-8 bytes, depth
+16 and **16,384 values** including keys and containers. These budgets can bind
+before the cell limit, especially when several headings repeat a long field.
+The original Table's 32,768-value budget is unchanged.
+
+After reopening, POST `kind="execution_output"`, the table execution Ref and
+`port="value"` to `/api/read` for the saved Observation. Inspect that execution
+for the consumed records, paths and definition revisions. Read the writer's
+`capture` output and then the capture itself to verify the published CSV.
+`tests/test_workflow_nested_table.py` exercises this with deterministic injected
+providers and an installed wheel, not a live provider service.
