@@ -8,7 +8,8 @@ from plaina.serialization import Limits, SerializationError, decode_json, encode
 
 __all__ = ["list_directory", "directory_definition", "execute_list",
            "list_directory_tree", "directory_tree_definition", "execute_tree",
-           "find_unique_file", "unique_file_definition", "execute_unique_file"]
+           "find_unique_file", "unique_file_definition", "execute_unique_file",
+           "find_file_candidates", "file_candidates_definition", "execute_file_candidates"]
 
 _RESULT_LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=32768)
 
@@ -144,16 +145,16 @@ def _tree_codec(tagged):
         raise ApiError(code, "Directory observation exceeds the supported codec bounds") from None
 
 
-def _tree_request(tagged, *, unique=False):
+def _tree_request(tagged, *, by_basename=False):
     if (type(tagged) is not dict or set(tagged) != {"kind", "value"}
             or tagged["kind"] != "json"):
         raise ApiError("invalid_command", "Directory request requires tagged JSON")
     request = tagged["value"]
-    required = {"path", "basename"} if unique else {"path"}
+    required = {"path", "basename"} if by_basename else {"path"}
     if (type(request) is not dict or not required.issubset(request)
             or set(request) - required - {"max_entries", "max_depth"}):
         raise ApiError("invalid_command", "Directory tree request has unsupported properties")
-    if unique:
+    if by_basename:
         name = request["basename"]
         if (type(name) is not str or not name or name in (".", "..") or "\x00" in name
                 or os.path.basename(name) != name):
@@ -272,7 +273,7 @@ def directory_tree_definition(code):
 
 def execute_tree(context, inputs):
     """Observe a strict tagged request through the retained Runtime read-node ABI."""
-    return _execute_scan(context, inputs, unique=False)
+    return _execute_scan(context, inputs)
 
 
 def _unique_path(path, count, depth, basename):
@@ -297,34 +298,71 @@ def find_unique_file(path, basename, *, max_entries=256, max_depth=16):
     """Find one exact regular-file basename without materializing the tree."""
     tagged = {"kind": "json", "value": {"path": path, "basename": basename,
                                         "max_entries": max_entries, "max_depth": max_depth}}
-    return _unique_path(*_tree_request(tagged, unique=True), basename)
+    return _unique_path(*_tree_request(tagged, by_basename=True), basename)
+
+
+def _basename_definition(code, entrypoint):
+    definition = directory_tree_definition(code)
+    definition["implementation"]["code"]["entrypoint"] = entrypoint
+    request = definition["ports"][0]["type"]["properties"]["value"]
+    request["required"].append("basename")
+    request["properties"]["basename"] = {"type": "string", "minLength": 1, "maxLength": 4096}
+    return definition
 
 
 def unique_file_definition(code):
     """Declare a metadata read with a Text output suitable for File registration."""
-    definition = directory_tree_definition(code)
-    definition["implementation"]["code"]["entrypoint"] = "execute_unique_file"
-    request = definition["ports"][0]["type"]["properties"]["value"]
-    request["required"].append("basename")
-    request["properties"]["basename"] = {"type": "string", "minLength": 1, "maxLength": 4096}
+    definition = _basename_definition(code, "execute_unique_file")
     definition["ports"][-1]["type"]["properties"] = {"kind": {"const": "text"}, "value": {"type": "string"}}
     return definition
 
 
 def execute_unique_file(context, inputs):
     """Resolve a single regular file through the retained read-node ABI."""
-    return _execute_scan(context, inputs, unique=True)
+    return _execute_scan(context, inputs, lookup=_unique_path, kind="text")
 
 
-def _execute_scan(context, inputs, *, unique):
+def _candidate_paths(path, count, depth, basename):
+    matches = []
+
+    def collect(child_path, parts, kind):
+        if kind == "file" and parts[-1] == basename:
+            if len(matches) == 64:
+                raise ApiError("size_limit", "More than 64 regular files match; select a narrower directory")
+            matches.append((parts, child_path))
+
+    _scan_tree(path, count, depth, collect)
+    paths = [child_path for parts, child_path in sorted(matches)]
+    return _tree_codec({"kind": "json", "value": paths})["value"]
+
+
+def find_file_candidates(path, basename, *, max_entries=256, max_depth=16):
+    """List all regular files with this exact basename in relative component order."""
+    tagged = {"kind": "json", "value": {"path": path, "basename": basename,
+                                        "max_entries": max_entries, "max_depth": max_depth}}
+    return _candidate_paths(*_tree_request(tagged, by_basename=True), basename)
+
+
+def file_candidates_definition(code):
+    """Declare a metadata read with generic JSON output for Select."""
+    return _basename_definition(code, "execute_file_candidates")
+
+
+def execute_file_candidates(context, inputs):
+    """Observe matching paths through the retained read-node ABI."""
+    return _execute_scan(context, inputs, lookup=_candidate_paths)
+
+
+def _execute_scan(context, inputs, *, lookup=None, kind="json"):
     try:
         observation = inputs.get("request") if type(inputs) is dict else None
         tagged = observation.get("value") if type(observation) is dict else None
-        path, count, depth = _tree_request(tagged, unique=unique)
-        if unique:
-            match = _unique_path(path, count, depth, tagged["value"]["basename"])
-            return {"value": {"kind": "text", "value": match}}
-        return {"value": {"kind": "json", "value": _observe_tree(path, count, depth)}}
+        path, count, depth = _tree_request(tagged, by_basename=lookup is not None)
+        if lookup is None:
+            value = _observe_tree(path, count, depth)
+        else:
+            value = lookup(path, count, depth, tagged["value"]["basename"])
+        return {"value": {"kind": kind, "value": value}}
     except ApiError as error:
         if context is not None and context.execution is not None:
             try:
