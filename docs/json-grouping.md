@@ -1,4 +1,4 @@
-# Group supplied records by a literal scalar
+# Group supplied records by one or more literal paths
 
 `plaina.json_group` turns supplied JSON records into complete ordered buckets.
 Each bucket has exactly `key` and `items`; the items preserve every field and
@@ -49,15 +49,57 @@ follow their original order, with duplicates preserved. There is no sorting,
 counting-only report, key stringification, deduplication or nested grouping.
 Inputs, returned results and declarations share no mutable containers.
 
+## Compare provider-local jobs
+
+Two providers can both accept job `J7`. To compare their saved observations,
+use `paths_definition(code)` from the same retained `plaina.json_group` source.
+It declares a pure, stateless leaf with one `run` action and generic tagged
+JSON ports `input`, `paths` and output `value`. The scalar `group_definition`
+still takes `path` and returns scalar keys.
+
+1. Run `report` with A, adopt the compatible B definition and run again.
+   Explicitly Inspect A's original evidence once. Use a saved JSON reader
+   pinned to Inspect's `prior` schema for that wire.
+2. For comparison, place three **generic** saved JSON readers. Set each
+   `request` to a tagged `{"execution":execution_ref,"port":"evidence"}`
+   payload. Wire their `value` outputs to Collect's `items` in the order
+   A accepted, B accepted, A running. Connect Collect's `value` to `input`.
+3. Supply the following `paths` value directly, or edit its array in Text and
+   wire through Decode JSON. Evaluate `value` to preview without an occurrence.
+
+```json
+{"kind":"json","value":[["request","provider_id"],["request","operation_id"],["native","handle","job"]]}
+```
+
+The first key is `["A","report","J7"]`, with both complete A observations
+in order (accepted, running). The second is `["B","report","J7"]`, with B's
+accepted observation. No status replaces another. Grouping neither reconstructs
+a handle nor invokes, inspects or reconciles a job.
+
+`group_by_paths(values, paths)` takes the untagged arrays. Supply one to eight
+distinct literal paths under the same segment limits as `path`. Identity uses
+the ordered tuple of typed scalars, including each floating zero's sign, never
+joined text. Even a single path returns an array key. `[[]]` groups scalar rows.
+An empty or duplicate path list is invalid, even for no rows.
+
+Run to retain the original buckets and consumed Observations. A later row
+missing `native.handle` fails the entire selection with `invalid_selection`;
+an admitted failure has no outputs. To compare by provider and operation only,
+remove the third path and submit a new command ID. That broader key can merge
+different jobs. After reopening, read the original execution's `value` to recover
+its three-component keys and source revisions. Replaying its identical command
+returns its receipt without evaluating the edited selection.
+
 ## Complete request and result bounds
 
 Before traversing any member, the complete combined request
-`{"values": values, "path": path}` is validated and detached through the public
+`{"values": values, "path": path}` or `{"values": values, "paths": paths}`
+is validated and detached through the public
 serialization codec using `Limits(max_bytes=65536, max_depth=16,
 max_values=16384)`. These inclusive budgets count UTF-8 wire bytes, container
 levels and value occurrences, including object keys. Every unselected field and
 later record counts. The complete tagged result
-`{"kind":"json","value":[{"key":scalar,"items":[records]}]}` must fit the
+`{"kind":"json","value":[{"key":key,"items":[records]}]}` must fit the
 same budgets. Repeated scalar bytes and the added bucket/items nesting count;
 a valid input can therefore produce an oversized result. Nothing is truncated.
 Runtime Observation, admission and retained-execution limits apply unchanged.
@@ -144,3 +186,6 @@ C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -B -m pytest tests/test_jso
 Tests exercise literal complete buckets, public source publication, real
 FileStore/SQLite persistence, source integrity, code/state revisions, explicit
 correction, close/reopen, replay and an independently read filesystem sink.
+With the installed wheel on `PYTHONPATH`, also run
+`python -B -m pytest tests/test_workflow_job_groups.py -q -p no:cacheprovider`.
+This uses the loopback host and deterministic provider fixtures, not live jobs.
