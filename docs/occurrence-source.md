@@ -63,6 +63,43 @@ oversized data fail without partial rows. The same 65,536-byte, depth-16,
 16,384-value limits apply to the complete input and the leaf's output map,
 including its Sources. Runtime adds inherited and reader Sources separately.
 
+## Find where a captured output was wired
+
+Keep the `execution` Ref from the original `execution.submit` receipt and the
+producer's child instance Ref, not its name or definition. Reopen the same
+workspace. Place `occurrence_consumers_definition(code)` from
+`plaina.occurrence_source` using a retained capture of that module. Set the
+reader's `request` to the three exact fields below. `out.report` is a literal
+port ID, not a path.
+
+```python
+{"kind": "json", "value": {"execution": run, "node": op, "port": "out.report"}}
+```
+
+You can also save the reader with that setting before closing. After reopening,
+POST `{"port": {"node": reader, "port": "value"}, "frame": null}` to
+`/api/evaluate`, substituting the reader instance Ref for `reader`. Evaluation
+creates no execution. The `read` / `local_read` leaf inspects the named
+execution and closure, not the current wiring or the latest report.
+
+The JSON payload identifies `execution`, `closure`, `owner` and `source` (the
+selected `child`, `node`, `definition` and `port`). Each `bindings` row gives
+the destination `child` key, `node` Ref, captured `definition` DefinitionRef,
+input `port`, `read` (`current` or `result`) and `order`. Rows follow the saved
+graph's binding list. `order` is local to an input, so two destinations can
+both have order zero. Only direct child-to-child value wires count. Action
+routes, exposed ports and further downstream nodes are excluded. A declared
+output with no direct wires returns `bindings: []`. This includes a repeat
+body's `step` output: the repeat reads it to control the loop, not through a
+wire to another child. The input reader still requires a composition owner.
+
+These wires do not establish that a report exists, a provider completed, or a
+destination ran or read the value. Evaluation neither loads nor runs those
+nodes. Select a value output on a child in that closure; inputs, actions and
+unknown ports return `missing_port`. Foreign or later placements return
+`missing_reference`. The same request and observation limits as for input
+wiring apply; `size_limit` returns no partial list and leaves the record intact.
+
 ## Catalog and provider boundaries
 
 Catalog inspection describes an authored definition. This reader starts from a
