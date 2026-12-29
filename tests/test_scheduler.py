@@ -2012,6 +2012,138 @@ def test_persistent_reports_bound_callbacks_queue_and_history(tmp_path, durable_
         f"report-{index}": f"Report {index}\n" for index in range(6)}
 
 
+@pytest.mark.parametrize("phase", ["selection", "claim"])
+def test_durable_clock_follows_snapshot_during_concurrent_admission(
+        tmp_path, durable_types, phase):
+    DurableQueue, _, _, _ = durable_types
+    reading, published = Event(), Event()
+    operation = threading.local()
+    clock = [10]
+    calls = []
+    output = tmp_path / "reports.txt"
+
+    class GatedQueue(DurableQueue):
+        def snapshot(self):
+            if getattr(operation, "phase", None) == phase and not reading.is_set():
+                reading.set()
+                assert published.wait(5)
+            return super().snapshot()
+
+    class ObservedAdapter(DurableQueueAdapter):
+        def ordered(self, **kwargs):
+            operation.phase = "selection"
+            try:
+                return super().ordered(**kwargs)
+            finally:
+                operation.phase = None
+
+        def claim(self, *args, **kwargs):
+            operation.phase = "claim"
+            try:
+                return super().claim(*args, **kwargs)
+            finally:
+                operation.phase = None
+
+    def callback(item):
+        calls.append(item["id"])
+        with output.open("a", encoding="utf-8") as stream:
+            stream.write(item["payload"]["body"])
+
+    path = tmp_path / "queue.db"
+    with GatedQueue(path) as queue, DurableQueue(path) as writer:
+        scheduler = Scheduler(ObservedAdapter(queue, clock=lambda: clock[0]),
+                              callback, clock=lambda: clock[0])
+        producer = Scheduler(DurableQueueAdapter(writer, clock=lambda: clock[0]),
+                             callback, clock=lambda: clock[0])
+        scheduler.admit("first", {"body": "First report\n"}, priority=10)
+        scheduler.start()
+        try:
+            assert reading.wait(5)
+            clock[0] = 11
+            producer.admit("concurrent", {"body": "Concurrent report\n"})
+            committed = writer.snapshot()
+            assert committed.revision == 2
+            assert [(row["id"], row["queued_at"], row["state"], row["attempts"])
+                    for row in committed.items] == [
+                ("first", 10, "queued", []), ("concurrent", 11, "queued", [])]
+        finally:
+            published.set()
+            scheduler.stop()
+        assert scheduler.error is None
+        assert calls == ["first", "concurrent"]
+        assert all(row.status == "completed" for row in scheduler.history())
+    with DurableQueue(path) as reopened:
+        rows = reopened.snapshot().items
+        assert [row["state"] for row in rows] == ["completed", "completed"]
+        assert [len(row["attempts"]) for row in rows] == [1, 1]
+        assert [row["attempts"][0]["claimed_at"] for row in rows] == [11, 11]
+    assert output.read_text(encoding="utf-8") == "First report\nConcurrent report\n"
+
+
+def test_durable_stop_clock_follows_concurrent_admission_snapshot(tmp_path, durable_types):
+    DurableQueue, _, _, _ = durable_types
+    reading, published, armed = Event(), Event(), Event()
+    clock = [10]
+    calls = []
+
+    class GatedQueue(DurableQueue):
+        def snapshot(self):
+            if armed.is_set() and not reading.is_set():
+                reading.set()
+                assert published.wait(5)
+            return super().snapshot()
+
+    path = tmp_path / "queue.db"
+    with GatedQueue(path) as queue, DurableQueue(path) as writer:
+        scheduler = Scheduler(DurableQueueAdapter(queue, clock=lambda: clock[0]),
+                              calls.append, clock=lambda: clock[0])
+        producer = Scheduler(DurableQueueAdapter(writer, clock=lambda: clock[0]),
+                             calls.append, clock=lambda: clock[0])
+        scheduler.admit("first", {})
+        armed.set()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            stopping = executor.submit(scheduler.stop)
+            try:
+                assert reading.wait(5)
+                clock[0] = 11
+                producer.admit("concurrent", {})
+                assert writer.snapshot().revision == 2
+            finally:
+                published.set()
+            stopping.result(timeout=5)
+        assert scheduler.error is None
+        assert [(row.id, row.status) for row in scheduler.history()] == [
+            ("first", "accepted"), ("concurrent", "accepted")]
+    with DurableQueue(path) as reopened:
+        assert [(row["id"], row["state"], row["attempts"])
+                for row in reopened.snapshot().items] == [
+            ("first", "queued", []), ("concurrent", "queued", [])]
+    assert calls == []
+
+
+@pytest.mark.parametrize("phase", ["selection", "claim"])
+@pytest.mark.parametrize(("now", "message"), [
+    (10, "queued_at is later than now"),
+    (lambda: 10, "queued_at is later than now"),
+    (lambda: -1, "now is below its minimum"),
+    (lambda: float("nan"), "Invalid literal for Fraction: 'nan'"),
+])
+def test_durable_snapshot_clock_rejects_future_and_invalid_times(
+        tmp_path, durable_types, phase, now, message):
+    DurableQueue, _, _, Record = durable_types
+    with DurableQueue(tmp_path / "queue.db") as queue:
+        queue.enqueue([Record("future", {}, queued_at=11)], expected_revision=0)
+        adapter = DurableQueueAdapter(queue)
+        before = _queue_sql_preimage(queue.path)
+        with pytest.raises(ValueError, match=message):
+            if phase == "selection":
+                adapter.ordered(now=now)
+            else:
+                adapter.claim("future", claimant="host", lease_seconds=1,
+                              now=now, lease_id="request")
+        assert _queue_sql_preimage(queue.path) == before
+
+
 @pytest.mark.parametrize(("publish_during_read", "expected_error"), [
     (False, "queue_policy_future_timestamp"),
     (True, "none"),

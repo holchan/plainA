@@ -59,6 +59,11 @@ class DurableQueueAdapter:
     cancellation claims policy-head work without invoking a callback, then stores
     a failed attempt with explicit cancellation evidence. Reopen projects that
     evidence as cancelled. The two commits have an honest unknown boundary.
+
+    Ordering and claims accept a timestamp or a clock callable as ``now``.
+    A callable is sampled after the durable snapshot, so concurrent admission
+    cannot make that snapshot newer than its policy time. Claims use the same
+    sampled time for policy validation and the revision-checked transaction.
     """
 
     _CANCELLED = {"scheduler": "cancelled_before_callback"}
@@ -125,11 +130,13 @@ class DurableQueueAdapter:
     def ordered(self, *, now, aging_seconds=30):
         if _policy_time(aging_seconds) != self._aging_seconds:
             raise SchedulerError("scheduler and durable adapter aging policies differ")
-        return self._ordered(self.queue.snapshot(), now)
+        snapshot = self.queue.snapshot()
+        return self._ordered(snapshot, now() if callable(now) else now)
 
     def claim(self, item_id, *, claimant, lease_seconds, now, lease_id):
         with self._lock:
             snapshot = self.queue.snapshot()
+            now = now() if callable(now) else now
             if self._ordered(snapshot, now)[:1] != (item_id,):
                 raise _SelectionChanged("selected item is no longer the queue policy head")
             claims = self.queue.claim(expected_revision=snapshot.revision,
@@ -182,7 +189,7 @@ class DurableQueueAdapter:
         with self._lock:
             row = self.claim(item_id, claimant="plaina-cancellation",
                              lease_seconds=min(60, self.queue.limits.max_lease_seconds),
-                             now=self._clock(), lease_id=uuid4().hex)
+                             now=self._clock, lease_id=uuid4().hex)
             try:
                 return self._settle(item_id, lease_id=row["lease"]["token"],
                                     outcome="failed", evidence=self._CANCELLED)
@@ -788,7 +795,8 @@ class Scheduler:
                 self._drain_scope = set(self._records)
                 try:
                     ordered = self._queue.ordered(
-                        now=_policy_time(self._clock()),
+                        now=(self._clock if isinstance(self._queue, DurableQueueAdapter)
+                             else _policy_time(self._clock())),
                         aging_seconds=_policy_time(self._aging_seconds))
                     for item_id in ordered:
                         if item_id not in self._admitting:
@@ -799,7 +807,9 @@ class Scheduler:
                     self._drain = False
             elif effective_cancel:
                 try:
-                    ordered = self._queue.ordered(now=_policy_time(self._clock()),
+                    ordered = self._queue.ordered(
+                        now=(self._clock if isinstance(self._queue, DurableQueueAdapter)
+                             else _policy_time(self._clock())),
                         aging_seconds=_policy_time(self._aging_seconds))
                 except BaseException as error:
                     stop_error = error
@@ -1084,7 +1094,8 @@ class Scheduler:
             self._execute(item_id)
 
     def _next_candidate(self) -> str | None:
-        now = _policy_time(self._clock())
+        now = (self._clock if isinstance(self._queue, DurableQueueAdapter)
+               else _policy_time(self._clock()))
         ordered = self._queue.ordered(
             now=now, aging_seconds=_policy_time(self._aging_seconds))
         if isinstance(self._queue, DurableQueueAdapter):
@@ -1158,7 +1169,9 @@ class Scheduler:
             try:
                 claimed = self._queue.claim(
                     item_id, claimant=self._claimant,
-                    lease_seconds=self._lease_seconds, now=self._clock(),
+                    lease_seconds=self._lease_seconds,
+                    now=(self._clock if isinstance(self._queue, DurableQueueAdapter)
+                         else self._clock()),
                     lease_id=lease_id,
                 )
                 if not isinstance(claimed, dict):
