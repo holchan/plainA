@@ -1,5 +1,6 @@
 """Explicit File capture, immutable Text publication and retained Text reads."""
 
+import re
 import sqlite3
 from hashlib import sha256
 
@@ -9,7 +10,8 @@ from plaina.serialization import Limits, SerializationError, decode_json, encode
 from plaina.sources import SourceError, validate_owned_relative_path
 
 __all__ = ["capture_definition", "execute_capture", "execute_text", "excerpt_definition",
-           "execute_excerpt", "retain_text_definition", "execute_retain_text"]
+           "execute_excerpt", "line_range_definition", "execute_line_range",
+           "retain_text_definition", "execute_retain_text"]
 
 _LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
 _REF = {"type": "object", "required": ["workspace", "object"],
@@ -61,13 +63,23 @@ def capture_definition(code, operation):
     })
 
 
+def _selected_reader(code, selector, output, entrypoint):
+    body = capture_definition(code, "text")
+    body["ports"].insert(1, {"id": selector, "direction": "in", "type": detached(_JSON),
+                             "cardinality": "one", "mode": "value"})
+    body["ports"][-1]["type"] = detached(output)
+    body["implementation"]["code"]["entrypoint"] = entrypoint
+    return body
+
+
 def excerpt_definition(code):
     """Declare a retained Text reader with a required selection-relative range."""
-    body = capture_definition(code, "text")
-    body["ports"].insert(1, {"id": "range", "direction": "in", "type": detached(_JSON),
-                             "cardinality": "one", "mode": "value"})
-    body["implementation"]["code"]["entrypoint"] = "execute_excerpt"
-    return body
+    return _selected_reader(code, "range", _TEXT, "execute_excerpt")
+
+
+def line_range_definition(code):
+    """Locate a one-based line within the retained selection for Excerpt."""
+    return _selected_reader(code, "line", _JSON, "execute_line_range")
 
 
 def retain_text_definition(code):
@@ -128,13 +140,38 @@ def _excerpt_selection(runtime, capture, observation):
     return {"start": start, "end": end}
 
 
+def _line_number(observation):
+    validate_record("Observation", observation, "invalid_selection")
+    validate_schema(_JSON, observation["value"], "invalid_selection")
+    number = observation["value"]["value"]
+    if type(number) is not int or number < 1:
+        raise ApiError("invalid_selection", "Expected a positive line number")
+    return number
+
+
+def _line_range(text, number):
+    start = 0
+    for ending in re.finditer(r"\r\n?|\n", text):
+        if number == 1:
+            return {"start": start, "end": ending.start()}
+        start = ending.end()
+        number -= 1
+    if number == 1 and start < len(text):
+        return {"start": start, "end": len(text)}
+    raise ApiError("invalid_selection", "Line is outside the retained selection")
+
+
 def _execute(context, inputs, operation):
     capturing = operation == "capture"
     refused = True
     try:
         inputs = _detach(inputs)
         name = "request" if capturing else "capture"
-        expected = {name, "range"} if operation == "excerpt" else {name}
+        expected = {name}
+        if operation == "excerpt":
+            expected.add("range")
+        elif operation == "line_range":
+            expected.add("line")
         if type(inputs) is not dict or set(inputs) != expected:
             raise ApiError("invalid_selection", "Invalid capture input")
         observation = inputs[name]
@@ -153,6 +190,8 @@ def _execute(context, inputs, operation):
             request = {"kind": "capture", "capture": payload}
             if operation == "excerpt":
                 request["selection"] = _excerpt_selection(context.runtime, payload, inputs["range"])
+            elif operation == "line_range":
+                number = _line_number(inputs["line"])
         validate_record("ReadRequest", request, "invalid_selection")
         # A thrown exception or invalid acknowledgement may follow retention.
         # Only a validated public refusal establishes that delegation refused.
@@ -162,6 +201,12 @@ def _execute(context, inputs, operation):
             validate_record("Failure", result, "invalid_result")
             refused = result["error"]["code"] not in ("dispatch_unknown", "interrupted")
             raise ApiError(result["error"]["code"], "Capture read refused")
+        if operation == "line_range":
+            validate_record("Observation", result, "invalid_result")
+            validate_schema(_TEXT, result["value"], "invalid_result")
+            interval = _line_range(result["value"]["value"], number)
+            return _detach({"value": {"value": {"kind": "json", "value": interval},
+                                      "sources": result["sources"]}})
         outputs = _detach({"value": result})
         validate_record("Observation", outputs["value"], "invalid_result")
         validate_schema(_CAPTURE if capturing else _TEXT,
@@ -188,6 +233,11 @@ def execute_text(context, inputs):
 def execute_excerpt(context, inputs):
     """Read only the requested code points within a retained selection."""
     return _execute(context, inputs, "excerpt")
+
+
+def execute_line_range(context, inputs):
+    """Return the selection-relative range of one line, excluding its ending."""
+    return _execute(context, inputs, "line_range")
 
 
 def _publication_outputs(runtime, args, refs):

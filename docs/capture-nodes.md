@@ -82,6 +82,35 @@ or an oversized result (`size_limit`) returns no partial Text. Edit the range
 separately and preview again. Editing does not change a prior execution; replay
 of its command ID reads the original receipt rather than running the new range.
 
+## Follow a line number in a retained manifest
+
+When a report cites line 2, publish `plaina.capture_nodes.line_range_definition(code)`
+using the same module Code as Excerpt. Give both readers the **same** tagged
+`capture`. Set Line Range's required `line` to `{"kind":"json","value":2}` and
+connect its `value` directly to Excerpt's `range`. Preview Excerpt to see the
+original line without submitting the report again. To save that Text as an
+occurrence, run Excerpt and read its `execution_output` on port `value`.
+
+Line numbers start at one within the saved selection. CRLF counts as one
+ending; lone CR and LF also end lines. The range excludes the ending. An
+empty line has equal offsets. Empty input has no lines, and a final ending
+does not add a line. A missing line or a value other than a positive integer
+returns `invalid_selection`. Correct `line` and preview again; use a new command
+ID to retain a different excerpt without changing the earlier one.
+
+For a selection beginning at code point 5 with 70,000 `x` characters followed
+by `\r\nA🚀B\rend`, line 2 yields `{"kind":"json","value":{"start":70002,"end":70005}}`.
+Excerpt returns `A🚀B` with absolute Source `[70007,70010)` and the original
+full-body digest. The range carries the saved selection's Source; Runtime adds
+the readers' definition pins.
+
+Line Range is a `read` / `local_read` node. It reads the saved capture once
+without overriding the selection, scanning only as far as needed without
+building all Lines records. The complete internal read must fit Runtime's
+1,048,576-byte JSON limit. Only the range and Sources cross the output port;
+the ordinary 65,536-byte adapter limits still apply to inputs, outputs and
+Excerpt's Text. Neither preview nor historical readback opens the live File.
+
 ## Compose and read
 
 Build a composition with an entry `run` route to Capture.run, then a route from
