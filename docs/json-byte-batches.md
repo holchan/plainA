@@ -48,6 +48,47 @@ independently and remain unchanged. This pure leaf prepares data without sending
 requests, scheduling work or activating any consumer. Count-based Chunk retains
 its separate semantics.
 
+## Locate rows that cannot be sent
+
+Use `batch_fit` before submitting a request. It reports every member that
+exceeds the cap even in an array by itself, in original zero-based order.
+`required_bytes` includes the brackets. It is the minimum cap for that row,
+not the number of additional bytes needed.
+
+```python
+from plaina.json_byte_batches import batch_fit, batch_by_bytes
+
+rows = ["ok", "éé", "\x00", 1]
+assert batch_fit(rows, 6) == [
+    {"position": 1, "required_bytes": 8},
+    {"position": 2, "required_bytes": 10},
+]
+assert batch_fit(rows, 10) == []
+assert batch_by_bytes(rows, 10) == [["ok"], ["éé"], ["\x00"], [1]]
+```
+
+The six-byte review succeeds, but the builder still raises `size_limit`.
+Neither operation drops, splits or truncates a row. Both validate the entire
+request before reporting anything. Invalid bounds, invalid members and aggregate
+limit failures are errors, not rows. The review checks its complete tagged output
+and, before reporting success with no problems, the builder's complete result.
+An empty input fits and produces no batches to select.
+
+Publish `batch_fit_definition(code)` from the same captured module as the
+builder. Connect the same decoded manifest and cap to `input` and `max_bytes`
+on both nodes. The pure review has two tagged JSON outputs: `value` is the
+problem list and `fits` is a boolean. Gate the consumer's **action** on current
+`fits` equal to `true`. Supply its data from Byte batches → Select, not the
+review. For example, Select path `[2]` at ten bytes yields `["\u0000"]`.
+
+Run the review to retain the original cap, input revisions and Sources. Correct
+the manifest or, if the provider allows it, change the cap Text from `6` to
+`10` with a separate revision-checked `state.compare_set`. Preview `fits`,
+then deliberately run the gated composition. Reopen and use `/api/read` on
+the original review's `execution_output` alongside `/api/evaluate` on the
+current `fits` port. Neither read invokes the consumer. See the installed-wheel
+[host scenario](../tests/test_manifest_batch_fit.py) for the capture and wiring.
+
 ## Publish and compose
 
 Use the public Runtime commands and real FileStore captures described in
