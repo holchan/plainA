@@ -398,6 +398,11 @@ def execute_export(context, inputs):
     return _execute(context, inputs, "export")
 
 
+def execute_export_capture(context, inputs):
+    """Export one wired retained capture under the supplied member name."""
+    return _execute(context, inputs, "export_capture")
+
+
 def _export_input_type():
     return {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
             "properties": {"kind": {"const": "json"}, "value": {
@@ -413,13 +418,14 @@ def _execute(context, inputs, operation):
     from plaina.api import ApiError, validate_schema
 
     try:
-        if operation == "export":
-            request = inputs["selections"]["value"]
-            # Validate every selection and Ref before export_archive reads any
-            # retained bytes. The helper preflights all paths and collisions.
-            validate_schema(_export_input_type(), request, "invalid_selection")
-            archive = export_archive(context.runtime, [(item["name"], item["capture"])
-                                                       for item in request["value"]])
+        if operation in {"export", "export_capture"}:
+            if operation == "export_capture":
+                selections = [(inputs["member"]["value"]["value"], inputs["capture"]["value"]["value"])]
+            else:
+                request = inputs["selections"]["value"]
+                validate_schema(_export_input_type(), request, "invalid_selection")
+                selections = [(item["name"], item["capture"]) for item in request["value"]]
+            archive = export_archive(context.runtime, selections)
             value = {"kind": "text", "value": base64.b64encode(archive.data).decode("ascii")}
         else:
             archive = read_archive(context.runtime, inputs["archive"]["value"]["value"])
@@ -439,8 +445,8 @@ def _execute(context, inputs, operation):
 
 def archive_definition(code, operation="text"):
     """Declare an inspectable read leaf using caller-captured source/artifact pins."""
-    if operation not in {"text", "list", "export"}:
-        raise ArchiveError("unsupported_operation", "Archive leaf supports text, list or export")
+    if operation not in {"text", "list", "export", "export_capture"}:
+        raise ArchiveError("unsupported_operation", "Archive leaf supports text, list, export or export_capture")
     if code["entrypoint"] != "execute_" + operation:
         raise ArchiveError("invalid_declaration", "Code entrypoint differs from archive operation")
     ref_type = {"type": "object", "required": ["workspace", "object"], "additionalProperties": False,
@@ -452,19 +458,20 @@ def archive_definition(code, operation="text"):
                 "properties": {"kind": {"const": kind}, "value": payload}}
 
     text_type = value_type("text", {"type": "string"})
-    ports = [{"id": "archive", "direction": "in", "mode": "value", "cardinality": "one",
+    capture_port = "capture" if operation == "export_capture" else "archive"
+    ports = [{"id": capture_port, "direction": "in", "mode": "value", "cardinality": "one",
               "type": value_type("capture", ref_type)}]
     if operation == "export":
         ports = [{"id": "run", "direction": "in", "mode": "action", "cardinality": "one",
                   "type": {"type": "null"}},
                  {"id": "selections", "direction": "in", "mode": "value", "cardinality": "one",
                   "type": _export_input_type()}]
-    if operation == "text":
+    if operation in {"text", "export_capture"}:
         ports.append({"id": "member", "direction": "in", "mode": "value", "cardinality": "one",
                       "type": text_type})
     ports.append({"id": "value", "direction": "out", "mode": "value", "cardinality": "one",
                   "type": value_type("json", {"type": "array"}) if operation == "list" else text_type})
-    if operation in {"list", "text"}:
+    if operation != "export":
         ports.append({"id": "run", "direction": "in", "mode": "action", "cardinality": "one",
                       "type": {"type": "null"}})
     return {"ports": ports, "defaults": {}, "execution": {"behavior": "read", "effects": ["local_read"]},

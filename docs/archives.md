@@ -169,9 +169,10 @@ receipt does not also update another node's references or state.
 
 ## Use archive read nodes
 
-`archive_definition(code, "list" | "text" | "export")` declares stateless read leaves with
-`local_read`. `code` binds the module's retained source capture and SHA256,
-`execute_list`, `execute_text` or `execute_export` entrypoint, and installed wheel artifact SHA256.
+`archive_definition(code, operation)` declares a stateless `local_read` leaf for
+`list`, `text`, `export` or `export_capture`. `code` binds the module's retained
+source capture and SHA256, the matching `execute_<operation>` entrypoint and
+the installed wheel artifact SHA256.
 The example shows how to capture the installed module and create the definition.
 
 List and text take a Capture Value containing base64 ZIP text. The text leaf
@@ -246,6 +247,32 @@ or publication is produced.
 These operations do not provide streaming, interruption/resume, external writes
 or cross-owner transactions. Resource limits do not provide a hostile-code
 sandbox or a latency guarantee.
+
+## Export one saved report
+
+To package one retained File without building a selections array, use
+`archive_definition(code, "export_capture")` with `execute_export_capture`.
+Connect two ordinary value wires:
+
+- Select the earlier **Retain Text** execution's `capture` port with a
+  [saved Capture reader](saved-outputs.md). Connect its `value` to `capture`.
+  Use the capture, not the File ref or the original provider's Text output.
+- Connect a Text node's `value` to `member`, for example `reports/J7.txt`.
+  This is the name inside the ZIP, not a workspace destination.
+
+Preview `value` for canonical base64 ZIP Text. The exporter reads the retained
+UTF-8 bytes, including any saved selection, and preserves CRLF. The observation
+includes the capture source and the wired Text revision. Preview creates no
+File and does not run the provider. Submit `run` to save the export result.
+Editing `member` changes the next export, not that saved result. Unsafe names
+such as `../bad` reject before publication; correct the Text and submit fresh work.
+
+To read the original after reopening, select the export execution's `value`
+with a saved Text reader. Wire it to Retain Text's `content` and explicitly
+retain it as `original.zip.b64`. Select **that** execution's `capture` with
+a saved Capture reader and wire its `value` to the archive `text` leaf's
+`archive` input. Set `member` to the original `reports/J7.txt` and preview
+the report. Both export modes share the same ZIP and observation limits.
 
 ## Compose an export with text consumers
 
