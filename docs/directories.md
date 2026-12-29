@@ -243,8 +243,8 @@ each have a 4096-character limit. Only regular files match. The same tree link,
 replacement, depth and global entry rules apply, including to unrelated entries.
 The optional bounds still default to 256 entries and depth 16.
 
-No match returns `missing_reference`. Two matches return `conflict`: narrow
-`path` to `C:\reports\incoming` and preview again. A denied branch (`conflict`)
+No match returns `missing_reference`. Two matches return `conflict`: compare
+the candidates below or narrow `path` and preview again. A denied branch (`conflict`)
 or exceeded scan bound (`size_limit`) also returns no path, even after a match.
 Resolve the access problem or adjust the root or bounds before continuing.
 
@@ -254,6 +254,38 @@ connect a saved JSON output reader for that registration's `value` to Capture's
 `request` and run Capture. Moving the live file after capture does not change the
 registration's recorded path input or the captured Text. Discovery does not pin
 the native file between these steps.
+
+## Choose between matching paths
+
+Publish `file_candidates_definition(code)` from the same retained module. Its
+`execute_file_candidates` node is a `local_read` with the same strict basename
+request as unique lookup. In Python, call
+`find_file_candidates(root, "manifest.json", max_entries=512)`. With two copies
+under `C:\reports`, the node's `value` port returns:
+
+```json
+{"kind":"json","value":["C:\\reports\\archive\\manifest.json","C:\\reports\\incoming\\manifest.json"]}
+```
+
+The reader keeps only matching regular-file paths, sorted by literal relative
+components, not by the joined strings. No match gives `[]`. Unrelated entries
+still count toward the tree's entry and depth bounds. A 65th match or a tagged
+result over 65,536 bytes gives `size_limit`. A later inaccessible branch gives
+`conflict`, not a partial list. Narrow the root or resolve the access problem.
+
+Wire `value` to Select's `input` with `path` set to tagged JSON `[1]`, then
+wire Select through `json_to_text` to File registration's `path`. This selects
+the incoming path without adding JSON quotes. Preview reads metadata only.
+Run the candidates node explicitly to retain its list. A **current** binding
+scans again at registration: a missing index gives `invalid_index`, but a new
+file can also change which path occupies an index. To choose from the exact
+saved list, feed Select from a saved JSON output reader for that Run's `value`
+instead. Neither route pins the file contents.
+
+Run File registration and then Capture separately as above. After a move and
+reopen, read the candidates Run's `execution_output` and the Capture Ref via
+`/api/read` for the original list and text. Preview the candidates node again
+to see only the paths that still match.
 
 ## Verification
 
@@ -275,7 +307,7 @@ install that wheel into a distinct scratch target using the flags above, and run
 with `PYTHONPATH` selecting that installed target:
 
 ```powershell
-C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -B -m pytest tests/test_directory_tree.py tests/test_directories.py tests/test_workflow_manifest_location.py tests/test_file_reference_action.py -q -p no:cacheprovider
+C:/wt/.venvs/f6b544f6baafc7423dd9/Scripts/python.exe -B -m pytest tests/test_directory_tree.py tests/test_directories.py tests/test_workflow_manifest_location.py tests/test_manifest_candidates.py tests/test_file_reference_action.py -q -p no:cacheprovider
 ```
 
 Native link tests record platform coverage separately. Successful symlink creation
