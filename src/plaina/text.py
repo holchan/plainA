@@ -5,9 +5,11 @@ import re
 from string import Template
 
 from plaina.api import ApiError, detached
+from plaina.definitions import text_definition
 from plaina.serialization import Limits, SerializationError, encode_json, encode_text
 
-__all__ = ["text", "join", "template", "split_text", "split_definition", "execute_split"]
+__all__ = ["text", "join", "template", "split_text", "split_definition", "execute_split",
+           "missing_template_fields", "template_readiness_definition", "execute_template_readiness"]
 
 _SPLIT_LIMITS = Limits(max_bytes=65536)
 _SPLIT_PARTS = 1024
@@ -92,14 +94,7 @@ def join(parts: Sequence[str], separator: str = "") -> str:
     return separator.join(parts)
 
 
-def template(pattern: str, values: Mapping[str, str]) -> str:
-    """Substitute $name or ${name} once; $$ inserts a literal dollar.
-
-    Names are ASCII identifiers, case sensitive. All supplied values must be
-    strings, including unused ones. Missing names or malformed placeholders raise
-    ValueError. Replacement text is never interpreted as another template.
-    Substitution uses only enumerated, validated items, never mapping fallbacks.
-    """
+def _validated_template(pattern: str, values: Mapping[str, str]) -> tuple[Template, dict[str, str]]:
     if not isinstance(pattern, str):
         raise TypeError("pattern must be a string")
     if not isinstance(values, Mapping):
@@ -116,7 +111,54 @@ def template(pattern: str, values: Mapping[str, str]) -> str:
     compiled = Template(pattern)
     if not compiled.is_valid():
         raise ValueError("pattern contains an invalid placeholder; use $$ for a dollar")
+    return compiled, validated
+
+
+def template(pattern: str, values: Mapping[str, str]) -> str:
+    """Substitute $name or ${name} once; $$ inserts a literal dollar.
+
+    Names are ASCII identifiers, case sensitive. All supplied values must be
+    strings, including unused ones. Missing names or malformed placeholders raise
+    ValueError. Replacement text is never interpreted as another template.
+    Substitution uses only enumerated, validated items, never mapping fallbacks.
+    """
+    compiled, validated = _validated_template(pattern, values)
     try:
         return compiled.substitute(validated)
     except KeyError:
         raise ValueError("pattern refers to a missing template value") from None
+
+
+def missing_template_fields(pattern: str, values: Mapping[str, str]) -> list[str]:
+    """List absent Template names once in reference order, without rendering."""
+    compiled, validated = _validated_template(pattern, values)
+    missing = {}
+    for match in compiled.pattern.finditer(pattern):
+        name = match["named"] or match["braced"]
+        if name is not None and name not in validated:
+            missing[name] = None
+    return list(missing)
+
+
+def template_readiness_definition(code):
+    """Declare a pure check on the same input wires as Template."""
+    body = text_definition(code, "template")
+    body["implementation"]["code"]["entrypoint"] = "execute_template_readiness"
+    body["ports"] = [port for port in body["ports"] if port["direction"] == "in"]
+    for name, payload in (("missing", {}), ("ready", {"type": "boolean"})):
+        schema = {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
+                  "properties": {"kind": {"const": "json"}, "value": payload}}
+        body["ports"].append({"id": name, "direction": "out", "mode": "value",
+                              "cardinality": "one", "type": schema})
+    return body
+
+
+def execute_template_readiness(context, inputs):
+    """Report completeness, not permission to execute the connected request."""
+    try:
+        missing = missing_template_fields(inputs["pattern"]["value"]["value"],
+                                          inputs["values"]["value"]["value"])
+    except (TypeError, ValueError):
+        raise ApiError("invalid_result", "Template pattern or values are invalid") from None
+    return {"missing": {"kind": "json", "value": missing},
+            "ready": {"kind": "json", "value": not missing}}
