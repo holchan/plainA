@@ -37,7 +37,7 @@ message `Literal JSON record selection rejected the request`:
 | Code | Meaning |
 | --- | --- |
 | `invalid_command` | Wrong operand or row types, subclasses, unsupported values, cycles or nonfinite numbers |
-| `invalid_selection` | Duplicate selection or a missing field in any row |
+| `invalid_selection` | Duplicate selection, or a missing field in strict Pick |
 | `invalid_utf8` | Malformed Unicode anywhere in the request |
 | `size_limit` | Row/key count, combined serialization, integer conversion or tagged result budget excess |
 
@@ -99,6 +99,58 @@ affects only fresh evaluation/runs. Accepted command replay and saved-output rea
 do not reevaluate source, create occurrences or replace historical evidence.
 Actual workspace close/reopen preserves both successes and failures.
 
+## Check a captured batch before sending
+
+Publish `record_check_definition(code)` from the same captured module as Pick.
+It selects `execute_check_records` and keeps Pick's pure behavior, `run`, `input`
+and `keys` contracts. Its `value` port returns generic tagged JSON with one issue
+per incomplete row. Its `ready` port returns a tagged JSON Boolean, true only
+for an empty report. Both empty records and empty keys produce `[]` and `true`.
+
+```python
+from plaina.json_record_pick import incomplete_records
+
+rows = [{"id": "r1", "path": None}, {"id": "r2"}, {"path": "b"}, {}]
+assert incomplete_records(rows, ["id", "path"]) == [
+    {"index": 1, "missing": ["path"]},
+    {"index": 2, "missing": ["id"]},
+    {"index": 3, "missing": ["id", "path"]}]
+```
+
+Indices are zero-based, in input order. Missing names follow the requested order.
+Present `null`, `false`, zero and empty strings count as present. The same strict
+operand and tagged-result limits apply, including repeated names in the expanded
+report. A malformed later row, duplicate key or overflow refuses both outputs;
+there is no partial report or default readiness.
+
+Use `source.capture` on the registered manifest and set [Capture Text](capture-nodes.md)'s
+`capture` to `{"kind":"capture","value":capture_ref}`. Create a composition with
+`entry_action: "run"` and connect these current-value bindings:
+
+```text
+Capture Text.value -> Decode JSON.input
+Decode JSON.value -> Check.input and Pick.input
+Decode JSON (text input: ["id","path"]).value -> Check.keys and Pick.keys
+Pick.value -> Send.in.batch
+```
+
+Route `$entry.run` to `Send.run` with
+`{"source":{"child":"check","port":"ready"},"equals":true}` as the gate.
+Use an [external operation](external-nodes.md) with a generic JSON `batch` input;
+its capability and preconditions are separate from readiness. Preview `Check.value`
+with `POST /api/evaluate` (no command). Submit `Check.run` to retain the report
+and its inputs. With the example rows, submitting the composition skips Send
+without demanding Pick. Asking Pick directly still fails `invalid_selection`.
+
+Correct the file, capture it again and use `graph.edit` to change Capture Text's
+`capture` setting. For example, supply the missing fields with `false`, `"r3"`
+and `{"id":"r4","path":""}` respectively. Check now returns `[]` and `true`.
+Submit `Pick.run` to retain the projection if desired. Only a fresh composition
+submission routes the operation in this workflow. Read the old report through
+`execution_output` and inspect the selector and operation inputs after reopening:
+their Sources distinguish the two captures. Replaying the accepted command ID
+returns the receipt without sending again.
+
 ## Execute the example and checks
 
 `tests/test_json_record_pick.py` exercises this composition and correction through
@@ -113,9 +165,11 @@ Set `PYTHONPATH` to that target and run from the checkout (never install into th
 shared dependency environment):
 
 ```powershell
-python -m pytest tests/test_json_record_pick.py -q
+python -B -m pytest tests/test_json_record_pick.py tests/test_incomplete_manifest_rows.py -q -p no:cacheprovider
 ```
 
 The suite requires installed candidate imports and builds an additional isolated
 wheel for provenance checks. To execute only the documented composition and
 correction examples, add `-k "editable_composition or editable_later_row"`.
+Use `-k test_incomplete_manifest_rows` for the batch checks, including loopback
+preview, a separately bound scripted provider and readback without capabilities.
