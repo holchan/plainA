@@ -1,19 +1,23 @@
-"""Derive a catalog request from one revision of a connected placement."""
+"""Derive connected-port requests and review a pinned replacement's input supply."""
 
 from plaina.api import ApiError, detached, encode, validate_record, validate_schema
 from plaina.catalog import MAX_REQUEST_BYTES, catalog_definition
 
 
 _NAME = {"type": "string", "minLength": 1}
+_REF = {"type": "object", "required": ["workspace", "object"], "additionalProperties": False,
+        "properties": {"workspace": _NAME, "object": _NAME}}
 _SELECTOR = {
     "type": "object", "required": ["kind", "value"], "additionalProperties": False,
     "properties": {"kind": {"const": "json"}, "value": {
         "type": "object", "required": ["composition", "expected_revision", "child"],
         "additionalProperties": False,
-        "properties": {"composition": {
-            "type": "object", "required": ["workspace", "object"], "additionalProperties": False,
-            "properties": {"workspace": _NAME, "object": _NAME}},
-            "expected_revision": _NAME, "child": _NAME}}}}
+        "properties": {"composition": _REF, "expected_revision": _NAME, "child": _NAME}}}}
+_CANDIDATE = {
+    "type": "object", "required": ["kind", "value"], "additionalProperties": False,
+    "properties": {"kind": {"const": "json"}, "value": {
+        "type": "object", "required": ["ref", "revision"], "additionalProperties": False,
+        "properties": {"ref": _REF, "revision": _NAME}}}}
 
 
 def placement_ports_definition(code):
@@ -27,6 +31,19 @@ def placement_ports_definition(code):
          "type": detached(_SELECTOR)},
         dict(ports["request"], direction="out"),
         dict(ports["value"], id="placement")]
+    return declaration
+
+
+def replacement_input_gaps_definition(code):
+    """Declare a local read of authored supply for one exact candidate."""
+    declaration = catalog_definition(code)
+    declaration["implementation"]["code"]["entrypoint"] = "execute_replacement_input_gaps"
+    ports = {port["id"]: port for port in declaration["ports"]}
+    declaration["ports"] = [
+        ports["run"],
+        dict(ports["request"], id="selector", type=detached(_SELECTOR)),
+        dict(ports["request"], id="candidate", type=detached(_CANDIDATE)),
+        ports["value"]]
     return declaration
 
 
@@ -50,8 +67,9 @@ def _definition(runtime, pinned):
     return snapshot["body"]
 
 
-def _required_ports(graph, owner_ports, child, declared):
+def _connected_ports(graph, owner_ports, child, declared):
     roles = set()
+    suppliers = {}
 
     def include(endpoint, direction, mode="value"):
         if endpoint["child"] == child:
@@ -64,12 +82,16 @@ def _required_ports(graph, owner_ports, child, declared):
     for binding in graph["bindings"]:
         include(binding["source"], "out")
         include(binding["target"], "in")
+        if binding["target"]["child"] == child:
+            suppliers[binding["target"]["port"]] = "binding"
     for route in graph["actions"]:
         include(route["target"], "in", "action")
         include_gate(route["gate"])
     for port in owner_ports:
         for exposure in graph["exposed"].get(port["id"], []):
             include(exposure["source"], port["direction"])
+            if port["direction"] == "in" and exposure["source"]["child"] == child:
+                suppliers.setdefault(exposure["source"]["port"], "owner_exposure")
             include_gate(exposure["gate"])
 
     required = [port for port in declared
@@ -78,19 +100,14 @@ def _required_ports(graph, owner_ports, child, declared):
         raise ApiError("integrity_error", "Connected endpoints differ from declared child ports")
     if not 1 <= len(required) <= 32:
         raise ApiError("invalid_selection", "Select a placement with 1..32 connected ports")
-    return required
+    return required, suppliers
 
 
-def execute_placement_ports(context, inputs):
-    """Read a placement without loading its implementation or querying the catalog."""
-    if type(inputs) is not dict or set(inputs) != {"selector"}:
-        raise ApiError("invalid_selection", "One placement selector is required")
-    observation = inputs["selector"]
+def _placement(runtime, observation):
     validate_record("Observation", observation, "invalid_selection")
     validate_schema(_SELECTOR, observation["value"], "invalid_selection")
     selector = detached(observation["value"]["value"])
     composition, child = selector["composition"], selector["child"]
-    runtime = context.runtime
     owner = _inspect(runtime, composition)["body"]
     if (owner.get("kind") != "instance" or owner.get("implementation_kind") != "composition"):
         raise ApiError("invalid_selection", "Select a composition instance")
@@ -116,12 +133,55 @@ def execute_placement_ports(context, inputs):
             or placed.get("definition") != pinned):
         raise ApiError("integrity_error", "Selected child does not match the owner graph")
 
-    required = _required_ports(graph, owner_definition["ports"], child, definition["ports"])
+    required, suppliers = _connected_ports(graph, owner_definition["ports"], child, definition["ports"])
+    placement = {**selector, "instance": instance, "definition": pinned,
+                 "owner_definition": owner["definition"]}
+    return placement, required, suppliers, selected["settings"]
+
+
+def execute_placement_ports(context, inputs):
+    """Read a placement without loading its implementation or querying the catalog."""
+    if type(inputs) is not dict or set(inputs) != {"selector"}:
+        raise ApiError("invalid_selection", "One placement selector is required")
+    placement, required, _, _ = _placement(context.runtime, inputs["selector"])
     request = {"kind": "json", "value": {"required_ports": required}}
     if len(encode(request)) > MAX_REQUEST_BYTES:
         raise ApiError("size_limit", "Connected ports exceed the catalog request limit")
-    placement = {**selector, "instance": instance, "definition": pinned,
-                 "owner_definition": owner["definition"]}
-    sources = [{"kind": "definition", **reference} for reference in (owner["definition"], pinned)]
+    sources = [{"kind": "definition", **placement[key]} for key in ("owner_definition", "definition")]
     return {"request": {"value": request, "sources": sources},
             "placement": {"value": {"kind": "json", "value": placement}, "sources": sources}}
+
+
+def execute_replacement_input_gaps(context, inputs):
+    """Compare declarations without resolving inputs or loading either implementation."""
+    if type(inputs) is not dict or set(inputs) != {"selector", "candidate"}:
+        raise ApiError("invalid_selection", "A placement selector and candidate pin are required")
+    observation = inputs["candidate"]
+    validate_record("Observation", observation, "invalid_selection")
+    validate_schema(_CANDIDATE, observation["value"], "invalid_selection")
+    candidate = detached(observation["value"]["value"])
+    definition = _definition(context.runtime, candidate)
+    placement, required, suppliers, overrides = _placement(context.runtime, inputs["selector"])
+    shapes = {encode(port) for port in definition["ports"]}
+    if any(encode(port) not in shapes for port in required):
+        raise ApiError("invalid_selection", "Candidate does not match all connected ports")
+
+    inventory = []
+    for port in definition["ports"]:
+        if port["direction"] != "in" or port["mode"] != "value" or port["cardinality"] != "one":
+            continue
+        key = port["id"]
+        if key in suppliers:
+            source = suppliers[key]
+        elif key in overrides:
+            source = "authored_override"
+        elif key in definition["defaults"]:
+            source = "candidate_default"
+        else:
+            source = "missing"
+        inventory.append({"port": key, "source": source})
+    report = {**placement, "candidate": candidate, "inputs": inventory,
+              "missing": [item["port"] for item in inventory if item["source"] == "missing"]}
+    sources = [{"kind": "definition", **report[key]}
+               for key in ("owner_definition", "definition", "candidate")]
+    return {"value": {"value": {"kind": "json", "value": report}, "sources": sources}}

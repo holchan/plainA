@@ -60,6 +60,56 @@ and `owner_definition`. To keep a **shortlist**, separately submit the catalog
 node's `run` and read its `value` output. That action resolves the request
 again. Neither action plays Report or changes previously retained evidence.
 
+## Check what a shortlisted replacement still needs
+
+Publish `replacement_input_gaps_definition(code)` from the same retained module
+and place it outside the composition being checked. Give it the same `selector`
+and a `candidate` input containing **one exact DefinitionRef** from a shortlist
+entry, not the whole entry:
+
+```python
+settings = {"selector": selector,
+            "candidate": {"kind": "json", "value": entry["definition"]}}
+```
+
+Preview the reader's `value` port with `/api/evaluate`. This `read`/`local_read`
+node checks the selected revision and compares every connected port's complete
+shape against the candidate. It neither queries the catalog nor runs providers.
+A changed wire can make the selector stale (HTTP 409 `conflict`); inspect the
+owner again and refresh the selector. A mismatched connected port returns
+`invalid_selection`, not a partial report. Use a matching candidate instead.
+
+The tagged JSON result includes the placement fields above, the `candidate`
+pin, and two lists in candidate declaration order. For example:
+
+```json
+{
+  "inputs": [
+    {"port":"binding", "source":"candidate_default"},
+    {"port":"preconditions", "source":"authored_override"},
+    {"port":"in.manifest", "source":"binding"},
+    {"port":"in.region", "source":"missing"}
+  ],
+  "missing": ["in.region"]
+}
+```
+
+Only single value inputs appear. A binding or `owner_exposure` takes precedence
+over a child setting, which takes precedence over a candidate default. Outgoing
+defaults do not transfer. An exposure describes a route from an owner input,
+not a promise that a value is available. The reader does not resolve wires,
+disclose settings, validate their values, or predict approval or Run success.
+
+To preserve the comparison, submit **the reader's** `run` and keep its execution
+Ref. Read `value` via `/api/read` with `kind: execution_output`; definition
+Sources identify the owner, placed definition, candidate and reader. To supply
+the region, use a `graph.edit` `settings` edit on the selected child, retaining
+its existing authored preconditions and adding `"in.region":{"kind":"text",
+"value":"west"}`. Refresh the reader's selector. After reopening, the old
+output still lists `in.region`; a new preview shows `"missing":[]`.
+
+## Adopt separately
+
 For adoption, choose a returned DefinitionRef deliberately and issue the
 existing `graph.edit` `adopt` operation with the owner's current
 `expected_revision`. The runtime validates the new placement; a stale revision
