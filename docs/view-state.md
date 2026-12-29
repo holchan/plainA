@@ -159,6 +159,55 @@ returns its original receipt. Reopen and inspect either execution independently
 of the current file. The node reuses the direct store's nonregular/FIFO behavior
 below; it adds no OS latency guarantee.
 
+## Reopen workflow tabs by identity
+
+If your host saves top-level composition object IDs as tab IDs, retain this
+module as for the ordinary reader and place `workflow_tabs_definition(code)`
+in a separate review composition. This `read` / `local_read` leaf uses the
+same `run` and `request` ports. Set `request` to tagged JSON with exactly
+`path` (absolute native path), `workspace` (the open workspace ID) and
+`expected_revision` (the non-null revision from a saved view):
+
+```json
+{"kind":"json","value":{"path":"C:\\work\\example\\view.json","workspace":"workspace-example","expected_revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+```
+
+Use the placed reader's Ref, not the review composition's Ref. An embedding
+on the loopback host can open the strip without a command:
+
+```js
+import {mountTabs} from '/tabs.js';
+
+async function openTabs(reader, container, onChange) {
+  const response = await fetch('/api/evaluate', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({port: {node: reader, port: 'tabs'}, frame: null}),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error.message);
+  return mountTabs({container, state: result.value.value, onChange});
+}
+```
+
+`tabs` contains exactly `{tabs: [{id, title}], activeId}` in saved order.
+Titles come from current `Runtime.inspect` results, not catalogue order or
+saved labels. To open a selection, inspect `{workspace, object: activeId}`
+even when titles match. A saved empty view gives `[]` and `null`. The other
+tagged JSON ports are `revision` (view revision) and `observed` (ordered
+`{ref, revision}` pairs for the inspected instances). Each HTTP evaluation
+reads afresh; separate evaluations and sequential inspections do not form
+an atomic workspace snapshot. The complete output map shares the reader's
+65,536-byte adapter budget. Oversize results fail rather than truncate.
+
+Keep the current strip on failure. An absent or stale view returns `conflict`:
+read the file again and explicitly choose its revision. Correct a foreign
+workspace or non-root selection (`invalid_selection`), missing target
+(`missing_reference`) or nonempty view without an active ID (`invalid_state`)
+before evaluating again. Only pass a successful new state to `strip.setState`.
+No evaluation saves the selection, runs a workflow or contacts its provider.
+The v1 format and ordinary opaque-ID reader are unchanged. The static shell
+does not automatically restore this view or its closed-tab history.
+
 ## Explicitly publish a composed presentation
 
 `save_definition(code)` uses the same retained module Code record as the reader
@@ -319,6 +368,12 @@ required; network shares, cloud synchronization, hostile writers and transaction
 spanning presentation and workspace records are unsupported.
 
 ## Verification
+
+With checkout `src` on `PYTHONPATH`, run `python -B -m pytest -q -p no:cacheprovider tests/test_workflow_tab_resolution.py`.
+This builds a temporary wheel installation and requires Node with WebSocket
+and headless Chrome (`PLAINA_BROWSER` can select the executable). It checks
+renamed and identical report titles through the reopened host, real pointer
+and keyboard selection, refusal and recovery, and unchanged views and SQLite.
 
 From a checkout with this package importable and pytest installed:
 

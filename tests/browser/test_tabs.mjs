@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, beforeEach, test } from 'node:test';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { access, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -17,9 +17,11 @@ const assets = installedAssets || fileURLToPath(new URL('src/plaina/web/', root)
 const moduleURL = installedAssets ? '/tabs.js' : '/src/plaina/web/tabs.js';
 const styleURL = installedAssets ? '/tabs.css' : '/src/plaina/web/tabs.css';
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-let server, browser, profile, cdp, origin;
+let server, browser, profile, cdp, fixtureOrigin;
 let browserExited;
 const browserErrors = [];
+const workflow = process.env.PLAINA_WORKFLOW_TABS && JSON.parse(process.env.PLAINA_WORKFLOW_TABS);
+const requests = [];
 
 class CDP {
   constructor(socket) {
@@ -28,6 +30,7 @@ class CDP {
     this.pending = new Map();
     socket.addEventListener('message', event => {
       const value = JSON.parse(event.data);
+      if (value.method === 'Network.requestWillBeSent') requests.push(value.params.request.url);
       if (value.method === 'Runtime.exceptionThrown') browserErrors.push(value.params.exceptionDetails.text);
       if (!value.id) return;
       const request = this.pending.get(value.id);
@@ -115,10 +118,8 @@ before(async () => {
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  origin = `http://127.0.0.1:${server.address().port}`;
-  const scratch = process.platform === 'win32' ? 'C:/tmp' : tmpdir();
-  await mkdir(scratch, {recursive:true});
-  profile = await mkdtemp(join(scratch, 'plaina-tabs-browser-'));
+  fixtureOrigin = `http://127.0.0.1:${server.address().port}`;
+  profile = await mkdtemp(join(tmpdir(), 'tabs-'));
   browser = spawn(await executable(), [
     '--headless=new', '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', '--remote-debugging-address=127.0.0.1',
@@ -169,9 +170,18 @@ after(async () => {
   assert.deepEqual(browserErrors, [], 'No uncaught browser exceptions');
 });
 
-beforeEach(async () => {
+beforeEach(async context => {
+  const reopen = context.name === 'reopen saved workflow tabs';
+  const origin = reopen ? workflow.origin : fixtureOrigin;
+  if (reopen) await cdp.call('Network.enable');
   await cdp.call('Page.navigate', { url: `${origin}/` });
   await until(() => cdp.evaluate(`location.origin === ${JSON.stringify(origin)} && document.readyState === 'complete'`), 'Fixture failed to load.');
+  if (reopen) {
+    const {root} = await cdp.call('DOM.getDocument', {depth: 0});
+    await until(async () => (await cdp.call('DOM.querySelector', {
+      nodeId: root.nodeId, selector: 'main',
+    })).nodeId, 'Installed workspace failed to mount.');
+  }
   await cdp.evaluate(`(async () => {
     window.mountTabs = (await import(${JSON.stringify(moduleURL)})).mountTabs;
     window.initial = {tabs: [
@@ -218,6 +228,123 @@ const focused = () => cdp.evaluate(`[document.activeElement.dataset.action, docu
 const latest = () => cdp.evaluate('changes.at(-1)');
 const order = (mount = '#first') => cdp.evaluate(`Array.from(
   document.querySelectorAll(${JSON.stringify(`${mount} [role="tab"]`)}), el => el.dataset.id)`);
+
+async function requestWorkflow(path, body) {
+  const response = await fetch(path, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+  });
+  const data = await response.json();
+  if (response.ok && body.port?.port === 'tabs') {
+    if (window.strip) {
+      window.strip.setState(data.value.value);
+    } else {
+      window.view.destroy();
+      const container = document.createElement('main');
+      container.id = 'first';
+      document.body.replaceChildren(container);
+      window.strip = window.mountTabs({container, state: data.value.value,
+        onChange: next => window.changes.push(next)});
+    }
+  }
+  return {status: response.status, data};
+}
+
+function observeStrip() {
+  const tabs = [...document.querySelectorAll('.plaina-tabs [role="tab"]')];
+  const active = document.querySelector('.plaina-tabs [role="tab"][aria-selected="true"]');
+  return {
+    headers: tabs.map(tab => ({id: tab.dataset.id, title: tab.textContent})),
+    title: active.textContent,
+    changes: window.changes.map(change => change.activeId),
+    boxes: tabs.map(tab => {
+      const {x, y, width, height} = tab.getBoundingClientRect();
+      const hit = document.elementFromPoint(x + width / 2, y + height / 2);
+      return {x, y, width, height, hit: hit === tab && tab.dataset.id};
+    }),
+  };
+}
+
+if (workflow) test('reopen saved workflow tabs', async () => {
+  const {origin, roots, readers, failures, revision, screenshot} = workflow;
+  const ids = roots.map(root => root.ref.object);
+  const headers = roots.map(({ref, title}) => ({id: ref.object, title}));
+  const expected = {tabs: headers, activeId: ids[1]};
+  const {root} = await cdp.call('DOM.getDocument', {depth: 0});
+  const {object} = await cdp.call('DOM.resolveNode', {nodeId: root.nodeId});
+  async function inPage(callback, ...args) {
+    const response = await cdp.call('Runtime.callFunctionOn', {
+      objectId: object.objectId, functionDeclaration: callback.toString(),
+      arguments: args.map(value => ({value})), awaitPromise: true, returnByValue: true,
+    });
+    if (response.exceptionDetails) {
+      throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text);
+    }
+    return response.result.value;
+  }
+  const resolve = (name, port = 'tabs') => inPage(requestWorkflow, '/api/evaluate',
+    {port: {node: readers[name], port}, frame: null});
+  async function inspectSelection(index) {
+    const {ref, child, revision} = roots[index];
+    const id = await selected();
+    assert.equal(id, ref.object);
+    const result = await inPage(requestWorkflow, '/api/inspect', {workspace: ref.workspace, object: id});
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.data.ref, ref);
+    assert.equal(result.data.revision, revision);
+    assert.deepEqual(result.data.body.children.workflow, child);
+    const nested = await inPage(requestWorkflow, '/api/inspect', child);
+    assert.equal(nested.status, 200);
+    assert.deepEqual(nested.data.ref, child);
+    assert.deepEqual(nested.data.body.owner, ref);
+    return nested.data.body.children.external;
+  }
+  const result = await resolve('saved');
+  assert.equal(result.status, 200, JSON.stringify(result.data));
+  assert.deepEqual(result.data.value, {kind: 'json', value: expected});
+  assert.equal(result.data.value.value.tabs[1].title, 'Report revised');
+  assert.deepEqual((await resolve('saved', 'revision')).data.value, {kind: 'json', value: revision});
+  assert.deepEqual((await resolve('saved', 'observed')).data.value,
+    {kind: 'json', value: roots.map(({ref, revision}) => ({ref, revision}))});
+  const rendered = await inPage(observeStrip);
+  assert.deepEqual(rendered.headers, headers);
+  assert.equal(rendered.title, 'Report revised');
+  const {boxes} = rendered;
+  assert.deepEqual(boxes.map(box => box.hit), ids);
+  assert.ok(boxes.every(box => box.width > 0 && box.height > 0 && box.x >= 0 && box.y >= 0));
+  assert.ok(boxes[0].x + boxes[0].width <= boxes[1].x);
+  const image = await cdp.call('Page.captureScreenshot');
+  await writeFile(screenshot, Buffer.from(image.data, 'base64'));
+  const second = await inspectSelection(1);
+  await click(tab(ids[0]));
+  const first = await inspectSelection(0);
+  assert.ok(first && second);
+  assert.notDeepEqual(first, second);
+  await key('ArrowRight');
+  assert.deepEqual(await focused(), ['activate', ids[1]]);
+  assert.deepEqual(await inspectSelection(1), second);
+  await key('ArrowLeft');
+  assert.deepEqual(await inspectSelection(0), first);
+  for (const [name, [status, code]] of Object.entries(failures)) {
+    const failure = await resolve(name);
+    assert.equal(failure.status, status, JSON.stringify(failure));
+    assert.deepEqual(Object.keys(failure.data), ['error']);
+    assert.equal(failure.data.error.code, code);
+    assert.deepEqual((await inPage(observeStrip)).headers, headers);
+    assert.equal(await selected(), ids[0]);
+  }
+  assert.equal((await resolve('saved')).status, 200);
+  assert.equal(await selected(), ids[1]);
+  assert.deepEqual((await inPage(observeStrip)).changes, [ids[0], ids[1], ids[0]]);
+  const paths = requests.map(url => {
+    assert.equal(new URL(url).origin, origin);
+    return new URL(url).pathname;
+  });
+  assert.ok(paths.includes('/tabs.js') && paths.includes('/tabs.css'));
+  const api = paths.filter(path => path.startsWith('/api/'));
+  assert.equal(api.filter(path => path === '/api/command').length, 0);
+  assert.deepEqual([...new Set(api)], ['/api/evaluate', '/api/inspect']);
+  console.log(JSON.stringify({origin, headers, boxes, api, screenshot}));
+});
 
 test('mount renders accessible literal titles without taking focus or changing caller state', async () => {
   assert.equal(await cdp.evaluate('changes.length'), 0);
