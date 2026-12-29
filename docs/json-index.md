@@ -18,6 +18,47 @@ assert index_records([
 }
 ```
 
+## Find conflicts before sending a manifest
+
+Use `plaina.json_index.index_conflicts(records, path)` to locate every row to
+review without copying its payload into the report. Positions are zero-based
+in the supplied array. Only repeated strings appear, in order of **first**
+appearance, with all positions including identical rows.
+
+```python
+from plaina.json_index import index_conflicts
+
+rows = [{"id": key} for key in "ABABAC"]
+assert index_conflicts(rows, ["id"]) == [
+    {"key": "A", "positions": [0, 2, 4]},
+    {"key": "B", "positions": [1, 3]},
+]
+```
+
+Publish `conflict_definition(code)` from the same retained `json_index` module
+as Index. This separate pure leaf takes the same `input` and `path`. Its
+`conflicts` output is tagged generic JSON; `unique` is a tagged JSON boolean,
+true only for a valid array with no repeated keys (including an empty array).
+Missing or non-string keys and malformed rows refuse the whole check, even
+after an earlier collision. Index itself still rejects duplicates.
+
+1. Connect retained Text to Decode JSON. Wire its current `value` to both the
+   check's `input` and the operation's rows input. Set `path` to tagged `["id"]`.
+2. Gate the composition's action edge to the operation with
+   `{"source":{"child":"check","port":"unique"},"equals":true}`. Evaluate
+   either check port to preview. Submit the check's own `run` to retain both
+   outputs and their Sources without sending. Running the composition with
+   duplicates skips the operation; a failed check fails the frame.
+3. Retain the corrected manifest and change the upstream capture selection
+   with `state.compare_set` against the observed revision. Preview `[]` and
+   `true`, then explicitly submit a new composition frame. The gate reads
+   current data, not a saved decision. After reopen, read `execution_output`
+   for the original check to review its positions and original capture and
+   definition revisions without resubmitting anything.
+
+Uniqueness does not check other provider requirements or guarantee the larger
+Index output will fit. The gate controls this route, not independent actions.
+
 ## Literal selection and limits
 
 Records must be a built-in list of at most 1024 built-in objects. The path must
@@ -35,7 +76,7 @@ fails for any nonempty list. `[]` returns `{}` after validating the supplied pat
 
 The complete combined `{"records": records, "path": path}` is validated and
 detached before traversal, including all unselected fields and later records.
-The complete tagged output `{"kind":"json","value":lookup}` must fit the same
+The complete tagged lookup or conflict list must fit the same
 public `Limits(max_bytes=65536, max_depth=16, max_values=16384)`. These inclusive
 limits count UTF-8 wire bytes, container depth and value occurrences, including
 object keys. Repeating a selected string as an output key can exceed the output
@@ -167,10 +208,12 @@ installs outside the shared dependency environment. Set `PYTHONPATH` to that
 target, then run from the checkout with the configured interpreter:
 
 ```text
-python -m pytest tests/test_json_index.py -q
+python -B -m pytest -q -p no:cacheprovider tests/test_json_index.py tests/test_manifest_id_conflicts.py
 ```
 
 The suite refuses source-tree execution, verifies installed candidate source-byte
 equality and artifact identity, publishes real FileStore captures, and exercises
 complete validation, literal keys/types, independent SQLite readback, editable
 composition, capture, duplicate correction, oversized output and reopen/replay.
+The manifest scenario uses loopback HTTP for preview and readback and an
+explicit Runtime with a scripted provider for gated submissions, not a live service.
