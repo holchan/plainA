@@ -1,9 +1,11 @@
-"""Resolve a command decision into a saved-output request or a publication pair."""
+"""Recover saved outputs, publications and external registrations without replay."""
 
+from pathlib import Path
 import re
 
-from plaina.api import ApiError, detached, validate_record
+from plaina.api import ApiError, detached, encode, validate_record
 from plaina.serialization import Limits, SerializationError, decode_json, encode_json
+from plaina.sources import SourceError, reference_definition
 
 
 _REQUEST_LIMITS = Limits(max_bytes=65536, max_depth=16, max_values=16384)
@@ -16,12 +18,12 @@ def _port(name, direction, payload, kind="json"):
             "mode": "value", "cardinality": "one"}
 
 
-def _definition(code, entrypoint, outputs):
+def _definition(code, entrypoint, outputs, *, input_name="request"):
     code = detached(code)
     code["entrypoint"] = entrypoint
     return {
         "ports": [
-            _port("request", "in", {}),
+            _port(input_name, "in", {}),
             {"id": "run", "direction": "in", "type": {"type": "null"},
              "mode": "action", "cardinality": "one"},
             _port("decision", "out", {}),
@@ -38,6 +40,13 @@ def _definition(code, entrypoint, outputs):
 def receipt_selection_definition(code):
     """Declare an inert local read using a retained copy of this module."""
     return _definition(code, "execute", [_port("selection", "out", {})])
+
+
+def registration_readback_definition(code):
+    """Declare an execution-keyed registration check with a Capture request output."""
+    return _definition(code, "execute_registration", [
+        _port("value", "out", {}), _port("request", "out", {}),
+    ], input_name="execution")
 
 
 def publication_receipt_definition(code):
@@ -195,3 +204,82 @@ def execute_publication(context, inputs):
         for name, kind in (("file", "ref"), ("capture", "capture")):
             outputs[name] = {"value": {"kind": kind, "value": pair[name]}, "sources": observation["sources"]}
     return _bounded(outputs)
+
+
+def _check_registration_pin(runtime, closure, owner, pin):
+    captured = _inspect_snapshot(runtime, closure)
+    body = captured["body"]
+    if (captured["ref"] != closure or type(body) is not dict or body.get("kind") != "closure"
+            or type(body.get("nodes")) is not dict):
+        raise ApiError("integrity_error", "Invalid registration closure")
+    node = body["nodes"].get(owner["object"])
+    instance = node.get("instance") if type(node) is dict else None
+    if (type(instance) is not dict or node.get("ref") != owner or instance.get("kind") != "instance"
+            or instance.get("definition") != pin or instance.get("implementation_kind") != "python"):
+        raise ApiError("integrity_error", "Registration target differs from its execution pin")
+    definition = _inspect_snapshot(runtime, pin["ref"])
+    declared = definition["body"]
+    validate_record("Definition", declared, "integrity_error")
+    if (definition["ref"] != pin["ref"] or definition["revision"] != pin["revision"]
+            or encode(declared) != encode(node.get("definition"))):
+        raise ApiError("integrity_error", "Registration definition differs from its execution pin")
+    code = declared["implementation"].get("code")
+    if (code is None or code["source"]["workspace"] != owner["workspace"]
+            or encode(declared) != encode(reference_definition(code))):
+        raise ApiError("invalid_selection", "Expected the pinned File reference action")
+
+
+def _registration_action(runtime, execution):
+    snapshot = _inspect_snapshot(runtime, execution)
+    action = snapshot["body"]
+    validate_record("Execution", action, "invalid_selection")
+    owner = action["target"]["node"]
+    refs = (owner, action["definition"]["ref"], action["closure"])
+    if snapshot["ref"] != execution or any(ref["workspace"] != execution["workspace"] for ref in refs):
+        raise ApiError("integrity_error", "Registration execution references do not match")
+    inputs = _bounded(action["inputs"], request=True)
+    if (action["target"]["port"] != "run" or set(inputs) != {"path"}
+            or inputs["path"]["value"]["kind"] != "text"):
+        raise ApiError("invalid_selection", "Expected a File reference action with one Text path")
+    path = inputs["path"]["value"]["value"]
+    if len(path) > 4096 or "\x00" in path or not Path(path).is_absolute():
+        raise ApiError("invalid_selection", "Expected an absolute registration path")
+    _check_registration_pin(runtime, action["closure"], owner, action["definition"])
+    return action, owner, path
+
+
+def execute_registration(context, inputs):
+    """Read independent dispatch, command and FileStore evidence for one occurrence."""
+    inputs = _bounded(inputs, request=True)
+    if type(inputs) is not dict or set(inputs) != {"execution"}:
+        raise ApiError("invalid_selection", "Expected only the registration execution")
+    execution = _json(inputs["execution"], "invalid_selection")
+    validate_record("Ref", execution, "invalid_selection")
+    action, owner, path = _registration_action(context.runtime, execution)
+    command_id = "reference:" + execution["object"]
+    lookup = {"workspace": execution["workspace"], "command_id": command_id}
+    decision, accepted = _read_decision(context, lookup)
+    receipt = decision["value"]["value"]["receipt"]
+    try:
+        registered = context.runtime.sources.reference_result(command_id, owner=owner, path=path)
+    except SourceError as error:
+        raise ApiError(error.error["code"], "Cannot verify the original File registration",
+                       error.error["refs"]) from error
+    if registered is not None:
+        if type(registered) is not dict or set(registered) != {"file"}:
+            raise ApiError("integrity_error", "Invalid registration result")
+        validate_record("Ref", registered["file"], "integrity_error")
+        if (registered["file"]["workspace"] != execution["workspace"]
+                or (receipt and receipt["disposition"] == "accepted" and accepted != registered)):
+            raise ApiError("integrity_error", "File registration evidence disagrees")
+    report = {"execution": execution, "target": action["target"], "definition": action["definition"],
+              "status": action["status"], "dispatch": action["dispatch"], "command_id": command_id,
+              "inner_disposition": receipt["disposition"] if receipt else None,
+              "registration": "registered" if registered else "unknown"}
+    values = {"value": report, "ready": registered is not None}
+    if registered is not None:
+        values["request"] = registered
+    sources = [{"kind": "definition", **action["definition"]}]
+    outputs = {name: {"value": {"kind": "json", "value": value}, "sources": sources}
+               for name, value in values.items()}
+    return _bounded({"decision": decision, **outputs})
