@@ -146,10 +146,56 @@ with null outputs. Select may instead refuse before admission while resolving
 its inputs. Reopen, correct the Text, then submit fresh command IDs. Read the
 old execution by its original Ref to inspect the failure; do not rerun the report.
 
+## Check a manifest against a saved job
+
+Publish `checklist_definition(code)` from the same installed module capture.
+This pure leaf (`execute_checklist`) takes two generic tagged JSON inputs,
+`document` and `pointers`. Its generic JSON `value` is an array with one record
+per address, in order, including duplicates. `""` denotes the root even when
+the document is null. An empty list returns `[]`.
+
+1. Capture a UTF-8 File containing
+   `["/native/status","/native/outputs","/native/outputs/report"]`.
+   Set the [capture Text reader](capture-nodes.md)'s `capture` to the tagged
+   capture Ref. Connect its `value` to Decode JSON's `input`, then Decode
+   JSON's `value` to `pointers`. Editing the File does not change that capture.
+2. Set the [saved JSON reader](saved-outputs.md)'s `request` to tagged JSON
+   with the original execution Ref and `"port":"evidence"`, not `out.report`.
+   Wire its `value` to `document`. Connect the checklist's `value` to
+   [Projection](json-projection.md)'s `input` and set `path` to tagged JSON
+   `["present"]`. Use current-value wires.
+3. Preview Projection. With `native.status` equal to `"accepted"` and
+   `native.outputs` equal to null, the result is `[true,true,false]`.
+   Run the checklist itself to save these records:
+
+```json
+[
+  {"pointer":"/native/status","present":true,"path":["native","status"]},
+  {"pointer":"/native/outputs","present":true,"path":["native","outputs"]},
+  {"pointer":"/native/outputs/report","present":false,"path":null}
+]
+```
+
+The checklist only walks supplied JSON. It never follows a handle. Array
+indices become integers; object keys such as `"0"` remain strings. Where the
+single resolver would raise `invalid_selection`, the checklist reports
+`present:false` with a null path. A malformed escape such as `/bad~2` or a
+non-string instead fails the entire run. Capture a corrected manifest, change
+the capture Ref and run with a new command ID; no prefix was saved.
+
+To check for a later result, explicitly inspect the original job with its
+provider, then change the saved reader's execution Ref to that inspection's
+Ref. If `native.outputs.report` now exists, the same manifest projects to
+`[true,true,true]`. Run the checklist again to retain a second result. After
+reopening, read `execution_output` with the **first checklist execution Ref**
+and port `value` for the original records. Neither preview nor historical
+readback invokes or inspects the provider.
+
 ## Limits and failure recovery
 
-The complete tagged request (`{"input": tagged_value}` for a codec, or both
-`document` and `pointer` tagged values together for the resolver) is validated
+The checklist accepts up to 128 pointers, each with at most 32 tokens.
+The complete tagged request (`{"input": tagged_value}` for a codec, or
+`document` and `pointer` or `pointers` together for document checks) is validated
 and detached before conversion, including later/unused nested payload data.
 The complete tagged output is validated under the same public serialization
 `Limits(max_bytes=65536, max_depth=16, max_values=16384)`. JSON punctuation,
