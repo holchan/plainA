@@ -38,36 +38,66 @@ def _ref_value_type(kind):
     return _value_type(kind, ref)
 
 
-def _json_output_type(schema):
+def _check_text_references(schema):
+    """Allow pointers only to subschemas visited by check_schema, never literal data."""
+    locations = set()
+    references = set()
+
+    def visit(node, path):
+        locations.add(path)
+        if type(node) is bool:
+            return
+        for keyword, value in node.items():
+            if keyword == "$ref":
+                references.add(tuple(part.replace("~1", "/").replace("~0", "~")
+                                     for part in value[2:].split("/")))
+            elif keyword in ("properties", "$defs"):
+                for name, child in value.items():
+                    visit(child, path + (keyword, name))
+            elif keyword in ("items", "additionalProperties", "not", "if", "then", "else"):
+                visit(value, path + (keyword,))
+            elif keyword in ("oneOf", "anyOf", "allOf"):
+                for index, child in enumerate(value):
+                    visit(child, path + (keyword, str(index)))
+
+    visit(schema, ())
+    if not references.issubset(locations):
+        raise ApiError("unsupported_schema", "Text reference does not name a schema location")
+
+
+def _tagged_output_type(kind, schema):
     schema = detached(schema)
     check_schema(schema)
+    label = "JSON" if kind == "json" else "Text"
     if (type(schema) is not dict or schema.get("type") != "object"
             or schema.get("additionalProperties") is not False
             or set(schema.get("required", ())) != {"kind", "value"}
             or set(schema.get("properties", {})) != {"kind", "value"}):
-        raise ApiError("invalid_declaration", "Expected a complete tagged JSON Value schema")
+        raise ApiError("invalid_declaration", f"Expected a complete tagged {label} Value schema")
     tag = schema["properties"]["kind"]
-    if type(tag) is not dict or tag.get("const") != "json":
-        raise ApiError("invalid_declaration", "Saved JSON output must declare kind as constant json")
+    if type(tag) is not dict or tag.get("const") != kind:
+        raise ApiError("invalid_declaration", f"Saved {label} output must declare kind as constant {kind}")
+    if kind == "text":
+        _check_text_references(schema)
     return schema
 
 
 def saved_output_definition(code, kind, *, value_schema=_UNSET):
     """Declare a typed reader for one exact saved execution output port.
 
-    The entrypoint fixes the kind. JSON readers can pin a complete Value
+    The entrypoint fixes the kind. Text and JSON readers can pin a complete Value
     schema; Runtime checks the selected observation against the output port.
     """
     if type(kind) is not str or kind not in _KINDS:
         raise ApiError("invalid_declaration", "Unsupported saved output value kind")
-    if value_schema is not _UNSET and kind != "json":
-        raise ApiError("invalid_declaration", "Only saved JSON readers accept a value schema")
-    output_type = {
-        "text": _value_type("text", {"type": "string"}),
-        "json": _value_type("json", {}) if value_schema is _UNSET else _json_output_type(value_schema),
-        "ref": _ref_value_type("ref"),
-        "capture": _ref_value_type("capture"),
-    }[kind]
+    if kind in ("ref", "capture"):
+        if value_schema is not _UNSET:
+            raise ApiError("invalid_declaration", "Only saved Text and JSON readers accept a value schema")
+        output_type = _ref_value_type(kind)
+    elif value_schema is not _UNSET:
+        output_type = _tagged_output_type(kind, value_schema)
+    else:
+        output_type = _value_type(kind, {"type": "string"} if kind == "text" else {})
     return _read_definition(code, "execute_" + kind, output_type)
 
 
