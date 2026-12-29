@@ -301,6 +301,71 @@ async function inPage(probe, ...values) {
   return response.result.value;
 }
 
+test('follows a literal placed action across revisions, parent filters and missing pages', async () => {
+  const node = {workspace:'Space', object:' Node<A> '};
+  const target = {node, port:'Run'};
+  const ref = {workspace:'Space', object:'parent'};
+  const action = (id, extra) => ({id, label:'Build report', target, status:'succeeded', dispatch:'observed',
+    parent:{execution:ref}, ...extra});
+  const executions = [
+    {id:'root', ref},
+    action('original', {definition:{revision:'first'}, startedAt:20}),
+    action('replacement', {definition:{revision:'second'}, label:'New provider', startedAt:10,
+      parent:{execution:{...ref, object:'other'}}}),
+    action('failed', {status:'failed', dispatch:'unknown'}),
+    action('other-instance', {target:{...target, node:{...node, object:node.object.trim()}}}),
+    action('foreign', {target:{...target, node:{...node, workspace:'space'}}}),
+    action('other-port', {target:{node, port:'run'}}),
+    action('padded', {target:{node, port:'Run '}}),
+    action('missing', {target:null}), action('incomplete', {target:{node:{object:node.object}, port:'Run'}}),
+    action('empty', {target:{node, port:''}}), action('malformed', {target:{node, port:['Run']}}),
+  ];
+  await inPage(rows => {
+    dashboard.setState({executions:rows});
+    rows[1].target.node.workspace = 'changed';
+    rows[1].target.port = 'changed';
+  }, executions);
+  assert.deepEqual(await inPage(() => Array.from(document.querySelectorAll('tbody button:not([hidden])'))
+    .filter(button => button.textContent === 'Same action').map(button => button.closest('tr').dataset.executionId)),
+  ['original','replacement','failed','other-instance','foreign','other-port','padded']);
+  await click('[data-execution-id=root] button');
+  await click('[data-execution-id=original] button:not([hidden])');
+  assert.deepEqual(await visibleIds(), ['original','failed']);
+  await click('p button');
+  await selectOption('Execution order', 'Started oldest first');
+  assert.deepEqual(await visibleIds(), ['replacement','original','failed']);
+  await selectOption('Execution status', 'Active');
+  assert.deepEqual(await visibleIds(), []);
+  await selectOption('Execution status', 'Finished');
+  await selectOption('Exact execution status', 'succeeded');
+  assert.deepEqual(await visibleIds(), ['replacement','original']);
+  await selectOption('Exact dispatch observation', 'Unknown');
+  assert.deepEqual(await visibleIds(), []);
+  await selectOption('Exact dispatch observation', 'observed');
+  await search('second');
+  assert.deepEqual(await visibleIds(), ['replacement']);
+  const refresh = rows => inPage(executions => dashboard.setState({executions}), rows);
+  await refresh([executions[2], executions[4]]);
+  assert.deepEqual(await visibleIds(), ['replacement']);
+  await refresh([]);
+  assert.equal(await inPage(() => document.querySelector('p:last-child').textContent),
+    'No executions of this action in this supplied page.');
+  const impostor = action('original', {target:{node,port:'run'}, definition:{revision:'second'}});
+  await refresh([impostor]);
+  assert.deepEqual(await visibleIds(), []);
+  assert.equal(await inPage(() => document.querySelector('[role=status]').textContent), 'Showing 0 of 1 executions');
+  await refresh([impostor, executions[2]]);
+  assert.deepEqual(await visibleIds(), ['replacement']);
+  await click('p:not([hidden]) button');
+  assert.equal(await inPage(() => document.activeElement === document.querySelector('input')), true);
+  assert.deepEqual(await visibleIds(), ['replacement','original']);
+  await click('[data-execution-id=replacement] button:not([hidden])');
+  await refresh(executions);
+  await click('.plaina-dashboard-controls button');
+  assert.deepEqual(await visibleIds(), ['replacement','original', ...executions.filter(row => !row.startedAt).map(row => row.id)]);
+  assert.deepEqual(await inPage(() => effects), []);
+});
+
 test('drills into literal direct children and retains the selected Ref, not the row ID', async () => {
   const ref = {workspace:'Space', object:' Run<A> '};
   const child = (id, execution, extra) => ({id, parent:{execution}, ...extra});
@@ -411,8 +476,7 @@ const childDetails = [
 const detailPairs = id => cdp.evaluate(`Array.from(document.querySelector('[data-execution-id="${id}"] details')
   .querySelectorAll('li > strong'), label => [label.textContent, label.nextElementSibling.textContent])`);
 
-if (process.env.PLAINA_WORKFLOW_CASE) test('direct actions of one report', async context => {
-  const {url, first, output} = JSON.parse(process.env.PLAINA_WORKFLOW_CASE);
+async function openReportDashboard(context, url) {
   await cdp.call('Page.navigate', {url});
   await until(() => cdp.pageContext?.origin === new URL(url).origin, 'WorkspaceServer did not open');
   await until(() => inPage(expected => location.href === expected && document.readyState === 'complete'
@@ -426,9 +490,13 @@ if (process.env.PLAINA_WORKFLOW_CASE) test('direct actions of one report', async
   });
   await until(() => inPage(() => !!window.workbench), 'Workspace API did not load');
   const requests = [];
+  const network = [];
   const trackRequests = event => {
     const {method, params} = JSON.parse(event.data);
-    if (method === 'Network.requestWillBeSent') requests.push(new URL(params.request.url).pathname);
+    if (method === 'Network.requestWillBeSent') {
+      requests.push(new URL(params.request.url).pathname);
+      network.push({method:params.request.method, url:params.request.url});
+    }
   };
   cdp.socket.addEventListener('message', trackRequests);
   context.after(async () => {
@@ -454,6 +522,12 @@ if (process.env.PLAINA_WORKFLOW_CASE) test('direct actions of one report', async
     window.panel = container.querySelector('.plaina-dashboard');
     return page;
   });
+  return {page, requests, network};
+}
+
+if (process.env.PLAINA_WORKFLOW_CASE) test('direct actions of one report', async context => {
+  const {url, first, output} = JSON.parse(process.env.PLAINA_WORKFLOW_CASE);
+  const {page, requests} = await openReportDashboard(context, url);
   assert.equal(page.executions.length, 6);
   assert.equal(page.next_cursor, null);
   assert.ok(page.executions.some(row => row.parent?.edge === 'invoke'));
@@ -517,6 +591,78 @@ if (process.env.PLAINA_WORKFLOW_CASE) test('direct actions of one report', async
   await writeFile(join(output, 'direct-actions.json'), JSON.stringify({rows, requests}));
 });
 
+if (process.env.PLAINA_ACTION_CASE) test('follow action across adoption', async context => {
+  const {url, first, output} = JSON.parse(process.env.PLAINA_ACTION_CASE);
+  const {page, network:requests} = await openReportDashboard(context, url);
+  assert.equal(page.executions.length, 6);
+  assert.equal(page.next_cursor, null);
+  assert.ok(page.executions.some(row => row.id === first && row.parent?.edge === 'invoke'));
+  const status = () => inPage(() => panel.querySelector('[role=status]').textContent);
+  const totals = () => inPage(() => Array.from(panel.querySelectorAll('dd'), cell => cell.textContent));
+  const counts = await totals();
+  assert.equal(counts[0], '6');
+  assert.equal(await status(), 'Showing 6 of 6 executions');
+  const hit = async (text, id = null) => {
+    const box = await inPage((name, executionId) => {
+      const scope = executionId === null ? panel : Array.from(panel.querySelectorAll('tbody tr:not([hidden])'))
+        .find(row => row.dataset.executionId === executionId);
+      const node = Array.from(scope.querySelectorAll('button, summary')).find(control => control.textContent === name);
+      node.scrollIntoView({block:'center', inline:'center'});
+      const {x,y,width,height} = node.getBoundingClientRect();
+      return {x:x+width/2,y:y+height/2,width,height,hit:node.contains(document.elementFromPoint(x+width/2,y+height/2))};
+    }, text, id);
+    context.diagnostic(JSON.stringify({text, id, box}));
+    assert.ok(box.width > 0 && box.height > 0 && box.hit);
+    const point = {x:box.x, y:box.y, button:'left', clickCount:1};
+    await cdp.call('Input.dispatchMouseEvent', {type:'mousePressed', ...point});
+    await cdp.call('Input.dispatchMouseEvent', {type:'mouseReleased', ...point});
+  };
+  const trigger = 'Same action';
+  const remove = 'Remove action filter';
+  const focused = () => inPage(() => document.activeElement.textContent);
+  const atOrigin = () => inPage(id => document.activeElement.closest('tr')?.dataset.executionId === id
+    && document.activeElement.textContent === 'Same action', first);
+  await hit(trigger, first);
+  assert.equal(await focused(), 'Remove action filter');
+  assert.equal(await status(), 'Showing 2 of 6 executions');
+  await hit(remove);
+  assert.ok(await atOrigin());
+  assert.deepEqual(await visibleIds('panel'), page.executions.map(row => row.id));
+  await key('Tab', 9, 8);
+  assert.equal(await focused(), 'Show direct children');
+  await key('Tab', 9);
+  assert.ok(await atOrigin());
+  await key('Enter', 13);
+  assert.equal(await focused(), 'Remove action filter');
+  await key('Tab', 9);
+  await key('Tab', 9, 8);
+  assert.equal(await focused(), 'Remove action filter');
+  assert.equal(await status(), 'Showing 2 of 6 executions');
+  assert.deepEqual(await totals(), counts);
+  const ids = await visibleIds('panel');
+  assert.equal(ids.length, 2);
+  const rows = [];
+  for (const id of ids) {
+    await hit('Execution details', id);
+    assert.equal(await inPage(() => document.activeElement.closest('details').open), true);
+    rows.push({id, details:Object.fromEntries(await detailPairs(id)), observations:(await cells(id)).slice(1,4)});
+  }
+  context.diagnostic(JSON.stringify({status:await status(), ids}));
+  await writeFile(join(output, 'same-action.png'), Buffer.from((await cdp.call('Page.captureScreenshot')).data, 'base64'));
+  await hit(remove);
+  await key('Enter', 13);
+  assert.equal(await focused(), 'Remove action filter');
+  await key('Enter', 13);
+  assert.ok(await atOrigin());
+  assert.equal(await status(), 'Showing 6 of 6 executions');
+  assert.equal(await inPage(() => JSON.stringify(workspaceView.getState()) === JSON.stringify(accepted)), true);
+  await inPage(() => workspaceView.destroy());
+  assert.equal(await inPage(() => runCalls), 0);
+  assert.deepEqual(requests, [{method:'GET', url:new URL('/api/telemetry', url).href}]);
+  context.diagnostic(JSON.stringify({requests, output}));
+  await writeFile(join(output, 'same-action.json'), JSON.stringify({rows, requests}));
+});
+
 test('opens literal captured identity and execution errors with primary pointer and Tab/Enter', async () => {
   await cdp.evaluate(`dashboard.setState(${JSON.stringify(capturedSnapshot)})`);
   assert.deepEqual(await cells('root-run'), ['failed run Runroot-run','succeeded','rejected','unknown','2 s','bytes: 0']);
@@ -528,6 +674,8 @@ test('opens literal captured identity and execution errors with primary pointer 
   await click('[data-execution-id="root-run"] summary');
   assert.equal(await cdp.evaluate(`document.querySelector('[data-execution-id="root-run"] details').open`), true);
   assert.deepEqual(await detailPairs('root-run'), rootDetails);
+  await key('Tab', 9);
+  assert.equal(await inPage(() => document.activeElement.textContent), 'Same action');
   await key('Tab', 9);
   assert.equal(await cdp.evaluate(`document.activeElement === document.querySelector('[data-execution-id="child-run"] summary')`), true);
   await key('Enter', 13);
