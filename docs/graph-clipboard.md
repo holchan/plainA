@@ -124,6 +124,62 @@ complete graph is valid. The node supplies data only: browser selection, topolog
 adoption, ID allocation, system clipboard access, file publication and downstream
 activation remain separate host choices.
 
+## Paste a connected branch into another tab
+
+`paste_definition(code)` uses the same retained source as selection and sets
+`entrypoint` to `execute_paste`. It has empty state and defaults, pure behavior,
+no effects and one null `run` action. Wire `selection.value` directly to
+`paste.selection` with `read="current"`. Both value inputs (`selection` and
+`request`) and the `value` output use selection's single tagged object schema.
+No intermediate field extraction or executable ID allocator is needed.
+
+For example, select `notes-text` and `notes-display` from **Notes graph**.
+Create an empty graph, rename it **Report review**, and supply its graph as
+`destination`. The complete `paste.request` value is:
+
+```python
+request = {"kind": "json", "value": {
+    "destination": {"nodes": [], "edges": []}, "offset": {"x": 30, "y": 20},
+    "node_ids": {"notes-text": "ask-copy", "notes-display": "review-copy"},
+    "edge_ids": {"notes-link": "wire-copy"},
+}}
+```
+
+`selection` must contain exactly the extracted `graph` (nodes and edges only)
+and `excluded_edge_ids`. The latter must list distinct valid IDs, disjoint from
+internal edge IDs. Internal and crossing edges together cannot exceed 5,000.
+Each map must cover exactly its own copied IDs. Targets must be fresh across
+both maps, the copied and destination records and the excluded wires. The
+complete input observation map and complete returned port map each obey
+`GRAPH_LIMITS`. Invalid fields, collisions or out-of-range coordinates reject
+the entire proposal (`invalid_result`); codec budget overflow gives `size_limit`.
+Correct the request before adopting anything.
+
+1. **Retain the proposal.** Preview `paste.value`, then explicitly submit only
+   `paste.run` as in the capture example above. Read the `value` execution
+   output through `/api/read`. Its tagged payload contains `graph`, `node_ids`,
+   `edge_ids` and the unchanged `excluded_edge_ids`. Here `wire-copy` connects
+   `ask-copy.text` at (90, 90) to `review-copy.text` at (400, 180). Crossing
+   wires are not pasted. Reopening the same server workspace preserves that
+   output and the consumed inputs and definition sources in `/api/inspect`.
+2. **Adopt the graph.** This is a caller operation, not a built-in Paste button.
+   After checking that the intended destination still matches the request,
+   use the handle returned by `mountWorkspace`. For example, with the captured
+   tab ID `reportId` and successful `/api/read` observation `retained`:
+
+   ```js
+   const next = view.getState();
+   const report = next.pages.find(page => page.id === reportId);
+   report.graph = retained.value.value.graph;
+   view.setState(next);
+   ```
+
+3. **Save locally.** With `createLocalAdapter(localStorage)`, choose **Save**,
+   reload at the same browser origin, then choose **Load**. This restores both
+   tabs and their independent edits, not a new execution. A different host port
+   is a different origin. Neither adoption nor Save creates Runtime instances,
+   calls providers or alters the retained proposal.
+
 ## Compose and retain a translation proposal
 
 `translation_definition(code)` uses the same retained `graph_clipboard.py` code
@@ -446,6 +502,14 @@ With the package importable and pytest installed, run from the repository root:
 
 ```text
 python -m pytest tests/test_graph_clipboard.py tests/test_edit_history.py tests/test_serialization.py -q -p no:cacheprovider
+```
+
+To check paste proposals, including a temporary wheel installation, Chrome hit
+tests and host reopen, run with the development dependencies, Node.js 22+ and
+Chrome (`PLAINA_BROWSER` can name its executable):
+
+```text
+python -B -m pytest -q -p no:cacheprovider tests/test_graph_paste_node.py
 ```
 
 For the retained selection and its existing consumers, build a candidate wheel
