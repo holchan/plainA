@@ -1,4 +1,4 @@
-# Order complete records by several literal keys
+# Order complete records by literal keys or label priority
 
 Use `plaina.json_sort_keys.sort_by_keys(values, keys)` to prepare a report with
 primary and secondary ordering. The first listed key is primary. For
@@ -19,7 +19,44 @@ publishing, wiring, editing and previewing create no executions. Explicitly
 submit Sort Keys' `run` action to retain an occurrence. Consumers do not run
 actions implicitly.
 
-## Public value and node contracts
+## Review uncertain operations first
+
+For a custom label order, use the separate pure Sort Keys variant
+`plaina.json_sort_keys.priority_sort_definition(code)` with the same retained
+module as Sort Keys. It selects `execute_priority_sort`. Wire a retained
+report collection and an editable list as follows:
+
+```text
+Capture Text -> Decode JSON -> input       Sort by Priority -> Project
+Text         -> Decode JSON -> priorities
+```
+
+Set `path` to `{"kind":"json","value":["native","status"]}`. Enter
+`["unknown","accepted","running"]` in Text. With `A:succeeded`, `B:running`,
+`C:unknown`, `D:accepted`, `E:unknown`, `F:failed`, the `value` output holds
+all six original rows. Project `["request","invocation_id"]` to see
+`C,E,D,B,A,F`. Both unknowns keep their
+order and status. Unlisted labels share one final group in input order.
+This is review order, not execution order: no filtering, queue changes,
+scheduling, provider calls, retries or reconciliation.
+
+`sort_by_priority(values, path, priorities)` accepts up to 1,024 rows, one
+literal path of up to 32 segments as defined below, and a list of 0..128
+distinct strings. Labels match exactly. Duplicate or non-string priorities
+give `invalid_command`; a missing or non-string selection gives
+`invalid_selection`. Empty priorities keep input order **after** validating
+every row. The limits below apply to the combined request
+`{"values":values,"path":path,"priorities":priorities}` and complete tagged
+result. No partial rows are published.
+
+Correct the Text and preview again with `/api/evaluate`. Explicitly submit
+the sort's `run` only to retain that order. Editing priorities later changes
+future previews, not the saved output: after reopening, use `/api/read` with
+`kind: execution_output`, the original execution reference and port `value`.
+Run `python -m pytest tests/test_operation_review_order.py -q` against the
+isolated installed wheel to exercise this workflow with scripted replies.
+
+## Multi-key value and node contracts
 
 `values` is a built-in list of at most 1,024 complete JSON values. `keys` is a
 built-in list of 1..16 exact objects, each containing only `path` and
