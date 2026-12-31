@@ -79,7 +79,8 @@ def test_exact_enclosing_reply_after_restart(installed_package, tmp_path):
         assert older["choices"][1]["text"] == newer["choices"][1]["text"] == "Room B"
         with pytest.raises(HTTPError) as wrong:
             choose(url, newer["reply_id"])
-        assert (wrong.value.code, wrong.value.reason) == (400, "invalid_selection")
+        with closing(wrong.value):
+            assert (wrong.value.code, wrong.value.reason) == (400, "invalid_selection")
         observation = choose(url, older["reply_id"])
         assert observation["value"]["value"] == EARLY
         source, = observation["sources"]
@@ -169,7 +170,8 @@ with open_workspace('work') as runtime:
                 assert replies[slot] is None
                 with pytest.raises(HTTPError) as wrong:
                     choose(url, replies[1 - slot]["reply_id"], slot)
-                assert (wrong.value.code, wrong.value.reason) == (404, reason)
+                with closing(wrong.value):
+                    assert (wrong.value.code, wrong.value.reason) == (404, reason)
             subprocess.run(["node", "--input-type=module", "-", url, scenario, str(slot)], input=JOURNEY,
                            text=True, cwd=tmp_path, timeout=60, check=True, creationflags=FLAGS)
             assert browser.wait(timeout=10) == 0
