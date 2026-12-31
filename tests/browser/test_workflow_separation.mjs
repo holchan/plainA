@@ -291,7 +291,21 @@ test('separate and reopen in Chrome', async () => {
   await waitFor(() => cdp.callFunction(function loadedStatus() { return document.querySelector(".wb-status")?.textContent === "Loaded workspace."; }), 'saved graph did not load');
   const beforeFit = await cdp.callFunction('function() { return [...document.querySelectorAll(".wb-canvas article")].map(card => card.getBoundingClientRect().toJSON()); }');
   await cdp.callFunction(function fitGraph() { return document.querySelector(".plaina-canvas-fit").click(); });
-  const final = await cdp.callFunction(function measureFinalGraph() {const path=document.querySelector("[data-edge=notes-link]");const matrix=path.getScreenCTM();const start=path.getPointAtLength(0).matrixTransform(matrix),end=path.getPointAtLength(path.getTotalLength()).matrixTransform(matrix);const cards=[...document.querySelectorAll(".wb-canvas article")];const rects=cards.map(item=>item.getBoundingClientRect());const titles=cards.map(item=>item.querySelector("h3").textContent);const titleHits=cards.map(item=>{const title=item.querySelector("h3"),rect=title.getBoundingClientRect();return document.elementsFromPoint(rect.left+rect.width/2,rect.top+rect.height/2).includes(title)});const topHits=cards.map(item=>{const rect=item.getBoundingClientRect();return document.elementsFromPoint(rect.left+rect.width/2,rect.top+rect.height/2).find(hit=>hit.matches("article"))===item});const ports=[...document.querySelectorAll(".plaina-canvas-port")].map(item=>{const rect=item.getBoundingClientRect(),x=item.classList.contains("out")?rect.right:rect.left;return {node:item.dataset.node,port:item.dataset.port,rect:{x,y:rect.top+rect.height/2},hit:document.elementsFromPoint(x,rect.top+rect.height/2).includes(item)}});return {state:view.getState(),cards:rects.map(rect=>rect.toJSON()),titles,titleHits,topHits,overlap:rects.flatMap((a,index)=>rects.slice(index+1).filter(b=>a.left<b.right&&b.left<a.right&&a.top<b.bottom&&b.top<a.bottom)).length,ports,start:{x:start.x,y:start.y},end:{x:end.x,y:end.y}};});
+  const measureFinalGraph = function measureFinalGraph() {
+    const hitWithin = (target, pointX, pointY) => target.contains(document.elementFromPoint(pointX, pointY));
+    const centerHit = target => { const rect = target.getBoundingClientRect(); return hitWithin(target, rect.left + rect.width / 2, rect.top + rect.height / 2); };
+    const path = document.querySelector("[data-edge=notes-link]"), matrix = path.getScreenCTM();
+    const start = path.getPointAtLength(0).matrixTransform(matrix), end = path.getPointAtLength(path.getTotalLength()).matrixTransform(matrix);
+    const cards = [...document.querySelectorAll(".wb-canvas article")], rects = cards.map(item => item.getBoundingClientRect());
+    const titles = cards.map(item => item.querySelector("h3").textContent);
+    const titleHits = cards.map(item => centerHit(item.querySelector("h3"))), topHits = cards.map(centerHit);
+    const ports = [...document.querySelectorAll(".plaina-canvas-port")].map(item => {
+      const rect = item.getBoundingClientRect(), edgeX = item.classList.contains("out") ? rect.right : rect.left;
+      return {node: item.dataset.node, port: item.dataset.port, rect: {x: edgeX, y: rect.top + rect.height / 2}, hit: hitWithin(item, edgeX, rect.top + rect.height / 2)};
+    });
+    return {state: view.getState(), cards: rects.map(rect => rect.toJSON()), titles, titleHits, topHits, overlap: rects.flatMap((a, index) => rects.slice(index + 1).filter(b => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)).length, ports, start: {x: start.x, y: start.y}, end: {x: end.x, y: end.y}};
+  };
+  const final = await cdp.callFunction(measureFinalGraph);
   assert.deepEqual(final.state, adopted);
   assert.equal(final.cards.length, 4);
   assert.ok(final.cards.some((card, index) => ['x', 'y', 'width', 'height'].some(field => Math.abs(card[field] - beforeFit[index][field]) > 2)), 'Fit did not change rendered card geometry');
@@ -307,4 +321,23 @@ test('separate and reopen in Chrome', async () => {
   assert.ok(Math.abs(final.end.x - input.rect.x) <= 2 && Math.abs(final.end.y - input.rect.y) <= 2, JSON.stringify(final));
   const screenshot = await cdp.call('Page.captureScreenshot', {format: 'png'});
   await writeFile(join(scratch, 'workflow-separation.png'), Buffer.from(screenshot.data, 'base64'));
+  await cdp.callFunction(function obstructGraph() {
+    const overlay = document.createElement('div');
+    overlay.id = 'blocking-overlay';
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:auto';
+    document.body.append(overlay);
+  });
+  try {
+    const blocked = await cdp.callFunction(measureFinalGraph);
+    assert.deepEqual(blocked.titleHits, [false, false, false, false]);
+    assert.deepEqual(blocked.topHits, [false, false, false, false]);
+    assert.equal(blocked.ports.length, 4);
+    assert.equal(blocked.ports.every(port => !port.hit), true, JSON.stringify(blocked.ports));
+  } finally {
+    await cdp.callFunction(function uncoverGraph() { document.querySelector('#blocking-overlay').remove(); });
+  }
+  const uncovered = await cdp.callFunction(measureFinalGraph);
+  assert.deepEqual(uncovered.titleHits, [true, true, true, true]);
+  assert.deepEqual(uncovered.topHits, [true, true, true, true]);
+  assert.equal(uncovered.ports.every(port => port.hit), true, JSON.stringify(uncovered.ports));
 });

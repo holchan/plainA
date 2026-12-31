@@ -508,3 +508,8 @@ Invalid or unrepresentable geometry is refused without a partial result. The
 proposal neither changes authored graph state nor invokes a provider. A caller
 chooses whether and when to adopt it. This is distinct from automatic placement:
 opening, loading or fitting the canvas does not rearrange cards.
+
+The installed Chrome check covers explicit adoption, Save/reload/Load/Fit and
+actual top-hit accessibility, including a blocking-overlay negative control:
+
+`python -B -m pytest -q -p no:cacheprovider tests/test_workflow_separation.py::test_separate_and_reopen_in_chrome`
