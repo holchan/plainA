@@ -373,25 +373,28 @@ test('caller Numbers have no draft spelling until Inputs is edited', async () =>
 const workspaceURL = process.env.PLAINA_INTEGER_WORKSPACE_URL;
 if (workspaceURL) test('job integer roundtrip in Properties', async t => {
   const nodeRef = process.env.PLAINA_INTEGER_NODE;
+  const targetId = nodeRef ? JSON.parse(nodeRef).object : 'notes-text';
   const storageKey = 'plaina.workspace.v1';
   const label = '.wb-inspector textarea[name="label"]';
   const inputs = '.wb-inspector textarea[name="inputs"]';
-  function readProperties(labelSelector, inputsSelector) {
+  function readWorkspace(labelSelector, inputsSelector) {
     const feedback = document.querySelectorAll('.wb-workspace .wb-status[role="status"]');
     if (feedback.length !== 1) {
       throw new Error('Expected one workspace status, found ' + feedback.length);
     }
+    const workspace = {status: feedback[0].textContent,
+      selected: document.querySelector('select[aria-label="Inspect node"]').value};
+    if (!inputsSelector) return workspace;
     const inputs = document.querySelector(inputsSelector);
     const error = document.querySelector('.wb-inspector .plaina-inspector-error');
     const box = error.getBoundingClientRect();
-    return {label: document.querySelector(labelSelector).value, inputs: inputs.value,
+    return {...workspace, label: document.querySelector(labelSelector).value, inputs: inputs.value,
       invalid: inputs.getAttribute('aria-invalid'), focused: document.activeElement === inputs,
       error: error.textContent, errorHeight: box.height,
       errorVisible: error.checkVisibility({opacityProperty: true, visibilityProperty: true}) &&
-        error.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)),
-      status: feedback[0].textContent};
+        error.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))};
   }
-  const state = () => cdp.inPage(readProperties, label, inputs);
+  const state = () => cdp.inPage(readWorkspace, label, inputs);
   const hits = {};
   async function press(caption, selector = '.wb-toolbar button, .wb-inspector button') {
     hits[caption] = await click(selector, caption);
@@ -423,14 +426,21 @@ if (workspaceURL) test('job integer roundtrip in Properties', async t => {
       await press('Workspace', '.wb-chrome button');
     }
   }
-  async function loadProperties() {
+  async function loadWorkspace() {
     await workspaceAction('Load');
+    return cdp.inPage(readWorkspace);
+  }
+  async function loadProperties(prior) {
     if (nodeRef) {
       await press('Properties', '.wb-node-properties');
       await press('Advanced inputs', '.wb-inspector summary');
     }
     assert.ok(await cdp.inPage(selector => document.querySelector(selector).checkVisibility(), inputs));
-    return state();
+    const opened = await state();
+    assert.equal(opened.selected, targetId);
+    assert.equal(opened.status, prior.selected === targetId
+      ? 'Loaded workspace.' : 'Local changes. Use Save to persist or Run to submit.');
+    return opened;
   }
   async function saved() {
     if (!nodeRef) return cdp.inPage(key => localStorage.getItem(key), storageKey);
@@ -457,8 +467,10 @@ if (workspaceURL) test('job integer roundtrip in Properties', async t => {
     const raw = await saved();
     await writeFile(name + '.json', raw);
     await openWorkspace();
-    const loaded = await loadProperties();
+    let loaded = await loadWorkspace();
     assert.equal(loaded.status, 'Loaded workspace.');
+    assert.equal(loaded.selected, targetId);
+    loaded = await loadProperties(loaded);
     assert.equal(loaded.invalid, 'false');
     assert.equal(await saved(), raw);
     return loaded;
@@ -496,8 +508,10 @@ if (workspaceURL) test('job integer roundtrip in Properties', async t => {
       tabs: {tabs: [{id: 'notes', title: 'Jobs'}], activeId: 'notes'},
       pages: [{id: 'notes', selectedId: node.id, graph: {nodes: [node], edges: []}}]}));
   }, storageKey);
-  const original = await loadProperties();
+  let original = await loadWorkspace();
   assert.equal(original.status, 'Loaded workspace.');
+  assert.equal(original.selected, nodeRef ? '' : targetId);
+  original = await loadProperties(original);
   assert.equal(original.invalid, 'false');
   assert.equal(original.label, 'Release notes');
   assert.equal(original.inputs, '{\n  "text": "Describe the next release."\n}');
