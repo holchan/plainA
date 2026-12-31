@@ -44,7 +44,7 @@ def pick_fields(value, keys):
     return _copy({"kind": "json", "value": result})["value"]
 
 
-def _output_schema(schema):
+def _tagged_json_schema(schema):
     schema = detached(schema)
     check_schema(schema)
     if (type(schema) is not dict or schema.get("type") != "object"
@@ -52,27 +52,30 @@ def _output_schema(schema):
             or set(schema.get("required", [])) != {"kind", "value"}
             or set(schema.get("properties", {})) != {"kind", "value"}
             or schema["properties"]["kind"] != {"const": "json"}):
-        raise ApiError("invalid_declaration", "Pick output requires a closed tagged JSON Value schema")
+        raise ApiError("invalid_declaration", "Pick port requires a closed tagged JSON Value schema")
     return schema
 
 
-def pick_definition(code, *, output_type=None):
-    """Declare a pure selection, optionally pinning the consumer's complete Value schema."""
+def pick_definition(code, *, input_type=None, output_type=None):
+    """Declare a pure selection with optional complete tagged JSON port schemas."""
     code = detached(code)
     code["entrypoint"] = "execute_pick"
     schema = {"type": "object", "required": ["kind", "value"],
               "additionalProperties": False,
               "properties": {"kind": {"const": "json"}, "value": {}}}
+    input_schema = schema if input_type is None else _tagged_json_schema(input_type)
+    output_schema = schema if output_type is None else _tagged_json_schema(output_type)
     return detached({
         "ports": [
-            {"id": name, "direction": "in", "type": schema,
-             "cardinality": "one", "mode": "value"}
-            for name in ("input", "keys")
+            {"id": "input", "direction": "in", "type": input_schema,
+             "cardinality": "one", "mode": "value"},
+            {"id": "keys", "direction": "in", "type": schema,
+             "cardinality": "one", "mode": "value"},
         ] + [
             {"id": "run", "direction": "in", "type": {"type": "null"},
              "cardinality": "one", "mode": "action"},
             {"id": "value", "direction": "out",
-             "type": schema if output_type is None else _output_schema(output_type),
+             "type": output_schema,
              "cardinality": "one", "mode": "value"},
         ],
         "defaults": {},
