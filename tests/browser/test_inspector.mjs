@@ -36,7 +36,7 @@ class CDP {
       if (value.method === 'Runtime.exceptionThrown') browserErrors.push(value.params.exceptionDetails.text);
       if (value.method === 'Network.requestWillBeSent') {
         const {method, url} = value.params.request;
-        networkRequests.push({method, url: new URL(url)});
+        networkRequests.push({method, url: new URL(url), postData: value.params.request.postData});
       }
       if (!value.id) return;
       const request = this.pending.get(value.id);
@@ -372,42 +372,100 @@ test('caller Numbers have no draft spelling until Inputs is edited', async () =>
 
 const workspaceURL = process.env.PLAINA_INTEGER_WORKSPACE_URL;
 if (workspaceURL) test('job integer roundtrip in Properties', async t => {
+  const nodeRef = process.env.PLAINA_INTEGER_NODE;
+  const storageKey = 'plaina.workspace.v1';
   const label = '.wb-inspector textarea[name="label"]';
   const inputs = '.wb-inspector textarea[name="inputs"]';
-  const state = () => cdp.inPage((labelSelector, inputsSelector) => {
+  function readProperties(labelSelector, inputsSelector) {
+    const feedback = document.querySelectorAll('.wb-workspace .wb-status[role="status"]');
+    if (feedback.length !== 1) {
+      throw new Error('Expected one workspace status, found ' + feedback.length);
+    }
     const inputs = document.querySelector(inputsSelector);
     const error = document.querySelector('.wb-inspector .plaina-inspector-error');
+    const box = error.getBoundingClientRect();
     return {label: document.querySelector(labelSelector).value, inputs: inputs.value,
       invalid: inputs.getAttribute('aria-invalid'), focused: document.activeElement === inputs,
-      error: error.textContent, errorHeight: error.getBoundingClientRect().height,
-      status: document.querySelector('.wb-status').textContent};
-  }, label, inputs);
-  const hits = {};
-  async function press(caption) {
-    hits[caption] = await click('.wb-toolbar button, .wb-inspector button', caption);
+      error: error.textContent, errorHeight: box.height,
+      errorVisible: error.checkVisibility({opacityProperty: true, visibilityProperty: true}) &&
+        error.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)),
+      status: feedback[0].textContent};
   }
-  async function openNotes() {
+  const state = () => cdp.inPage(readProperties, label, inputs);
+  const hits = {};
+  async function press(caption, selector = '.wb-toolbar button, .wb-inspector button') {
+    hits[caption] = await click(selector, caption);
+  }
+  async function openWorkspace() {
     const previous = cdp.pageContext;
     await cdp.call('Page.navigate', {url: workspaceURL});
-    await until(() => cdp.pageContext !== previous && cdp.inPage((url, selector) =>
-      location.href === url && document.readyState === 'complete' &&
-      document.querySelector(selector)?.value === 'Release notes' &&
-      document.querySelector('.wb-status').textContent.startsWith('Local workspace.'),
-    workspaceURL, label), 'Notes did not open');
+    await until(() => cdp.pageContext !== previous && cdp.inPage(url =>
+      location.href === url && document.readyState === 'complete' && !!document.querySelector('.wb-workspace'),
+    workspaceURL), 'Workspace did not open');
+    const shell = await cdp.inPage(() => {
+      if (document.querySelector('.wb-canvas-first .wb-chrome .wb-new-tab')) return 'canvas';
+      if (document.querySelector('.wb-workspace:not(.wb-canvas-first) > .wb-toolbar:not([hidden])') &&
+          document.querySelector('.wb-editor select[aria-label="Inspect node"]')) return 'local';
+      return 'unknown';
+    });
+    assert.equal(shell, nodeRef ? 'canvas' : 'local', 'Unexpected installed workspace shell');
+  }
+  async function workspaceAction(caption) {
+    if (nodeRef) await press('Workspace', '.wb-chrome button');
+    const start = networkRequests.length;
+    await press(caption);
+    await until(() => cdp.inPage(caption => [...document.querySelectorAll('.wb-toolbar button')]
+      .some(button => button.textContent === caption && !button.disabled), caption),
+      caption + ' did not settle');
+    if (nodeRef) {
+      const path = caption === 'Save' ? '/api/view' : '/api/snapshot';
+      assert.ok(networkRequests.slice(start).some(({url}) => url.pathname === path), caption + ' did not reach the host');
+      await press('Workspace', '.wb-chrome button');
+    }
+  }
+  async function loadProperties() {
+    await workspaceAction('Load');
+    if (nodeRef) {
+      await press('Properties', '.wb-node-properties');
+      await press('Advanced inputs', '.wb-inspector summary');
+    }
+    assert.ok(await cdp.inPage(selector => document.querySelector(selector).checkVisibility(), inputs));
+    return state();
+  }
+  async function saved() {
+    if (!nodeRef) return cdp.inPage(key => localStorage.getItem(key), storageKey);
+    const response = await fetch(new URL('/api/inspect', workspaceURL), {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: nodeRef,
+    });
+    assert.equal(response.status, 200);
+    return response.text();
   }
   async function saveAndReload(name) {
-    await press('Save');
+    const start = networkRequests.length;
+    await workspaceAction('Save');
     assert.equal((await state()).status, 'Saved workspace.');
-    const raw = await cdp.inPage(key => localStorage.getItem(key), 'plaina.workspace.v1');
+    const commands = networkRequests.slice(start).filter(({url}) => url.pathname === '/api/command');
+    const edits = commands.map(request => JSON.parse(request.postData));
+    assert.deepEqual(edits.map(command => command.op), nodeRef && name === 'accepted' ? ['graph.edit'] : []);
+    if (edits.length) {
+      const [change] = edits[0].args.edits;
+      assert.equal(edits[0].args.edits.length, 1);
+      assert.equal(change.kind, 'settings');
+      assert.equal(change.child, 'release');
+      assert.deepEqual(change.settings.job, {kind: 'json', value: 9007199254740991});
+    }
+    const raw = await saved();
     await writeFile(name + '.json', raw);
-    await openNotes();
-    await press('Load');
-    const loaded = await state();
+    await openWorkspace();
+    const loaded = await loadProperties();
     assert.equal(loaded.status, 'Loaded workspace.');
     assert.equal(loaded.invalid, 'false');
+    assert.equal(await saved(), raw);
     return loaded;
   }
   async function reject(job) {
+    const persisted = await saved();
+    const requestCount = networkRequests.length;
     const draft = '{"job":' + job + '}';
     const before = await state();
     const pending = before.label === 'Pending job' ? 'Discard me' : 'Pending job';
@@ -417,41 +475,83 @@ if (workspaceURL) test('job integer roundtrip in Properties', async t => {
     const rejected = await state();
     assert.match(rejected.error, /Integer would change/);
     assert.ok(rejected.errorHeight > 0);
+    assert.ok(rejected.errorVisible);
     assert.equal(rejected.status, before.status);
     assert.equal(rejected.invalid, 'true');
     assert.equal(rejected.focused, true);
     assert.equal(rejected.label, pending);
     assert.equal(rejected.inputs, draft);
+    assert.equal(networkRequests.length, requestCount);
+    assert.equal(await saved(), persisted);
     t.diagnostic(JSON.stringify(rejected));
   }
 
   await cdp.call('Emulation.setDeviceMetricsOverride', {width: 1440, height: 1080, deviceScaleFactor: 1, mobile: false});
   const start = networkRequests.length;
-  await openNotes();
-  const original = await state();
+  await openWorkspace();
+  if (!nodeRef) await cdp.inPage(key => {
+    const node = {id: 'notes-text', label: 'Release notes', x: 60, y: 70, ports: [],
+      inputs: {text: 'Describe the next release.'}};
+    localStorage.setItem(key, JSON.stringify({version: 1, definitions: [], executions: [],
+      tabs: {tabs: [{id: 'notes', title: 'Jobs'}], activeId: 'notes'},
+      pages: [{id: 'notes', selectedId: node.id, graph: {nodes: [node], edges: []}}]}));
+  }, storageKey);
+  const original = await loadProperties();
+  assert.equal(original.status, 'Loaded workspace.');
+  assert.equal(original.invalid, 'false');
+  assert.equal(original.label, 'Release notes');
+  assert.equal(original.inputs, '{\n  "text": "Describe the next release."\n}');
+  const initial = await saved();
   await reject('9007199254740993');
   await writeFile('refused.png', Buffer.from((await cdp.call('Page.captureScreenshot')).data, 'base64'));
   const unchanged = await saveAndReload('unchanged');
+  assert.equal(await saved(), initial);
   assert.equal(unchanged.label, original.label);
   assert.equal(unchanged.inputs, original.inputs);
 
   await reject('9007199254740993');
+  const beforeCorrection = networkRequests.length;
   await edit(inputs, '{"job":9007199254740991}');
   await press('Apply changes');
   assert.match((await state()).status, /^Local changes/);
+  assert.equal(await cdp.inPage(() => document.querySelector('.plaina-canvas-node-title').textContent), 'Pending job');
+  assert.equal(await saved(), initial);
+  const applied = await state();
+  assert.match(applied.status, /^Local changes\b/);
+  assert.equal(applied.invalid, 'false');
+  assert.equal(applied.error, '');
+  assert.equal(networkRequests.length, beforeCorrection, 'Apply must remain local until Save');
   const accepted = await saveAndReload('accepted');
   assert.equal(accepted.label, 'Pending job');
   assert.equal(accepted.inputs, '{\n  "job": 9007199254740991\n}');
   await writeFile('loaded.png', Buffer.from((await cdp.call('Page.captureScreenshot')).data, 'base64'));
+  const final = await saved();
   await reject('-9007199254740993');
+  const beforeReset = networkRequests.length;
   await press('Reset draft');
   assert.deepEqual(await state(), accepted);
-  const requests = networkRequests.slice(start);
+  assert.equal(networkRequests.length, beforeReset, 'Reset must not submit work');
+  assert.equal(await saved(), final);
+  const traffic = networkRequests.slice(start);
+  assert.ok(traffic.every(({url}) => url.origin === new URL(workspaceURL).origin));
+  const requests = [];
+  const commands = [];
+  for (const request of traffic) {
+    const {method, url} = request;
+    if (nodeRef && url.pathname.startsWith('/api/')) {
+      assert.ok(['GET /api/describe', 'GET /api/workspace', 'GET /api/snapshot',
+        'POST /api/inspect', 'POST /api/view', 'POST /api/command'].includes(method + ' ' + url.pathname));
+      if (url.pathname === '/api/command') commands.push(JSON.parse(request.postData).op);
+    } else {
+      requests.push(request);
+    }
+  }
+  assert.deepEqual(commands, nodeRef ? ['graph.edit'] : []);
   assert.equal(requests.filter(({url}) => url.pathname === '/api/command').length, 0);
   assert.ok(requests.some(({url}) => url.pathname === '/inspector.js'));
   assert.ok(requests.every(({method, url}) => method === 'GET' && url.origin === new URL(workspaceURL).origin
     && !url.pathname.startsWith('/api/')));
-  t.diagnostic(JSON.stringify({hits, accepted, requests: requests.length}));
+  t.diagnostic(JSON.stringify({hits, applied: applied.status, accepted, requests: traffic.length, commands}));
 });
 
 // Authored independently of the formatter and of the host object below. In
