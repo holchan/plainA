@@ -1,0 +1,85 @@
+.plaina-saved-reply {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0.8rem 1rem;
+  border: 1px solid #b9c3ce;
+  border-radius: 0.5rem;
+  background: #fff;
+  color: #17212e;
+  font: 1rem/1.5 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+
+.plaina-saved-reply + .plaina-saved-reply {
+  margin-top: 0.75rem;
+}
+
+.plaina-saved-reply-caption {
+  margin: 0 0 0.5rem;
+}
+
+.plaina-saved-reply summary {
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 0.6rem 0;
+  cursor: pointer;
+}
+
+.plaina-saved-reply ol {
+  display: grid;
+  gap: 0.75rem;
+  margin: 0.5rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.plaina-saved-reply li {
+  min-width: 0;
+  padding: 0.75rem;
+  border: 1px solid #c6cfd9;
+  border-radius: 0.35rem;
+}
+
+.plaina-saved-reply pre {
+  margin: 0.4rem 0 0.75rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+
+.plaina-saved-reply button {
+  min-height: 44px;
+  max-width: 100%;
+  padding: 0.5rem 0.85rem;
+  border: 1px solid #53667d;
+  border-radius: 0.3rem;
+  background: #f2f5f9;
+  color: #17212e;
+  font: inherit;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.plaina-saved-reply button[aria-pressed="true"] {
+  border-color: #164a84;
+  background: #dbeafb;
+}
+
+.plaina-saved-reply button:disabled {
+  cursor: default;
+}
+
+.plaina-saved-reply :is(button, summary):focus-visible {
+  outline: 3px solid #164a84;
+  outline-offset: 3px;
+}
+
+.plaina-saved-reply-status {
+  margin: 0.5rem 0 0;
+}
+
+.plaina-saved-reply-status:empty {
+  display: none;
+}
