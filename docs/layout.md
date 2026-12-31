@@ -464,3 +464,47 @@ These focused checks cover alignment's literal coordinate oracles, complete
 request/result limits, real retained FileStore captures, editable composition,
 SQLite persistence, correction and reopen/replay. Full installed-product
 qualification remains a separate check of the merged candidate.
+
+
+## Selected-card separation
+
+`separate_graph(graph, *, node_ids, node_dimensions, gap)` returns a detached
+proposal that clears collisions for only the selected nodes. Dimensions must
+supply one finite, positive `[width, height]` pair for every graph node; `gap`
+is finite and nonnegative. Selection must contain unique existing IDs. Every
+unselected rectangle stays fixed, including deliberate overlaps among them.
+Selected nodes are processed in graph order, retain their x coordinate, and
+start at their authored y. A selected card advances below the largest bottom
+among its positive-area intersections plus `gap`; touching edges are clear.
+Each selected card scans horizontally relevant obstacles once in vertical order,
+finishing each collision window before advancing past its largest bottom.
+The dimensions describe the caller's rendered cards, not an inferred style.
+
+```python
+from plaina.layout import separate_graph
+
+proposal = separate_graph(
+    graph,
+    node_ids=["display", "review"],
+    node_dimensions={node["id"]: [180, 90] for node in graph["nodes"]},
+    gap=16,
+)
+# Inspect the proposal before adopting it in the browser embedding.
+```
+
+The browser adoption API accepts the complete workspace state, not a graph:
+
+```js
+const state = view.getState();
+state.pages.find(page => page.id === "notes").graph = proposal;
+view.setState(state);
+```
+
+`separation_definition(code)` selects the ordinary pure `execute_separation`
+leaf. Its `request` value has exactly `graph`, `node_ids`, `node_dimensions`
+and `gap`. It uses the layout proposal's complete strict JSON codec budget
+(1 MiB, depth 64, 100,000 values) and graph limits (1,024 nodes, 4,096 edges).
+Invalid or unrepresentable geometry is refused without a partial result. The
+proposal neither changes authored graph state nor invokes a provider. A caller
+chooses whether and when to adopt it. This is distinct from automatic placement:
+opening, loading or fitting the canvas does not rearrange cards.

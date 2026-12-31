@@ -379,6 +379,92 @@ def align_graph(
         raise LayoutError(error.code) from None
 
 
+def separate_graph(
+    graph: dict[str, Any], *, node_ids: list[str],
+    node_dimensions: dict[str, list[float]], gap: float,
+) -> dict[str, Any]:
+    """Move selected cards down within their columns until they clear obstacles."""
+    try:
+        tagged = {"kind": "json", "value": {
+            "graph": graph, "node_ids": node_ids,
+            "node_dimensions": node_dimensions, "gap": gap}}
+        request = decode_json(encode_json(tagged, limits=_LAYOUT_LIMITS),
+                             limits=_LAYOUT_LIMITS)["value"]
+        graph = request["graph"]
+        node_ids, node_dimensions, gap = (request[key] for key in
+                                          ("node_ids", "node_dimensions", "gap"))
+        if (type(graph) is not dict or type(graph.get("nodes")) is not list
+                or type(graph.get("edges")) is not list):
+            raise LayoutError("invalid_graph")
+        if len(graph["nodes"]) > 1024 or len(graph["edges"]) > 4096:
+            raise LayoutError("graph_count_limit")
+        adjacency = _graph_structure(graph)
+        if type(node_ids) is not list:
+            raise LayoutError("invalid_node_ids")
+        selected: set[str] = set()
+        for identity in node_ids:
+            if type(identity) is not str or not identity or identity in selected:
+                raise LayoutError("invalid_node_ids")
+            if identity not in adjacency:
+                raise LayoutError("unknown_selected_node")
+            selected.add(identity)
+        if type(node_dimensions) is not dict or set(node_dimensions) != set(adjacency):
+            raise LayoutError("invalid_geometry")
+        gap = _number(gap, nonnegative=True)
+        dimensions = {}
+        for identity in adjacency:
+            width, height = _sequence(node_dimensions[identity], 2)
+            dimensions[identity] = (_number(width, positive=True), _number(height, positive=True))
+
+        nodes = {node["id"]: node for node in graph["nodes"]}
+        obstacles = []
+        for identity, node in nodes.items():
+            if identity not in selected:
+                x, y = _number(node["x"]), _number(node["y"])
+                width, height = dimensions[identity]
+                obstacles.append((x, y, _advance(x, width), _advance(y, height)))
+        obstacles.sort(key=lambda rect: (rect[1], rect[0], rect[3]))
+
+        positions = {}
+        for node in graph["nodes"]:
+            identity = node["id"]
+            if identity not in selected:
+                continue
+            authored_x, authored_y = node["x"], node["y"]
+            x, y = _number(authored_x), _number(authored_y)
+            width, height = dimensions[identity]
+            right = _advance(x, width)
+            relevant = [rect for rect in obstacles if x < rect[2] and rect[0] < right]
+            cursor = 0
+            while cursor < len(relevant):
+                bottom = _advance(y, height)
+                while cursor < len(relevant) and relevant[cursor][3] <= y:
+                    cursor += 1
+                window_end = cursor
+                largest_bottom = y
+                while window_end < len(relevant) and relevant[window_end][1] < bottom:
+                    rect = relevant[window_end]
+                    if _overlaps((x, y, right, bottom), rect):
+                        largest_bottom = max(largest_bottom, rect[3])
+                    window_end += 1
+                if largest_bottom == y:
+                    break
+                y = _advance(largest_bottom, gap)
+                cursor = window_end
+            placed = (x, y, right, _advance(y, height))
+            positions[identity] = (authored_x, authored_y if y == _number(authored_y) else y)
+            obstacles.append(placed)
+            obstacles.sort(key=lambda rect: (rect[1], rect[0], rect[3]))
+
+        for node in graph["nodes"]:
+            if node["id"] in positions:
+                node["x"], node["y"] = positions[node["id"]]
+        encode_json({"kind": "json", "value": graph}, limits=_LAYOUT_LIMITS)
+        return graph
+    except SerializationError as error:
+        raise LayoutError(error.code) from None
+
+
 def layout_definition(code: dict) -> dict:
     """Declare a pure proposal leaf using a retained copy of this module.
 
@@ -408,6 +494,37 @@ def alignment_definition(code: dict) -> dict:
     body = layout_definition(code)
     body["implementation"]["code"]["entrypoint"] = "execute_alignment"
     return body
+
+
+def separation_definition(code: dict) -> dict:
+    """Declare an ordinary pure leaf for selected-card separation proposals."""
+    body = layout_definition(code)
+    body["implementation"]["code"]["entrypoint"] = "execute_separation"
+    return body
+
+
+def execute_separation(context, inputs):
+    """Propose selected-card separation; Runtime owns capture and adoption."""
+    if type(inputs) is not dict or set(inputs) != {"request"}:
+        raise ApiError("invalid_result", "Layout proposal requires one request input")
+    observation = inputs["request"]
+    if type(observation) is not dict or "value" not in observation:
+        raise ApiError("invalid_result", "Layout proposal requires a request observation")
+    try:
+        tagged = decode_json(encode_json(observation["value"], limits=_LAYOUT_LIMITS),
+                             limits=_LAYOUT_LIMITS)
+        validate_record("Observation", observation, "invalid_result")
+        validate_schema(_layout_value_type(), tagged, "invalid_result")
+        request = tagged["value"]
+        if set(request) != {"graph", "node_ids", "node_dimensions", "gap"}:
+            raise ApiError("invalid_result",
+                           "Separation request requires exactly graph, node_ids, node_dimensions and gap")
+        proposal = separate_graph(**request)
+        return {"value": {"kind": "json", "value": proposal}}
+    except (LayoutError, SerializationError) as error:
+        code = ("size_limit" if error.code in {
+            "byte_limit", "depth_limit", "value_limit", "graph_count_limit"} else "invalid_result")
+        raise ApiError(code, "Layout proposal rejected: " + error.code) from None
 
 
 def execute_alignment(context, inputs):
