@@ -1,6 +1,8 @@
 """Bounded literal search over caller-selected retained capture observations."""
 
-from plaina.api import ApiError, detached, validate_record
+from plaina.api import ApiError, detached, encode, validate_record
+from plaina.definitions import ports, text_definition
+from plaina.saved_outputs import saved_output_definition
 from plaina.serialization import (
     Limits, SerializationError, decode_json, encode_json, encode_text,
 )
@@ -118,11 +120,10 @@ def _output_bytes(result, inherited):
     # The leaf must budget the complete public Observation. Runtime propagates
     # input and captured-definition evidence after the leaf returns, uniquely in
     # first-seen order; include it here without using Runtime's private helpers.
-    sources = list(result["sources"])
-    for source in inherited:
-        if source not in sources:
-            sources.append(source)
-    return _codec(encode_json, {"value": result["value"], "sources": sources}, _OUTPUT_LIMITS)
+    sources = {}
+    for source in [*result["sources"], *inherited]:
+        sources.setdefault(encode(source), source)
+    return _codec(encode_json, {"value": result["value"], "sources": list(sources.values())}, _OUTPUT_LIMITS)
 
 
 def _search(runtime, request, inherited=()):
@@ -197,6 +198,22 @@ def passage_page_definition(code):
     return _definition(code, _PAGE_FIELDS, "execute_page")
 
 
+def wired_page_definition(code):
+    """Declare a page reader over ordered saved Capture wires and editable inputs."""
+    definition = _definition(code, _PAGE_FIELDS, "execute_wired_page")
+    page = ports(definition)
+    definition["ports"] = [
+        {"id": "captures", "direction": "in", "mode": "value", "cardinality": "many",
+         "type": ports(saved_output_definition(code, "capture"))["value"]["type"]},
+        {"id": "query", "direction": "in", "mode": "value", "cardinality": "one",
+         "type": ports(text_definition(code))["value"]["type"]},
+        {"id": "options", "direction": "in", "mode": "value", "cardinality": "one",
+         "type": detached(page["value"]["type"])},
+        page["run"], page["value"]]
+    definition["defaults"]["options"] = {"kind": "json", "value": {}}
+    return definition
+
+
 def _definition(code, fields, entrypoint):
     code = detached(code)
     validate_record("Code", code, "invalid_declaration")
@@ -247,3 +264,33 @@ def _execute(context, inputs, *, page=False):
     inherited = detached(observation["sources"]) + [{"kind": "definition", **detached(context.definition)}]
     operation = _search_page if page else _search
     return {"value": operation(context.runtime, request, inherited)}
+
+
+def execute_wired_page(context, inputs):
+    """Search ordered Capture values after validating all resolved observations."""
+    names = ("captures", "query", "options")
+    if type(inputs) is not dict or set(inputs) != set(names):
+        _refuse("invalid_selection")
+    try:
+        inputs = detached(inputs)
+        for name in names:
+            validate_record("Observation", inputs[name], "invalid_selection")
+        definition = validate_record("DefinitionRef", context.definition, "invalid_selection")
+    except ApiError as error:
+        _refuse(error.error["code"] if error.error["code"] in ("invalid_utf8", "size_limit")
+                else "invalid_selection")
+    values, query, options = (inputs[name]["value"] for name in names)
+    if (values["kind"] != "json" or type(values["value"]) is not list or query["kind"] != "text"
+            or options["kind"] != "json" or type(options["value"]) is not dict
+            or options["value"].keys() - {"offset", "limit", "context_chars"}):
+        _refuse("invalid_selection")
+    captures = []
+    for item in values["value"]:
+        if (type(item) is not dict or set(item) != {"kind", "value"}
+                or item["kind"] != "capture"):
+            _refuse("invalid_selection")
+        captures.append(item["value"])
+    request = _request({"captures": captures, "query": query["value"], **options["value"]}, page=True)
+    inherited = [source for name in names for source in inputs[name]["sources"]]
+    inherited.append({"kind": "definition", **detached(definition)})
+    return {"value": _search_page(context.runtime, request, inherited)}

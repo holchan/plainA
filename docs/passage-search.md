@@ -169,6 +169,10 @@ no matches succeed with an empty matches list.
 For the ordinary node, the 65536-byte output budget includes inherited request
 Sources and the captured definition Source, as well as every match and searched
 capture Source. These Sources are kept in first-seen order without duplicates.
+Duplicate identity uses public `plaina.api.encode` bytes, as Runtime does, not
+Python dictionary equality. For example, integer and integral-float selection
+offsets remain distinct Sources when their encodings differ; byte-identical
+Sources count once. This includes inherited inputs and the search definition.
 The leaf checks that complete Observation before Runtime can return or retain a
 successful output. A direct helper result can therefore fit
 while the same request through a node exceeds the budget because of provenance.
@@ -254,5 +258,30 @@ persistence and retained candidate code. From this checkout, use an
 [isolated installed wheel](development.md#install-and-run-locally) and run:
 
 ```powershell
-python -m pytest tests/test_passage_search_pages.py tests/test_passage_search.py -q
+python -m pytest tests/test_wired_passage_page.py tests/test_passage_search_pages.py tests/test_passage_search.py -q
 ```
+
+## Search ordered Capture wires
+
+Use `wired_page_definition(code)` to search saved reports without copying Capture
+IDs into a request. For each report, select its execution and output port with a
+[saved Capture reader](saved-outputs.md) and connect `value` to `captures`.
+Set each binding's `order` to choose the search order, independent of where you
+placed the nodes. Runtime resolves the wires as one Observation containing a
+JSON list of tagged Capture values. Connect an ordinary Text node to `query`.
+
+The optional JSON input `options` defaults to `{"kind":"json","value":{}}`.
+Its payload accepts only `offset`, `limit` and `context_chars`, with the same
+bounds and defaults as `search_capture_page`. For example, bind `beta late`
+at order 0 and `early beta` at order 1. With query `beta` and payload
+`{"limit":1,"context_chars":0}`, preview returns `beta` at `[0,4)` in the first
+report and `next_offset: 1`. Set `offset` to that match count and preview again
+to get `[6,10)` in the second report and `next_offset: null`. Start at zero
+after changing the query, selection or wire order.
+
+Use at most 16 distinct Capture Refs. If two readers select the same capture,
+change one reader's selection before trying again. A missing or corrupt report
+rejects the entire page, even after lookahead. Preview never runs the report
+producers or refreshes Files. Run the search node explicitly to retain one page
+and its evidence. Read that execution's `value` with `execution_output` after
+editing the query or reopening the workspace.
