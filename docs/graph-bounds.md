@@ -69,6 +69,56 @@ consumed state/definition revisions and tagged result. It does not execute
 downstream consumers or adopt presentation coordinates. Run a numeric consumer
 explicitly if its derived report also needs retention.
 
+## Select whole cards in an area
+
+Publish `graph_bounds.area_selection_definition(code)` from the retained bounds
+module as above. Its pure `execute_area_selection` entrypoint accepts a generic
+tagged JSON `request` and a null `run` action. Wire `value` directly to `request`
+on [Selection](graph-clipboard.md), published separately from the captured
+`graph_clipboard` module. The first node chooses IDs; only Selection extracts
+the subgraph and reports crossing edges.
+
+For a presentation graph named `report`, supply this setting or producer value:
+
+```python
+request = {"kind": "json", "value": {
+    "graph": report, "rect": [20, 30, 400, 90],
+    "node_dimensions": {"manifest": [180, 90], "operation": [180, 90], "result": [180, 90]}}}
+```
+
+Use the same authored units for origins, `[x, y, width, height]` and measured
+card sizes. Measure at 100% or undo the camera transform first. Supply exactly
+one `[width, height]` for every exact node ID, including distant cards. Each
+component and far edge must be within +/-1,000,000,000; both extents must be
+positive and advance their origins. Invalid sizes, sources or edges reject the
+whole observation. The byte, depth and value limits below apply here too.
+
+At y=30, Manifest at x=20 and Operation at x=240 fit exactly, including
+the right and bottom edges. Result at x=430 or x=410 does not fit. The tagged
+output contains the complete original `graph` with metadata and wires, plus
+`selected_node_ids` in graph order (possibly empty). With an `input` wire
+from Manifest to Operation and a `reply` to Result, Selection keeps only
+`input` and returns `excluded_edge_ids: ["reply"]`.
+
+Run Selection explicitly to retain its consumed request and extraction. Run
+Area separately to retain the measurements themselves. After reopening, a
+host adapter can read Selection's `execution_output` on Load and present
+`observation.value.value.graph` as a page through `mountWorkspace`. No move,
+snap, saved group, automatic adoption or drag gesture is installed. The static
+page uses local storage; the embedding host supplies measurements and readback.
+
+Run `python -B -m pytest tests/test_workflow_area.py -q -p no:cacheprovider`
+against an isolated installed wheel with Node 22+ and Chrome (`PLAINA_BROWSER`
+can set its path). The test host supplies a 90-unit card height. Chrome measures
+the three cards and the rectangle spanning the first two. The test feeds those
+measurements to the producer, runs each node deliberately and reopens the
+workspace. Chrome then clicks Load and both titles and checks the retained wire
+and read-only traffic before the test replays the commands separately.
+The harness passes inspectable functions and separate JSON arguments through
+CDP, loads the served workspace module with a static import, and waits for the
+new document's execution context before interacting. Missing browser or Node
+prerequisites, blocked hit targets, page errors and unexpected traffic fail.
+
 ## Limits and recovery
 
 The complete combined tagged request, every complete input Observation including
