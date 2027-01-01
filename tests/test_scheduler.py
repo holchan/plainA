@@ -2080,6 +2080,122 @@ def test_durable_clock_follows_snapshot_during_concurrent_admission(
     assert output.read_text(encoding="utf-8") == "First report\nConcurrent report\n"
 
 
+def test_durable_cancel_observes_concurrent_admission_without_effect(tmp_path, durable_types):
+    DurableQueue, _, _, Record = durable_types
+    reading, published = Event(), Event()
+    clock = [10]
+    calls = []
+    effect = tmp_path / "effect.txt"
+    effect.write_bytes(b"untouched\n")
+
+    class GatedQueue(DurableQueue):
+        armed = False
+
+        def snapshot(self):
+            if self.armed:
+                self.armed = False
+                reading.set()
+                assert published.wait(5)
+            return super().snapshot()
+
+    def callback(item):
+        calls.append(item["id"])
+        effect.write_bytes(b"unexpected effect\n")
+
+    path = tmp_path / "queue.db"
+    with GatedQueue(path) as queue, DurableQueue(path) as writer:
+        scheduler = Scheduler(DurableQueueAdapter(queue, clock=lambda: clock[0]),
+                              callback, clock=lambda: clock[0])
+        scheduler.admit("target", {}, priority=10)
+        queue.armed = True
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            cancelling = executor.submit(scheduler.cancel, "target")
+            try:
+                assert reading.wait(5)
+                clock[0] = 11
+                writer.enqueue([Record("later", {}, queued_at=11)],
+                               expected_revision=writer.snapshot().revision)
+            finally:
+                published.set()
+            assert cancelling.result(timeout=5) is True
+        assert scheduler.error is None
+        assert scheduler.inspect("target").status == "cancelled"
+        assert calls == []
+        assert effect.read_bytes() == b"untouched\n"
+    with DurableQueue(path) as reopened:
+        rows = reopened.snapshot().items
+        assert [(row["id"], row["state"], len(row["attempts"])) for row in rows] == [
+            ("target", "failed", 1), ("later", "queued", 0)]
+        assert rows[0]["attempts"][0]["claimed_at"] == 11
+    assert effect.read_bytes() == b"untouched\n"
+
+
+@pytest.mark.parametrize("cancel_after_drain", [False, True])
+def test_durable_running_stop_snapshot_uses_current_clock_and_finite_scope(
+        tmp_path, durable_types, cancel_after_drain):
+    DurableQueue, _, _, Record = durable_types
+    reading, published, running, finish = Event(), Event(), Event(), Event()
+    clock = [10]
+    calls = []
+    effect = tmp_path / "reports.txt"
+
+    class GatedQueue(DurableQueue):
+        armed = False
+
+        def snapshot(self):
+            if self.armed:
+                self.armed = False
+                reading.set()
+                assert published.wait(5)
+            return super().snapshot()
+
+    def callback(item):
+        calls.append(item["id"])
+        if item["id"] == "first":
+            running.set()
+            assert finish.wait(5)
+        with effect.open("ab") as stream:
+            stream.write((item["id"] + "\n").encode("utf-8"))
+
+    path = tmp_path / "queue.db"
+    with GatedQueue(path) as queue, DurableQueue(path) as writer:
+        scheduler = Scheduler(DurableQueueAdapter(queue, clock=lambda: clock[0]),
+                              callback, clock=lambda: clock[0])
+        scheduler.admit("first", {}, priority=10)
+        if cancel_after_drain:
+            scheduler.admit("pending", {}, priority=1)
+        scheduler.start()
+        try:
+            assert running.wait(5)
+            if cancel_after_drain:
+                scheduler.stop(wait=False)
+            queue.armed = True
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                stopping = executor.submit(scheduler.stop, cancel_pending=cancel_after_drain)
+                try:
+                    assert reading.wait(5)
+                    clock[0] = 11
+                    writer.enqueue([Record("later", {}, queued_at=11)],
+                                   expected_revision=writer.snapshot().revision)
+                finally:
+                    published.set()
+                    finish.set()
+                stopping.result(timeout=5)
+        finally:
+            published.set()
+            finish.set()
+            scheduler.stop()
+        assert scheduler.error is None
+        assert calls == (["first"] if cancel_after_drain else ["first", "later"])
+    with DurableQueue(path) as reopened:
+        rows = reopened.snapshot().items
+        assert [(row["id"], row["state"], len(row["attempts"])) for row in rows] == (
+            [("first", "completed", 1), ("pending", "failed", 1), ("later", "queued", 0)]
+            if cancel_after_drain else [("first", "completed", 1), ("later", "completed", 1)])
+        assert rows[1]["attempts"][0]["claimed_at"] == 11
+    assert effect.read_bytes() == (b"first\n" if cancel_after_drain else b"first\nlater\n")
+
+
 def test_durable_stop_clock_follows_concurrent_admission_snapshot(tmp_path, durable_types):
     DurableQueue, _, _, _ = durable_types
     reading, published, armed = Event(), Event(), Event()
