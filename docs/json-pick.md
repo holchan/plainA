@@ -101,6 +101,54 @@ Construction, publication, placement, wiring, state edits and repeated `evaluate
 previews create no occurrences and activate no connected consumers. A value wire
 to a sink makes its value available; only an explicit sink action sends it.
 
+## Consume a typed operation result
+
+To pass selected evidence to the next report step, copy the producer's complete
+published `evidence` port type, not its unwrapped payload schema:
+
+```python
+result_type = next(port["type"] for port in operation_definition["ports"]
+                   if port["id"] == "evidence")
+pick = pick_definition(code, input_type=result_type)
+```
+
+`input_type` is optional and independent of `output_type`. Both accept a complete
+closed tagged JSON schema requiring exactly `kind` and `value`, with `kind` fixed
+to `{"const":"json"}`. Construction validates and detaches each schema, retaining
+`$defs` and local references. Supplying `input_type` changes only `input`; `keys`
+and, unless pinned separately, `value` stay generic. Omitting both keeps the
+original declaration. Wrong envelopes and unresolved references are refused.
+Runtime's conservative exact-schema wire checks remain authoritative.
+
+Inside an ordinary composition:
+
+1. Connect `provider.evidence` to `pick.input` with `read: "result"` and set
+   Pick's `keys` to `{"kind":"json","value":["dispatch","native"]}`.
+2. Connect `pick.value` to Encode JSON's `input` with `read: "current"`. Route
+   the composition entry action to `provider.run`, then `provider.$succeeded`
+   to Encode JSON's `run`. Expose `pick.value` as a generic JSON output using
+   `current`, and optionally Encode JSON's `value` using `result`.
+3. Submit the composition once. The saved selection has exactly `dispatch` and
+   `native`, for example `dispatch: "observed"`, `native.status: "accepted"`
+   and `native.handle: {"job":"J7"}`. Local success is not native completion.
+   A request containing `private-note` stays in the original saved evidence,
+   but `request` is absent from this selection. Source references survive.
+
+Selection is not redaction inside selected fields: all of `native` is retained.
+It is independent of formatting and status routing. Reading, editing and
+previewing do not invoke a provider. Previewing this result wire outside its
+invocation frame refuses `activation_required`, even after an earlier run.
+
+After reopening, read the composition's saved JSON output using
+`execution_output` over `/api/read`; this requires neither the original request
+nor a provider binding. To correct missing or duplicate keys without invoking
+again, use a [Saved JSON output](saved-outputs.md) node pinned with
+`value_schema=result_type`, selecting the earlier provider execution's `evidence`.
+Wire its `value` to the typed Pick, change `keys`, and submit a fresh command ID.
+Earlier failures and original evidence remain unchanged. A pinned `output_type`
+mismatch fails `invalid_result` before a downstream writer runs. Do not resubmit
+an uncertain provider dispatch: inspect and reconcile the original effect first.
+
 ## Wire selected fields to an operation
 
 Use the consumer's **complete port type**, not its unwrapped payload schema.
@@ -194,7 +242,15 @@ suite refuses source-tree imports. Run from the checkout:
 
 ```powershell
 python -B -m pytest tests/test_precondition_projection.py::test_pick_only_declared_preconditions_from_manifest -q -p no:cacheprovider
+python -B -m pytest tests/test_workflow_result_fields.py -q -p no:cacheprovider
 python -B -m pytest tests/test_json_pick.py tests/test_node_library.py tests/test_serialization.py tests/test_definitions.py -q -p no:cacheprovider
 ```
 
 Existing consumers and shared Python dependencies need no changes.
+
+The result-field suite requires the same scratch-installed candidate. Its real
+loopback/SQLite scenarios check out-of-frame refusal, one counted deterministic
+provider invocation, complete saved Observations and definition revisions,
+reopen/readback with one HTTP read and no command, correction from saved evidence,
+and output mismatch before a filesystem writer. These are local provider-contract
+checks, not live remote-provider or native-host conformance.
