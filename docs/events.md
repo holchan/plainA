@@ -262,6 +262,35 @@ full-command SHA256 fingerprint, status and nullable receipt. IDs come from
 the caller, never from event order, cursor or a guessed occurrence count.
 Changing the contents of an existing identity gives `command_conflict`.
 
+Every command key is a nonempty strict-Unicode identity. The 256-character hint
+field bound does not apply to command identities; the whole cell must still fit
+within 64 KiB. Fingerprints remain 64 lowercase hexadecimal characters. At each
+owner-cell read and before every state publication, Tick checks **all** entries,
+including IDs absent from the current authorizations:
+
+- `pending` requires `receipt=null`.
+- `accepted` and `rejected` require a valid public `Receipt`, with `command_id`
+  exactly equal to the enclosing command key and `disposition` exactly equal to
+  the entry's status.
+- Receipt rules still apply: an accepted receipt has `error=null` and valid
+  reference values; a rejected receipt has a valid nonnull public Error and an
+  empty `refs` map. Missing, empty or malformed receipts cannot settle an entry.
+
+An inconsistent ledger raises `invalid_state` with the fixed message
+`Trigger command ledger is inconsistent; inspect and correct the owner state`.
+No command IDs, receipt payloads or diagnostic paths appear in that error.
+On the initial owner inspection, this refusal precedes changes retrieval, cursor
+or observation publication and target submission. Tick neither repairs nor
+discards evidence. A later read also refuses contradictions introduced while a
+tick is running; earlier committed observations or effects remain evidence.
+Malformed fresh invocation acknowledgements still leave the reservation pending
+and produce `dispatch_unknown`.
+
+This tightens compatibility for malformed retained cells without changing the
+version-1 schema, ports or direct helper APIs. Existing consistent ledgers retain
+their behavior. Structural consistency does not authenticate caller-supplied
+receipts against another authority or prove that an external effect completed.
+
 Each fresh attempt crosses these separate commits. Compare-and-set (CAS)
 requires the state revision read by the caller to still be current:
 
@@ -277,6 +306,66 @@ or reordered hints. Accepted does not mean the target succeeded. Another owner
 cell is another dedupe scope; this is not a global or remote exactly-once claim.
 Callers must preserve the cell and identities across reopen. The ledger never
 silently evicts entries. Do not clear it to retry an unknown effect.
+
+### Inspect, correct and retry
+
+The host owns repair. First inspect the owner cell, actual command receipts,
+referenced execution records, saved outputs and the sink. Retain the original
+evidence. For example, suppose the host has independently recovered a valid
+accepted `confirmed_receipt` for `settled_id`, and inspection established that
+only that entry's stored receipt/status is contradictory:
+
+```python
+from plaina.api import detached, validate_record
+from plaina.events import tick
+
+snapshot = runtime.inspect(owner_ref)
+corrected = detached(snapshot["body"]["state"])
+validate_record("Receipt", confirmed_receipt)
+assert confirmed_receipt["command_id"] == settled_id
+assert confirmed_receipt["disposition"] == "accepted"
+execution = runtime.inspect(confirmed_receipt["refs"]["execution"])
+# Inspect execution["body"], read its saved output if succeeded, and check the
+# actual sink before deciding what evidence the host can retain.
+corrected["commands"][settled_id]["status"] = "accepted"
+corrected["commands"][settled_id]["receipt"] = detached(confirmed_receipt)
+repair = runtime.invoke({"id": "correct-tick-cell-1", "op": "state.compare_set", "args": {
+    "instance": owner_ref,
+    "expected_revision": snapshot["body"]["state_revision"],
+    "value": corrected,
+}})
+assert repair["disposition"] == "accepted", repair
+result = tick(runtime, owner_ref, selector, authorizations,
+              bounds={"milliseconds": 30000})
+```
+
+Preserve every valid command identity and fingerprint. Correct every inconsistent
+entry; an unrelated later entry still blocks the next tick. Leave genuinely
+unresolved pending records pending. The revision check prevents overwriting a
+concurrent owner edit; inspect again after a conflict. Repair itself submits no
+target. A separate tick can observe again, but pending and corrected settled IDs
+remain fenced. A deliberately authorized fresh ID requires a fresh eligible
+source hint to dispatch. An empty command key is itself invalid and cannot be
+made valid while preserving that key; it requires an explicit host decision.
+
+An explicit Tick `run` may be accepted before it inspects the cell. A contradictory
+ledger at its initial owner inspection raises the public `DispatchRefused`
+subclass of `ApiError`: the accepted outer occurrence is retained as `failed`,
+`not_dispatched`, with null outputs and the fixed `invalid_state` error above.
+Only its ordinary closure, execution and receipt evidence can be added; the owner
+cell and target effects stay unchanged. Inspect that occurrence, repair the owner
+cell and choose a fresh outer Tick command ID. Replaying the old outer command
+keeps its original receipt and failure evidence; saved successful observations
+remain readable after repair and reopen.
+
+Only the initial ledger validation establishes this definite refusal. If a later
+owner read or publication finds a contradiction after a cursor update or possible
+target dispatch, it remains an ordinary `ApiError`; an effectful outer occurrence
+retains `interrupted/dispatch_unknown` with null outputs. The direct helper still
+reports the fixed `invalid_state` ledger error. Earlier commits and effects are
+not rolled back. Inspect owner state, canonical receipts, executions and the sink
+before deciding what happened; an outer unknown error alone is not proof of
+target admission or completion.
 
 Crash windows remain visible:
 
@@ -364,6 +453,10 @@ Capture tests retain exact derived results and inspected state, distinguish
 refusal from failed accepted executions, recover through state edits, and adopt
 a legacy value-only declaration explicitly. They check SQL records and real
 sink bytes across previews, capture, close/reopen and command replay.
+Stored-receipt tests persist contradictory cells through public revision-checked
+CAS using real sink receipts and fingerprints, compare every SQLite row and sink
+byte across repeated refusal and reopen, account for outer Tick evidence, and
+exercise explicit host repair without replaying pending or settled targets.
 
 Automatic scheduling, durable wake delivery, streaming, external writes,
 interrupt/resume, multi-owner transactions and cross-owner draft clearing are

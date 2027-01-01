@@ -4,13 +4,14 @@ from collections import Counter
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 import pytest
 
-from plaina.api import ApiError, detached, encode, validate_record
+from plaina.api import ApiError, DispatchRefused, detached, encode, validate_record, validate_schema
 from plaina import events
 from plaina.runtime import Context, open_workspace
 
@@ -97,6 +98,173 @@ def assert_public_failure(error, code):
 
 def run(world, identity="send-1", **kwargs):
     return events.tick(world, OWNER, SELECTOR, [authorized(identity)], **kwargs)
+
+
+INCONSISTENT_RECORDS = [
+    "pending-receipt", "accepted-null", "accepted-empty", "accepted-malformed",
+    "rejected-null", "rejected-empty", "rejected-malformed", "wrong-command",
+    "wrong-disposition", "accepted-error", "accepted-invalid-ref",
+    "rejected-null-error", "rejected-nonempty-refs", "rejected-invalid-error",
+    "extra-receipt-field", "empty-identity",
+]
+LEDGER_ERROR = {"code": "invalid_state",
+    "message": "Trigger command ledger is inconsistent; inspect and correct the owner state",
+    "refs": [], "evidence": []}
+
+
+def contradictory_record(case, identity, receipt, fingerprint):
+    """Caller-authored contradictions; no production validator builds the oracle."""
+    receipt = detached(receipt)
+    rejection = {"code": "conflict", "message": "private receipt payload", "refs": [], "evidence": []}
+    rejected = {**receipt, "disposition": "rejected", "refs": {}, "error": rejection}
+    status = "accepted"
+    if case == "pending-receipt":
+        status = "pending"
+    elif case in ("accepted-null", "rejected-null"):
+        receipt = None
+    elif case in ("accepted-empty", "rejected-empty"):
+        receipt = {}
+    elif case in ("accepted-malformed", "rejected-malformed"):
+        del receipt["cursor"]
+    elif case == "wrong-command":
+        receipt["command_id"] = "private-other-command"
+    elif case == "wrong-disposition":
+        receipt = rejected
+    elif case == "accepted-error":
+        receipt["error"] = rejection
+    elif case == "accepted-invalid-ref":
+        receipt["refs"] = {"execution": {"workspace": "private-ref"}}
+    elif case == "rejected-null-error":
+        receipt = {**rejected, "error": None}
+    elif case == "rejected-nonempty-refs":
+        receipt = {**rejected, "refs": {"execution": TARGET}}
+    elif case == "rejected-invalid-error":
+        receipt = {**rejected, "error": {**rejection, "evidence": "private-invalid-evidence"}}
+    elif case == "extra-receipt-field":
+        receipt["private-extra-field"] = "private payload"
+    elif case == "empty-identity":
+        identity = ""
+    else:
+        raise AssertionError(case)
+    if case.startswith("rejected-"):
+        status = "rejected"
+    return identity, {"fingerprint": fingerprint, "status": status, "receipt": receipt}
+
+
+@pytest.mark.parametrize("case", INCONSISTENT_RECORDS)
+@pytest.mark.parametrize("selected", [True, False])
+def test_inconsistent_stored_receipts_refuse_before_changes_or_any_write(case, selected):
+    world = World()
+    identity = "send-1" if selected else "private-unselected-later"
+    receipt = {"command_id": identity, "disposition": "accepted", "refs": {}, "cursor": "w:1", "error": None}
+    key, record = contradictory_record(case, identity, receipt, "a" * 64)
+    # A valid first record must not hide an invalid later, unselected record.
+    world.state["commands"] = {"first-valid": {"fingerprint": "b" * 64, "status": "pending", "receipt": None},
+                                key: record}
+    world.on_changes = lambda *_: pytest.fail("Invalid ledger reached changes retrieval")
+    inputs = [detached(OWNER), detached(SELECTOR), [authorized()]]
+    before = detached([world.state, *inputs])
+    with pytest.raises(ApiError) as error:
+        events.tick(world, *inputs)
+    assert_public_failure(error, "invalid_state")
+    assert error.value.error == LEDGER_ERROR
+    assert [world.state, *inputs] == before
+    assert world.state_revision == 0
+    assert world.calls == []  # Neither CAS nor submission.
+    assert world.inspections == {"trigger": 1}
+
+
+@pytest.mark.parametrize("case", INCONSISTENT_RECORDS)
+def test_inconsistent_ledger_cannot_be_published(case):
+    world = World()
+    snapshot = world.inspect(OWNER)
+    state = events.initial_state()
+    receipt = {"command_id": "private-id", "disposition": "accepted", "refs": {}, "cursor": "w:1", "error": None}
+    key, record = contradictory_record(case, "private-id", receipt, "a" * 64)
+    state["commands"][key] = record
+    before = detached([snapshot, state])
+    with pytest.raises(ApiError) as error:
+        events._save(world, OWNER, snapshot, state, events._Budget({}, lambda: 0))
+    assert error.value.error == LEDGER_ERROR
+    assert [snapshot, state] == before
+    assert world.state == events.initial_state()
+    assert world.calls == []
+
+
+@pytest.mark.parametrize("status", ["accepted", "rejected", "pending"])
+def test_valid_long_unicode_command_id_remains_fenced_and_results_are_detached(status):
+    world = World()
+    identity = "caller-" + "\u96ea\U0001f642e\u0301" * 300
+    command = authorized(identity)["command"]
+    receipt = {"command_id": identity, "disposition": status, "refs": {}, "cursor": "w:1", "error": None}
+    if status == "pending":
+        receipt = None
+    elif status == "rejected":
+        receipt["error"] = {"code": "conflict", "message": "Refused", "refs": [], "evidence": []}
+    world.state["commands"][identity] = {"fingerprint": hashlib.sha256(encode(command)).hexdigest(),
+                                         "status": status, "receipt": detached(receipt)}
+    result = run(world, identity)
+    assert result["commands"] == [{"id": identity, "status": status, "receipt": receipt}]
+    before = detached(world.state)
+    if receipt is not None:
+        result["commands"][0]["receipt"]["refs"]["edited-result"] = detached(TARGET)
+        if status == "rejected":
+            result["commands"][0]["receipt"]["error"]["refs"].append(detached(TARGET))
+    else:
+        result["commands"][0]["receipt"] = {}
+    assert world.state == before
+    assert world.submissions == []
+
+
+def test_non_unicode_ledger_identity_keeps_strict_codec_refusal():
+    world = World()
+    world.state["commands"]["\ud800"] = {"fingerprint": "a" * 64, "status": "pending", "receipt": None}
+    with pytest.raises(ApiError) as error:
+        run(world)
+    assert_public_failure(error, "invalid_utf8")
+    assert world.calls == []
+
+
+def test_fresh_invocation_invalid_state_still_has_unknown_dispatch():
+    world = World()
+
+    def fail(_):
+        raise ApiError("invalid_state", "Target boundary failed")
+
+    world.effect = fail
+    with pytest.raises(ApiError) as error:
+        run(world)
+    assert_public_failure(error, "dispatch_unknown")
+    assert world.state["commands"]["send-1"]["status"] == "pending"
+    assert len(world.submissions) == 1
+
+
+@pytest.mark.parametrize("boundary", ["before-reservation", "after-dispatch"])
+def test_later_owner_read_validates_unselected_entries_without_overwriting_them(boundary):
+    world = World()
+    original = world.inspect
+    corrupted = []
+
+    def corrupt():
+        world.state["commands"]["z-unselected"] = {"fingerprint": "a" * 64,
+                                                    "status": "accepted", "receipt": None}
+        corrupted.append(detached(world.state))
+
+    def inspect(ref):
+        if boundary == "before-reservation" and ref == OWNER and world.inspections["trigger"] == 1:
+            corrupt()
+        return original(ref)
+
+    world.inspect = inspect
+    if boundary == "after-dispatch":
+        world.effect = lambda _: corrupt()
+    with pytest.raises(ApiError) as error:
+        run(world)
+    assert error.value.error == LEDGER_ERROR
+    assert world.state == corrupted[0]
+    assert not isinstance(error.value, DispatchRefused)
+    assert len(world.submissions) == (1 if boundary == "after-dispatch" else 0)
+    assert len(world.calls) == (3 if boundary == "after-dispatch" else 1)
 
 
 def test_pure_selection_match_and_raw_projection_do_not_submit_or_mutate():
@@ -656,6 +824,326 @@ def database_records(runtime):
             "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
         return {table: sorted(tuple(row) for row in connection.execute(f'SELECT * FROM "{table}"'))
                 for table in tables}
+
+
+def tick_command(runtime, nodes, identity, authorizations):
+    return {"id": identity, "op": "execution.submit", "args": {
+        "target": {"node": nodes["tick"], "port": "run"},
+        "expected_definition": runtime.inspect(nodes["tick"])["body"]["definition"]["revision"],
+        "inputs": {"request": {"kind": "json", "value": {
+            "selector": {"refs": [nodes["text"]], "kinds": ["state"]},
+            "authorizations": authorizations, "bounds": {"milliseconds": 30000}}}}, "parent": None}}
+
+
+def assert_only_outer_tick_evidence(before, after, command, receipt):
+    """Account for all SQL differences, independently of Tick's returned result."""
+    added_objects = set(after["objects"]) - set(before["objects"])
+    assert Counter(row[1] for row in added_objects) == {"closure": 1, "execution": 1}
+    object_ids = {row[0] for row in added_objects}
+    execution_id = receipt["refs"]["execution"]["object"]
+    for table in before:
+        if table == "sqlite_sequence":
+            assert dict(after[table])["events"] == max(row[0] for row in after["events"])
+            continue
+        assert set(before[table]) <= set(after[table]), table
+        added = set(after[table]) - set(before[table])
+        if table in ("objects", "revisions"):
+            assert all(row[0] in object_ids for row in added), table
+        elif table == "events":
+            assert all(row[1] in object_ids and row[4] == command["id"] for row in added)
+        elif table == "executions":
+            assert {row[0] for row in added} == {execution_id}
+        elif table == "receipts":
+            assert added == {(command["id"], hashlib.sha256(encode(command)).hexdigest(), encode(receipt))}
+        elif table == "commands":
+            assert all(row[0] == command["id"] for row in added)
+        else:
+            assert not added, table
+
+
+@pytest.mark.parametrize("case", INCONSISTENT_RECORDS)
+def test_real_contradictory_cell_refuses_reopen_and_explicit_caller_repair(tmp_path, example, monkeypatch, case):
+    sink = tmp_path / "output.txt"
+    settled_id = "z-settled-" + "\u96ea\U0001f642e\u0301" * 100
+    with open_workspace(tmp_path) as runtime:
+        nodes = example.setup(runtime, sink)
+        assert runtime.describe()["artifact_sha256"] is not None
+        assert Path(events.__file__).read_bytes() == (EXAMPLE.parent.parent / "src/plaina/events.py").read_bytes()
+        edit_text(runtime, example, nodes, "seed-draft", "original effect")
+        settled = example.authorization(runtime, nodes, settled_id)
+        seed_command = tick_command(runtime, nodes, "seed-tick", [settled])
+        seed_receipt = runtime.invoke(seed_command)
+        assert seed_receipt["disposition"] == "accepted"
+        seed_execution = runtime.inspect(seed_receipt["refs"]["execution"])["body"]
+        assert seed_execution["status"] == "succeeded"
+        seed_output = runtime.read({"kind": "execution_output", "execution": seed_receipt["refs"]["execution"], "port": "value"})
+        valid_record = runtime.inspect(nodes["tick"])["body"]["state"]["commands"][settled_id]
+        assert valid_record["fingerprint"] == hashlib.sha256(encode(settled["command"])).hexdigest()
+        validate_record("Receipt", valid_record["receipt"])
+        target_execution = runtime.inspect(valid_record["receipt"]["refs"]["execution"])["body"]
+        assert target_execution["status"] == "succeeded"
+        assert target_execution["command_id"] == settled_id
+        assert runtime.read({"kind": "execution_output", "execution": valid_record["receipt"]["refs"]["execution"],
+                             "port": "value"})["value"] == {"kind": "text", "value": "original effect"}
+
+        # A real admission with a lost acknowledgement creates genuine pending.
+        edit_text(runtime, example, nodes, "pending-draft", "original effect")
+        pending = example.authorization(runtime, nodes, "a-unresolved")
+        original_invoke = runtime.invoke
+
+        def lose_ack(command):
+            result = original_invoke(command)
+            if command["id"] == pending["command"]["id"]:
+                assert result["disposition"] == "accepted"
+                raise OSError("acknowledgement lost after actual sink effect")
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "invoke", lose_ack)
+            with pytest.raises(ApiError) as error:
+                events.tick(runtime, nodes["tick"], {"refs": [nodes["text"]], "kinds": ["state"]}, [pending],
+                            bounds={"milliseconds": 30000})
+        assert_public_failure(error, "dispatch_unknown")
+        pending_record = runtime.inspect(nodes["tick"])["body"]["state"]["commands"]["a-unresolved"]
+        assert pending_record == {"fingerprint": hashlib.sha256(encode(pending["command"])).hexdigest(),
+                                  "status": "pending", "receipt": None}
+
+        rejected = example.authorization(runtime, nodes, "b-rejected")
+        rejected["command"]["args"]["expected_definition"] = "wrong-definition"
+        rejection = runtime.invoke(rejected["command"])
+        assert rejection["disposition"] == "rejected"
+        validate_record("Receipt", rejection)
+        state = detached(runtime.inspect(nodes["tick"])["body"]["state"])
+        state["commands"]["b-rejected"] = {"fingerprint": hashlib.sha256(encode(rejected["command"])).hexdigest(),
+                                           "status": "rejected", "receipt": rejection}
+        malformed_id, malformed = contradictory_record(case, settled_id, valid_record["receipt"], valid_record["fingerprint"])
+        if malformed_id != settled_id:
+            del state["commands"][settled_id]
+        state["commands"][malformed_id] = malformed
+        validate_schema(events.STATE_SCHEMA, state)  # Deliberately admissible v1 wire shape.
+        example.accepted(runtime, "persist-malformed-cell", "state.compare_set", {"instance": nodes["tick"],
+            "expected_revision": runtime.inspect(nodes["tick"])["body"]["state_revision"], "value": state})
+        assert sink.read_bytes() == (f"original effect{os.linesep}" * 2).encode("utf-8")
+        owner_before = runtime.inspect(nodes["tick"])["body"]
+        rows_before = database_records(runtime)
+        sink_before = sink.read_bytes()
+        fresh = example.authorization(runtime, nodes, "fresh-output")
+        direct_inputs = detached([nodes["tick"], {"refs": [nodes["text"]], "kinds": ["state"]}, [fresh]])
+        original_inputs = detached(direct_inputs)
+
+        def refuse(host):
+            calls = []
+            with monkeypatch.context() as patch:
+                for name in ("inspect", "changes", "invoke"):
+                    original = getattr(host, name)
+
+                    def counted(*args, _name=name, _original=original):
+                        calls.append((_name, detached(list(args))))
+                        return _original(*args)
+
+                    patch.setattr(host, name, counted)
+                with pytest.raises(ApiError) as error:
+                    events.tick(host, *direct_inputs, bounds={"milliseconds": 30000})
+            assert error.value.error == LEDGER_ERROR
+            assert calls == [("inspect", [nodes["tick"]])]
+            assert direct_inputs == original_inputs
+            assert host.inspect(nodes["tick"])["body"] == owner_before
+            assert database_records(host) == rows_before
+            assert sink.read_bytes() == sink_before
+
+        refuse(runtime)
+        refuse(runtime)
+    with open_workspace(tmp_path) as runtime:
+        refuse(runtime)
+        failed_command = tick_command(runtime, nodes, "refused-outer-tick", [fresh])
+        failed_receipt = runtime.invoke(failed_command)
+        assert failed_receipt["disposition"] == "accepted"
+        failed_execution = runtime.inspect(failed_receipt["refs"]["execution"])["body"]
+        validate_record("Execution", failed_execution)
+        assert failed_execution["status"] == "failed"
+        assert failed_execution["dispatch"] == "not_dispatched"
+        assert failed_execution["error"] == LEDGER_ERROR
+        assert failed_execution["outputs"] is None
+        assert runtime.inspect(nodes["tick"])["body"] == owner_before
+        assert sink.read_bytes() == sink_before
+        rows_after_outer = database_records(runtime)
+        assert_only_outer_tick_evidence(rows_before, rows_after_outer, failed_command, failed_receipt)
+
+        # Inspect canonical receipts independently before the host corrects its cell.
+        persisted_receipts = {row[0]: json.loads(row[2]) for row in rows_after_outer["receipts"]}
+        assert persisted_receipts[settled_id] == valid_record["receipt"]
+        assert persisted_receipts["a-unresolved"]["disposition"] == "accepted"
+        assert persisted_receipts["b-rejected"] == rejection
+        if case == "empty-identity":
+            # An empty identity cannot be repaired while preserving every key.
+            return
+        corrected = detached(owner_before["state"])
+        corrected["commands"][settled_id] = detached(valid_record)
+        assert {key: entry["fingerprint"] for key, entry in corrected["commands"].items()} == {
+            key: entry["fingerprint"] for key, entry in state["commands"].items()}
+        example.accepted(runtime, "host-correct-cell", "state.compare_set", {"instance": nodes["tick"],
+            "expected_revision": owner_before["state_revision"], "value": corrected})
+        assert sink.read_bytes() == sink_before
+        assert runtime.inspect(nodes["tick"])["body"]["state"] == corrected
+
+        # Observe after repair without admitting any fresh command.
+        repaired_command = tick_command(runtime, nodes, "repaired-tick", [pending, settled])
+        repaired_receipt = runtime.invoke(repaired_command)
+        repaired_execution = runtime.inspect(repaired_receipt["refs"]["execution"])["body"]
+        assert repaired_execution["status"] == "succeeded"
+        repaired_output = runtime.read({"kind": "execution_output", "execution": repaired_receipt["refs"]["execution"], "port": "value"})
+        assert sink.read_bytes() == sink_before
+        edit_text(runtime, example, nodes, "fresh-draft", "fresh effect")
+        result = events.tick(runtime, nodes["tick"], direct_inputs[1], [pending, settled, fresh], bounds={"milliseconds": 30000})
+        assert [entry["status"] for entry in result["commands"]] == ["pending", "accepted", "accepted"]
+        assert sink.read_bytes() == sink_before + f"fresh effect{os.linesep}".encode("utf-8")
+        # Supply another eligible source hint: retained IDs still fence all work.
+        edit_text(runtime, example, nodes, "later-draft", "must remain unsent")
+        events.tick(runtime, nodes["tick"], direct_inputs[1], [pending, settled, fresh], bounds={"milliseconds": 30000})
+        final_state = runtime.inspect(nodes["tick"])["body"]["state"]
+        assert final_state["commands"]["a-unresolved"] == pending_record
+        assert final_state["commands"][settled_id] == valid_record
+        assert final_state["commands"]["b-rejected"]["receipt"] == rejection
+        assert sink.read_bytes() == sink_before + f"fresh effect{os.linesep}".encode("utf-8")
+        with runtime.workspace.read() as connection:
+            targets = [json.loads(row[0]) for row in connection.execute("SELECT body FROM objects WHERE kind='execution'")]
+        assert Counter(body["command_id"] for body in targets if body["target"]["node"] == nodes["output"]) == {
+            settled_id: 1, "a-unresolved": 1, "fresh-output": 1}
+        final_rows = database_records(runtime)
+    with open_workspace(tmp_path) as runtime:
+        assert database_records(runtime) == final_rows
+        for command, receipt, terminal, saved in (
+            (seed_command, seed_receipt, seed_execution, seed_output),
+            (repaired_command, repaired_receipt, repaired_execution, repaired_output),
+            (failed_command, failed_receipt, failed_execution, None),
+        ):
+            assert runtime.invoke(command) == receipt
+            assert runtime.inspect(receipt["refs"]["execution"])["body"] == terminal
+            if saved is not None:
+                assert runtime.read({"kind": "execution_output", "execution": receipt["refs"]["execution"], "port": "value"}) == saved
+        assert runtime.inspect(nodes["tick"])["body"]["state"] == final_state
+        assert database_records(runtime) == final_rows
+        assert sink.read_bytes() == sink_before + f"fresh effect{os.linesep}".encode("utf-8")
+
+
+def test_real_outer_tick_ledger_refusal_records_failed_occurrence(tmp_path, example):
+    """An accepted outer occurrence must retain the pre-dispatch refusal category."""
+    sink = tmp_path / "output.txt"
+    with open_workspace(tmp_path) as runtime:
+        nodes = example.setup(runtime, sink)
+        edit_text(runtime, example, nodes, "seed-draft", "original effect")
+        settled = example.authorization(runtime, nodes, "settled-output")
+        selector = {"refs": [nodes["text"]], "kinds": ["state"]}
+        result = events.tick(runtime, nodes["tick"], selector, [settled], bounds={"milliseconds": 30000})
+        actual_receipt = result["commands"][0]["receipt"]
+        validate_record("Receipt", actual_receipt)
+        assert actual_receipt["disposition"] == "accepted"
+        assert runtime.inspect(actual_receipt["refs"]["execution"])["body"]["status"] == "succeeded"
+        assert sink.read_bytes() == f"original effect{os.linesep}".encode("utf-8")
+
+        snapshot = runtime.inspect(nodes["tick"])
+        malformed = detached(snapshot["body"]["state"])
+        record = malformed["commands"]["settled-output"]
+        assert record["fingerprint"] == hashlib.sha256(encode(settled["command"])).hexdigest()
+        assert record["receipt"] == actual_receipt
+        record["receipt"] = None
+        example.accepted(runtime, "persist-contradiction", "state.compare_set", {
+            "instance": nodes["tick"], "expected_revision": snapshot["body"]["state_revision"],
+            "value": malformed})
+        owner_before = runtime.inspect(nodes["tick"])["body"]
+        sink_before = sink.read_bytes()
+        rows_before = database_records(runtime)
+
+        fresh = example.authorization(runtime, nodes, "must-not-dispatch")
+        command = tick_command(runtime, nodes, "refused-outer", [fresh])
+        receipt = runtime.invoke(command)
+        validate_record("Receipt", receipt)
+        assert receipt["disposition"] == "accepted"
+        terminal = runtime.inspect(receipt["refs"]["execution"])["body"]
+        validate_record("Execution", terminal)
+        assert terminal["outputs"] is None
+        assert runtime.inspect(nodes["tick"])["body"] == owner_before
+        assert sink.read_bytes() == sink_before
+        rows_after = database_records(runtime)
+        assert_only_outer_tick_evidence(rows_before, rows_after, command, receipt)
+
+    with open_workspace(tmp_path) as runtime:
+        assert database_records(runtime) == rows_after
+        assert runtime.invoke(command) == receipt
+        assert runtime.inspect(receipt["refs"]["execution"])["body"] == terminal
+        assert runtime.inspect(nodes["tick"])["body"] == owner_before
+        assert sink.read_bytes() == sink_before
+        assert database_records(runtime) == rows_after
+
+    # Keep the required classification separate from target-admission evidence.
+    assert terminal["status"] == "failed"
+    assert terminal["dispatch"] == "not_dispatched"
+    assert terminal["error"] == LEDGER_ERROR
+
+
+@pytest.mark.parametrize("boundary", ["after-cursor", "after-dispatch"])
+def test_real_later_ledger_refusal_preserves_unknown_effects(tmp_path, example, monkeypatch, boundary):
+    sink = tmp_path / "output.txt"
+    sink.write_bytes(b"sentinel\n")
+    with open_workspace(tmp_path) as runtime:
+        nodes = example.setup(runtime, sink)
+        edit_text(runtime, example, nodes, "late-draft", "real effect")
+        owner_before = runtime.inspect(nodes["tick"])["body"]
+        authorization = example.authorization(runtime, nodes, "late-output")
+        command = tick_command(runtime, nodes, "late-tick", [authorization])
+        original_invoke = runtime.invoke
+        corrupted = []
+
+        def corrupt_after_effect(submission):
+            receipt = original_invoke(submission)
+            at_boundary = (submission["op"] == "state.compare_set" if boundary == "after-cursor"
+                           else submission["id"] == "late-output")
+            if at_boundary and not corrupted:
+                assert receipt["disposition"] == "accepted"
+                snapshot = runtime.inspect(nodes["tick"])
+                state = detached(snapshot["body"]["state"])
+                state["commands"]["z-unselected"] = {
+                    "fingerprint": "a" * 64, "status": "accepted", "receipt": None}
+                repair = original_invoke({"id": "concurrent-owner-edit", "op": "state.compare_set", "args": {
+                    "instance": nodes["tick"], "expected_revision": snapshot["body"]["state_revision"],
+                    "value": state}})
+                assert repair["disposition"] == "accepted"
+                corrupted.append(runtime.inspect(nodes["tick"])["body"])
+            return receipt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "invoke", corrupt_after_effect)
+            receipt = runtime.invoke(command)
+        assert receipt["disposition"] == "accepted"
+        terminal = runtime.inspect(receipt["refs"]["execution"])["body"]
+        validate_record("Execution", terminal)
+        assert terminal["status"] == "interrupted"
+        assert terminal["dispatch"] == "unknown"
+        assert terminal["error"]["code"] == "dispatch_unknown"
+        assert terminal["outputs"] is None
+        assert runtime.inspect(nodes["tick"])["body"] == corrupted[0]
+        assert corrupted[0]["state"]["cursor"] != owner_before["state"]["cursor"]
+        rows = database_records(runtime)
+        with runtime.workspace.read() as connection:
+            targets = [json.loads(row[0]) for row in connection.execute(
+                "SELECT body FROM objects WHERE kind='execution'")]
+        target_count = sum(body["command_id"] == "late-output" for body in targets)
+        assert target_count == (1 if boundary == "after-dispatch" else 0)
+        expected_bytes = b"sentinel\n" + (f"real effect{os.linesep}".encode("utf-8")
+                                                if boundary == "after-dispatch" else b"")
+        assert sink.read_bytes() == expected_bytes
+
+    with open_workspace(tmp_path) as runtime:
+        assert database_records(runtime) == rows
+        assert runtime.invoke(command) == receipt
+        assert runtime.inspect(receipt["refs"]["execution"])["body"] == terminal
+        with pytest.raises(ApiError) as failure:
+            events.tick(runtime, nodes["tick"], {"refs": [nodes["text"]], "kinds": ["state"]},
+                        [authorization], bounds={"milliseconds": 30000})
+        assert failure.value.error == LEDGER_ERROR
+        assert runtime.inspect(nodes["tick"])["body"] == corrupted[0]
+        assert database_records(runtime) == rows
+        assert sink.read_bytes() == expected_bytes
 
 
 class CountChanges:
