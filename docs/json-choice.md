@@ -42,7 +42,7 @@ Unsupported types, cycles and nonfinite values refuse the whole request.
 and chooses `execute_choose`. It declares empty object state, no defaults,
 `behavior="pure"`, `effects=[]`, three required single value inputs, one single
 `value` output and one `run` action with null schema. `condition` uses exactly
-the tagged-boolean schema returned by the existing math comparison. Both
+the tagged-boolean schema returned by the existing math comparison. By default both
 branches and the output use the generic tagged-JSON schema used by Decode,
 Select and Encode JSON. Runtime passes inputs as Observations:
 
@@ -114,6 +114,82 @@ not establish successful transformation.
    command ID. The old failed occurrence and its null outputs remain evidence;
    replaying its command does not retry the transformation.
 
+## Choose a retained job for Inspect
+
+Take the **whole** Value type from the published Inspect definition. Given its
+definition Ref and the captured Code records for `saved_outputs` and `json_choice`:
+
+```python
+from plaina.definitions import ports
+from plaina.json_choice import choice_definition
+from plaina.saved_outputs import saved_output_definition
+
+prior = ports(runtime.inspect(inspect_ref)["body"])["prior"]["type"]
+reader = saved_output_definition(reader_code, "json", value_schema=prior)
+choice = choice_definition(choice_code, value_schema=prior)
+```
+
+`value_schema` must be a supported closed object schema requiring exactly
+`kind` (constant `"json"`) and `value`. Do not pass just the payload schema.
+Choice copies it independently to `when_true`, `when_false` and `value`,
+including local `$defs` and `$ref`. This does not change graph compatibility,
+the boolean input, or the shared size limits. References must target supported
+subschema locations, not a schema map or literal data inside `const`/`enum`.
+
+Publish both definitions. Place two instances of the reader with `request`
+values `{"execution": first_ref, "port": "evidence"}` and
+`{"execution": second_ref, "port": "evidence"}` as tagged JSON. Connect their
+`value` ports through one pure record check each to `when_true` and `when_false`
+respectively, and Choice's `value` to `Inspect.prior`. Supply a tagged boolean to `condition`.
+With false, evaluate
+Choice alone: the result contains the second original request and native handle,
+but its sources cover **both** histories. Neither job is started or inspected.
+A missing port, scalar, missing request or missing native handle from the first
+reader must block preview and Inspect admission. The published `Inspect.prior`
+type only requires an object; typed readers and Choice alone do **not** validate
+the full lifecycle record. Capture this ordinary check as authored Python:
+
+```python
+from plaina.api import ApiError
+from plaina.external_operations import ExternalOperation
+
+def execute(context, inputs):
+    description = inputs["description"]["value"]["value"]
+    class RecordedDescription:
+        def describe(self, operation_id):
+            return description
+        def invoke(self, request):
+            raise ApiError("unsupported_operation", "Record validation cannot dispatch")
+        inspect = cancel = invoke
+    operation = ExternalOperation(RecordedDescription(), description["operation_id"])
+    record = inputs["prior"]["value"]["value"]
+    operation.as_observation(record)
+    if record["native"]["handle"] is None:
+        raise ApiError("missing_reference", "Retained job needs a native handle")
+    return {"value": inputs["prior"]}
+```
+
+Declare each check with single value inputs `prior` and `description`, output
+`value`, all with the exact `prior` type above, empty closed state, and
+`execution={"behavior":"pure","effects":[]}`. Default `description` to the
+tagged JSON description retained in the original Invoke definition's
+`defaults.binding.value.description`, **not** a newly selected provider.
+`RecordedDescription` returns captured metadata and refuses all dispatch methods;
+it performs no capability lookup. `as_observation` validates
+the complete request/native record and identities without contacting a provider.
+Return the original Observation unchanged to retain both histories. Eager
+resolution checks both jobs even when one is unselected. Correct a refused
+reader selection before trying again; generic Choice still accepts JSON objects
+without imposing this workflow's lifecycle policy.
+
+Close the unconfigured host before reopening with the matching provider.
+Submit **Inspect**, not Invoke, once. Its retained `inputs.prior` preserves the
+decision; read that execution's `evidence` for the provider's new observation.
+Changing the condition to true now previews the first job without changing the
+saved result. Replaying the identical submission ID and arguments returns the
+original receipt. A matching wire type does not authorize a different provider;
+check execution status and reconcile any unknown dispatch rather than retrying.
+
 ## Verification from an isolated wheel
 
 Build a temporary copy of this checkout's `src`, `pyproject.toml`, `README.md`
@@ -126,7 +202,7 @@ dependency cache. Set `PYTHONPATH` to that target and optionally set
 From the checkout, using the configured Python interpreter, run:
 
 ```text
-python -B -m pytest tests/test_json_choice.py tests/test_math_nodes.py tests/test_node_library.py tests/test_definitions.py tests/test_serialization.py -q -p no:cacheprovider
+python -B -m pytest tests/test_workflow_prior_choice.py tests/test_saved_output_schema_wire.py tests/test_json_choice.py tests/test_math_nodes.py tests/test_node_library.py tests/test_definitions.py tests/test_serialization.py -q -p no:cacheprovider
 ```
 
 The choice suite requires installed imports, compares their bytes independently
