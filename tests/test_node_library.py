@@ -3,6 +3,7 @@
 import hashlib
 import importlib
 import json
+import math
 from contextlib import closing
 from pathlib import Path
 import sqlite3
@@ -839,6 +840,9 @@ def test_run_admission_refuses_invalid_inputs_without_an_occurrence(graph, opera
      {"input": json_value([195, 169, 0])}, text_value("\u00e9\x00"), "invalid_utf8", "invalid_utf8"),
     ("select", {"input": json_value({"private-payload": None}), "path": json_value(["absent"])}, [],
      {"path": json_value(["private-payload"])}, json_value(None), "missing_key", "invalid_result"),
+    ("select", {"input": json_value({"keep": 7, "discard": [0] * 99_996}),
+                "path": json_value(["keep"])}, [],
+     {"input": json_value({"keep": 7, "discard": []})}, json_value(7), "value_limit", "invalid_result"),
     ("concat", {}, ['[1]', '"private-payload"'], '[]', json_value([1]), "invalid_collection", "invalid_result"),
     ("merge", {}, ['{"a":null}', '["private-payload"]'], '{}', json_value({"a": None}),
      "invalid_collection", "invalid_result"),
@@ -940,6 +944,186 @@ def cyclic_array():
     value = []
     value.append(value)
     return value
+
+
+def select_inputs(payload, path):
+    return {"input": {"value": json_value(payload), "sources": []},
+            "path": {"value": json_value(path), "sources": []}}
+
+
+@pytest.mark.parametrize("discard,error", [
+    (float("nan"), "non_finite_number"),
+    ({"private-payload": "\ud800"}, "invalid_unicode"),
+    ({"private-payload\udfff": 0}, "invalid_unicode"),
+    (cyclic_array(), "cyclic_value"),
+    ({"private-payload": object()}, "unsupported_type"),
+    ({0: "private-payload"}, "unsupported_key"),
+    ("x" * Limits().max_bytes, "byte_limit"),
+    (nested_arrays(64), "depth_limit"),
+    ([0] * 99_996, "value_limit"),
+], ids=["nan", "unicode-value", "unicode-key", "cycle", "object", "key",
+        "bytes", "depth", "values"])
+def test_select_validates_unselected_input_at_direct_leaf_boundary(discard, error):
+    inputs = select_inputs({"keep": 7, "discard": discard}, ["keep"])
+    with pytest.raises(ApiError) as caught:
+        library.execute_select(None, inputs)
+    assert caught.value.error == {"code": error,
+        "message": "Data transformation rejected: " + error, "refs": [], "evidence": []}
+
+
+@pytest.mark.parametrize("path,error,message", [
+    ("private-payload", "invalid_path", "Selection requires an array path"),
+    (["absent", True], "invalid_path", "Path segments require strings or nonnegative integers"),
+    (["absent", -1], "invalid_path", "Path segments require strings or nonnegative integers"),
+    (["absent", 1.0], "invalid_path", "Path segments require strings or nonnegative integers"),
+    (["absent", []], "invalid_path", "Path segments require strings or nonnegative integers"),
+    (["absent", "private-payload\ud800"], "invalid_unicode",
+     "Data transformation rejected: invalid_unicode"),
+    (["absent", float("nan")], "non_finite_number",
+     "Data transformation rejected: non_finite_number"),
+    (cyclic_array(), "cyclic_value", "Data transformation rejected: cyclic_value"),
+    (["x" * Limits().max_bytes], "byte_limit", "Data transformation rejected: byte_limit"),
+    ([""] * Limits().max_values, "value_limit", "Data transformation rejected: value_limit"),
+])
+def test_select_validates_complete_path_before_traversal(path, error, message):
+    with pytest.raises(ApiError) as caught:
+        library.execute_select(None, select_inputs({}, path))
+    assert caught.value.error == {"code": error, "message": message, "refs": [], "evidence": []}
+
+
+@pytest.mark.parametrize("path", [[], ["a/b", 0, "0", ""]])
+def test_select_preserves_exact_values_and_detaches_selected_containers(path):
+    selected = {"__proto__": [9007199254740993, 1.0, -0.0, False, None],
+                "literal.key": {"$ref": "not-a-reference"}}
+    payload = selected if not path else {"a/b": [{"0": {"": selected}}]}
+    inputs = select_inputs(payload, path)
+    result = library.execute_select(None, inputs)
+    value = result["value"]["value"]
+    assert value == {"__proto__": [9007199254740993, 1.0, -0.0, False, None],
+                     "literal.key": {"$ref": "not-a-reference"}}
+    assert [type(item) for item in value["__proto__"]] == [int, float, float, bool, type(None)]
+    assert math.copysign(1, value["__proto__"][2]) == -1
+    value["__proto__"].append("changed")
+    value["literal.key"]["$ref"] = "changed"
+    assert selected == {"__proto__": [9007199254740993, 1.0, -0.0, False, None],
+                        "literal.key": {"$ref": "not-a-reference"}}
+
+
+@pytest.mark.parametrize("path", [[], ["absent"]], ids=["root", "missing-key"])
+def test_select_validates_the_root_before_traversal(path):
+    with pytest.raises(ApiError) as caught:
+        library.execute_select(None, select_inputs({"discard": float("nan")}, path))
+    assert caught.value.error["code"] == "non_finite_number"
+
+
+@pytest.mark.parametrize("payload", [
+    "x" * (Limits().max_bytes - 2), nested_arrays(64), [0] * 99_999,
+], ids=["bytes", "depth", "values"])
+def test_select_empty_path_accepts_inclusive_codec_budgets(payload):
+    assert library.execute_select(None, select_inputs(payload, [])) == {"value": json_value(payload)}
+
+
+def test_select_allows_a_nonempty_path_when_input_uses_the_full_value_budget():
+    payload = {"keep": 7, "discard": [0] * 99_995}
+    assert library.execute_select(None, select_inputs(payload, ["keep"])) == {"value": json_value(7)}
+
+
+@pytest.mark.parametrize("path", [[""] * 99_999, ["x" * (Limits().max_bytes - 4)]],
+                         ids=["values", "bytes"])
+def test_select_accepts_inclusive_path_budgets_before_reporting_missing_key(path):
+    with pytest.raises(ApiError) as caught:
+        library.execute_select(None, select_inputs({}, path))
+    assert caught.value.error["code"] == "missing_key"
+
+
+def test_select_captured_context_maps_complete_input_error():
+    with pytest.raises(ApiError) as caught:
+        library.execute_select(SimpleNamespace(execution={}),
+            select_inputs({"keep": 7, "discard": float("nan")}, ["keep"]))
+    assert caught.value.error == {"code": "invalid_result",
+        "message": "Data transformation rejected: non_finite_number", "refs": [], "evidence": []}
+
+
+@pytest.mark.parametrize("payload,path,error", [
+    ({"keep": 7, "discard": float("nan")}, ["keep"], "invalid_command"),
+    ({"keep": 7, "discard": "private-payload\ud800"}, ["keep"], "invalid_utf8"),
+    ({"keep": 7}, ["keep", True], "invalid_command"),
+])
+def test_select_runtime_admission_refuses_malformed_overrides(graph, payload, path, error):
+    runtime, _, _ = graph
+    node = leaf(graph, "select", {"input": json_value({}), "path": json_value([])})
+    before = sql_rows(runtime)
+    receipt = runtime.invoke({"id": "invalid-select", "op": "execution.submit",
+        "args": submission(runtime, node, {"input": json_value(payload), "path": json_value(path)})})
+    assert receipt["disposition"] == "rejected"
+    assert receipt["error"]["code"] == error
+    assert not receipt["refs"]
+    assert "private-payload" not in str(receipt)
+    after = sql_rows(runtime)
+    assert {key: rows for key, rows in after.items() if key not in ("commands", "receipts")} == {
+        key: rows for key, rows in before.items() if key not in ("commands", "receipts")}
+    assert execution_count(runtime) == 0
+
+
+def test_select_retains_nested_output_and_consumed_revisions_after_reopen(tmp_path):
+    workspace = tmp_path / "workspace"
+    sink_path = tmp_path / "sink.json"
+    original = {"rows": [{"a/b": {"0": [9007199254740993, 1.0, -0.0, None]}}], "unused": False}
+    selected = {"0": [9007199254740993, 1.0, -0.0, None]}
+    with open_workspace(workspace) as runtime:
+        captured = code(runtime, library)
+        root = command(runtime, "composition.create", {"name": "Selection"})["refs"]["composition"]
+        definitions = {op: put(runtime, library.node_definition(captured, op))
+                       for op in ("decode_json", "select", "encode_json")}
+        text = put(runtime, text_definition(code(runtime, importlib.import_module("plaina.text"))))
+        sink = file_sink(runtime, captured)
+        refs = edit(runtime, root, [
+            add("source", text, state={"text": json.dumps(original)}),
+            add("parse", definitions["decode_json"]),
+            add("select", definitions["select"], {"path": json_value(["rows", 0, "a/b"])}),
+            add("format", definitions["encode_json"]), add("sink", sink, {"sink": str(sink_path)}),
+            connect("source", "parse"), connect("parse", "select"), connect("select", "format"),
+            connect("format", "sink")])
+        revision = runtime.inspect(refs["source"])["body"]["state_revision"]
+        assert evaluate(runtime, refs["select"])["value"] == json_value(selected)
+        assert execution_count(runtime) == 0
+        args = submission(runtime, refs["select"])
+        receipt = command(runtime, "execution.submit", args, "retain-select")
+        request = output_request(receipt)
+        saved = runtime.read(request)
+        execution = runtime.inspect(receipt["refs"]["execution"])["body"]
+        consumed_sources = [{"kind": "state", "ref": refs["source"], "revision": revision},
+                            {"kind": "definition", **text},
+                            {"kind": "definition", **definitions["decode_json"]}]
+        assert execution["status"] == "succeeded"
+        assert execution["inputs"] == {
+            "input": {"value": json_value(original), "sources": consumed_sources},
+            "path": {"value": json_value(["rows", 0, "a/b"]), "sources": []}}
+        assert saved == {"value": json_value(selected), "sources": [
+            *consumed_sources, {"kind": "definition", **definitions["select"]}]}
+        assert [type(item) for item in saved["value"]["value"]["0"]] == [int, float, float, type(None)]
+        assert math.copysign(1, saved["value"]["value"]["0"][2]) == -1
+        adapter = runtime.read({"kind": "capture", "capture": captured["source"]})
+        assert adapter["value"] == text_value(Path(library.__file__).read_bytes().decode("utf-8"))
+        command(runtime, "state.compare_set", {"instance": refs["source"], "expected_revision": revision,
+            "value": {"text": '{"rows":[{"a/b":{"0":["revised"]}}]}'}})
+        assert evaluate(runtime, refs["select"])["value"] == json_value({"0": ["revised"]})
+        assert runtime.read(request) == saved
+        assert execution_count(runtime) == 1
+        assert not sink_path.exists()
+    with open_workspace(workspace) as runtime:
+        reopened = runtime.read(request)
+        retained = runtime.inspect(receipt["refs"]["execution"])["body"]
+        assert reopened == saved
+        assert retained == execution
+        assert json.dumps(reopened["value"]["value"]) == json.dumps(selected)
+        assert json.dumps(retained["inputs"]["input"]["value"]["value"], sort_keys=True) == json.dumps(
+            original, sort_keys=True)
+        assert runtime.read({"kind": "capture", "capture": captured["source"]}) == adapter
+        assert command(runtime, "execution.submit", args, "retain-select") == receipt
+        assert evaluate(runtime, refs["select"])["value"] == json_value({"0": ["revised"]})
+        assert execution_count(runtime) == 1
+        assert not sink_path.exists()
 
 
 @pytest.mark.parametrize("captured", [False, True], ids=["preview", "captured"])

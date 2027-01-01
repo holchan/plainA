@@ -53,6 +53,19 @@ unsupported. Missing and null remain distinct: selecting a present null succeeds
 selecting an absent key fails. There is no fallback value, recursive search,
 expression evaluator, filtering language or implicit reference dereferencing.
 
+Before traversal, `select` applies the default strict serialization budgets
+separately to the complete input and path. An invalid unselected member or later
+path segment still fails validation when the first key is missing.
+Invalid Unicode, non-finite numbers, cycles, unsupported nested values and budget
+violations fail even when the selected field is valid. For valid JSON, malformed
+path segments report `invalid_path` to direct leaf callers. Traversal can report
+`missing_key`, `invalid_index` or `invalid_selection`. An empty path validates
+and returns the entire input.
+Selected containers are detached, so editing a returned value cannot change the
+supplied observations. Integer and float types, including floating signed zero,
+are preserved. Runtime admission and captured Error mapping still apply as
+described below.
+
 Graph compatibility uses Runtime's structural schema comparison. General JSON
 ports share the same schema, with member shape checks for `concat` and `merge`
 at consumption. Octet and path ports have narrower schemas; a general JSON
@@ -264,9 +277,14 @@ an accepted command returns its original receipt and never retries the failure.
 
 The existing [serialization limits](serialization.md#resource-limits) apply:
 1 MiB UTF-8, 64 container levels and 100,000 value occurrences by default.
-JSON object/collection/selection outputs use the same codec validator, including
-the extra container, key and value occurrences added by `object`. Limits are not
-configurable through these nodes. Runtime also enforces its own cumulative
+Object and collection outputs use the same codec validator, including the extra
+container, key and value occurrences added by `object`. For `select`, the input
+`{"keep":7,"discard":[]}` contains five occurrences including both keys.
+With 99,995 zeros in `discard`, path `["keep"]` still selects `7` because the
+path has its own budget. One more zero exceeds the input limit.
+Runtime can admit this request, but the captured execution fails with
+`invalid_result` and message `Data transformation rejected: value_limit`.
+These nodes have fixed limits. Runtime also enforces its own cumulative
 retained-value and envelope bounds. An octet array costs more than raw bytes and
 may reach those bounds before the text codec's byte ceiling. No streaming,
 base64 or arbitrary binary Value is supplied. Operations do not mutate input

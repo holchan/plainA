@@ -1,5 +1,6 @@
 """Pure serialization and collection leaves for the ordinary Runtime ABI."""
 
+from copy import deepcopy
 from functools import wraps
 
 from plaina.api import ApiError, detached, validate_record
@@ -140,23 +141,26 @@ def execute_decode_text(context, inputs):
 def execute_select(context, inputs):
     value = inputs["input"]["value"]["value"]
     path = inputs["path"]["value"]["value"]
+    _codec(encode_json, value)
+    _codec(encode_json, path)
     if type(path) is not list:
         raise ApiError("invalid_path", "Selection requires an array path")
+    if any(type(segment) is not str and not (type(segment) is int and segment >= 0)
+           for segment in path):
+        raise ApiError("invalid_path", "Path segments require strings or nonnegative integers")
     for segment in path:
         if type(segment) is str:
             if type(value) is not dict:
                 raise ApiError("invalid_selection", "String path segment requires an object")
             if segment not in value:
                 raise ApiError("missing_key", "Selection key does not exist")
-        elif type(segment) is int and segment >= 0:
+        else:
             if type(value) is not list:
                 raise ApiError("invalid_selection", "Integer path segment requires an array")
             if segment >= len(value):
                 raise ApiError("invalid_index", "Selection index is outside the array")
-        else:
-            raise ApiError("invalid_path", "Path segments require strings or nonnegative integers")
         value = value[segment]
-    return _json_output(value)
+    return {"value": {"kind": "json", "value": deepcopy(value)}}
 
 
 @_capture_errors
