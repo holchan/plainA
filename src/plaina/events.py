@@ -10,7 +10,7 @@ from pathlib import Path
 import time
 import uuid
 
-from plaina.api import ApiError, detached, encode, require_capabilities, validate_record, validate_schema
+from plaina.api import ApiError, DispatchRefused, detached, encode, require_capabilities, validate_record, validate_schema
 
 
 MAX_BATCH = 64
@@ -181,12 +181,34 @@ def _require(result):
     return result
 
 
+class _InvalidCommands(ApiError):
+    """Distinguish corrupt retained evidence from an unknown fresh invocation."""
+
+
+def _validate_commands(commands):
+    try:
+        for identity, entry in commands.items():
+            if not identity:
+                raise ApiError("invalid_state", "Empty command identity")
+            receipt = entry["receipt"]
+            if entry["status"] == "pending":
+                if receipt is not None:
+                    raise ApiError("invalid_state", "Pending command has a receipt")
+            else:
+                validate_record("Receipt", receipt, "invalid_state")
+                if receipt["command_id"] != identity or receipt["disposition"] != entry["status"]:
+                    raise ApiError("invalid_state", "Contradictory command receipt")
+    except ApiError:
+        raise _InvalidCommands("invalid_state", "Trigger command ledger is inconsistent; inspect and correct the owner state") from None
+
+
 def _cell(runtime, owner, budget):
     snapshot = _require(budget.check(runtime.inspect(owner)))
     state = snapshot["body"]["state"]
     validate_schema(STATE_SCHEMA, state)
     if len(encode(state)) > 65536:
         raise ApiError("size_limit", "Trigger state cell exceeds 64 KiB")
+    _validate_commands(state["commands"])
     keys = [_key(item["ref"]) for item in state["observed"]]
     if len(set(keys)) != len(keys):
         raise ApiError("invalid_state", "Trigger observations must have unique references")
@@ -197,6 +219,7 @@ def _save(runtime, owner, snapshot, state, budget):
     validate_schema(STATE_SCHEMA, state)
     if len(encode(state)) > 65536:
         raise ApiError("size_limit", "Trigger state cell is full; reconcile before changing ownership")
+    _validate_commands(state["commands"])
     command = {"id": "events-state-" + uuid.uuid4().hex, "op": "state.compare_set",
                "args": {"instance": owner, "expected_revision": snapshot["body"]["state_revision"],
                         "value": state}}
@@ -257,7 +280,10 @@ def tick(runtime, owner, selector, authorizations, *, bounds=None, clock=time.mo
 
 
 def _tick(runtime, owner, selector, authorizations, budget):
-    snapshot, state = _cell(runtime, owner, budget)
+    try:
+        snapshot, state = _cell(runtime, owner, budget)
+    except _InvalidCommands as error:
+        raise DispatchRefused(error.error["code"], error.error["message"]) from None
     for authorization in authorizations:
         command = authorization["command"]
         prior = state["commands"].get(command["id"])
@@ -318,6 +344,8 @@ def _tick(runtime, owner, selector, authorizations, budget):
             state["commands"][command["id"]] = {"fingerprint": fingerprint,
                 "status": receipt["disposition"], "receipt": receipt}
             _save(runtime, owner, snapshot, state, budget)
+        except _InvalidCommands:
+            raise
         except Exception:
             raise ApiError("dispatch_unknown", "Pending command has no verified matching acknowledgement; inspect executions and the sink before any retry", [owner]) from None
         results.append({"id": command["id"], "status": receipt["disposition"], "receipt": receipt})
