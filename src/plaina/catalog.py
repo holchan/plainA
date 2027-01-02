@@ -6,9 +6,26 @@ from plaina.api import (ApiError, check_schema, decode, detached, encode, plain,
 
 MAX_REQUEST_BYTES = 65536
 _OMITTED = object()
-_QUERY_FIELDS = frozenset(("text", "implementation_kind", "behavior", "effect",
-                           "port_id", "direction", "mode", "cardinality", "port_type",
-                           "required_ports", "offset", "limit"))
+_DEFAULT_FIELDS = frozenset(("text", "implementation_kind", "behavior", "effect",
+                             "port_id", "direction", "mode", "cardinality", "port_type",
+                             "required_ports", "offset", "limit"))
+_QUERY_FIELDS = _DEFAULT_FIELDS | {"code"}
+
+
+def _code_key(code):
+    return code["entrypoint"], code["sha256"], code["artifact_sha256"]
+
+
+def _validated_code(code):
+    try:
+        code = validate_record("Code", detached(code), "invalid_selection")
+    except ApiError as error:
+        if error.error["code"] not in ("invalid_command", "invalid_utf8"):
+            raise
+        raise ApiError("invalid_selection", "Code must be valid JSON") from None
+    if len(code["sha256"]) != 64 or len(code["artifact_sha256"]) != 64:
+        raise ApiError("invalid_selection", "Code digests must be 64 hex digits")
+    return code
 
 
 def _required_port_shapes(required_ports):
@@ -49,8 +66,10 @@ def _validate_port_id(port_id):
 
 def _query_parameters(text="", *, implementation_kind=None, behavior=None, effect=None,
                       port_id=None, direction=None, mode=None, cardinality=None, port_type=None,
-                      required_ports=_OMITTED, offset=0, limit=100):
+                      required_ports=_OMITTED, code=_OMITTED, offset=0, limit=100):
     _validate_port_id(port_id)
+    if code is not _OMITTED:
+        code = _validated_code(code)
     if type(text) is not str:
         raise ApiError("invalid_selection", "Search text must be a string")
     for name, value in (("implementation_kind", implementation_kind),
@@ -73,7 +92,7 @@ def _query_parameters(text="", *, implementation_kind=None, behavior=None, effec
             raise ApiError("invalid_selection", "Port type must be a schema object or None")
         check_schema(port_type)
     return (text.casefold(), None if port_type is None else encode(port_type),
-            _required_port_shapes(required_ports))
+            _required_port_shapes(required_ports), code)
 
 
 def _entry(ref, revision, body):
@@ -112,16 +131,22 @@ class DefinitionCatalog:
 
     def query(self, text="", *, implementation_kind=None, behavior=None, effect=None,
               port_id=None, direction=None, mode=None, cardinality=None, port_type=None,
-              required_ports=_OMITTED, offset=0, limit=100):
+              required_ports=_OMITTED, code=_OMITTED, offset=0, limit=100):
         """Search declaration metadata, combining supplied filters with AND.
 
         Single-port filters must match one port. Every required port must also
-        occur on that definition. Matches do not prove connectability or availability.
+        occur on that definition. Code matches Python entrypoint, selected bytes
+        and artifact, not capture identity. Matches do not prove connectability
+        or availability.
         """
-        needle, encoded_type, required = _query_parameters(
+        needle, encoded_type, required, code = _query_parameters(
             text, implementation_kind=implementation_kind, behavior=behavior, effect=effect,
             port_id=port_id, direction=direction, mode=mode, cardinality=cardinality, port_type=port_type,
-            required_ports=required_ports, offset=offset, limit=limit)
+            required_ports=required_ports, code=code, offset=offset, limit=limit)
+        code_key = None
+        if code is not _OMITTED:
+            self.workspace.object_id(code["source"])
+            code_key = _code_key(code)
         entries = []
         total = 0
         with self.workspace.read() as connection:
@@ -129,7 +154,12 @@ class DefinitionCatalog:
             rows = connection.execute(
                 "SELECT id,revision,body FROM objects WHERE kind='definition' ORDER BY id")
             for row in rows:
-                entry = _entry(self.workspace.ref(row["id"]), row["revision"], decode(row["body"]))
+                body = decode(row["body"])
+                implementation = body["implementation"]
+                if code_key is not None and (implementation["kind"] != "python"
+                                             or _code_key(implementation["code"]) != code_key):
+                    continue
+                entry = _entry(self.workspace.ref(row["id"]), row["revision"], body)
                 execution = entry["execution"]
                 if (implementation_kind is not None and implementation_kind != entry["implementation_kind"]
                         or behavior is not None and behavior != execution["behavior"]
@@ -156,13 +186,16 @@ class DefinitionCatalog:
         return {"entries": entries, "total": total, "offset": offset, "cursor": cursor}
 
 
-def catalog_definition(code):
+def catalog_definition(code, *, allow_code=False):
     """Declare a stateless read leaf backed by a retained copy of this module.
 
     Runtime publication verifies the source capture, digest and installed artifact.
     The required request has no implicit default; an explicit empty object uses
-    the ordinary query defaults.
+    the ordinary query defaults. Opt in to a Code selector with allow_code=True.
     """
+    if type(allow_code) is not bool:
+        raise ApiError("invalid_declaration", "allow_code must be a boolean")
+    fields = _QUERY_FIELDS if allow_code else _DEFAULT_FIELDS
     code = detached(code)
     code["entrypoint"] = "execute_query"
     validate_record("Code", code, "invalid_declaration")
@@ -172,7 +205,7 @@ def catalog_definition(code):
     request_type = detached(json_type)
     request_type["properties"]["value"] = {
         "type": "object", "additionalProperties": False,
-        "properties": {name: {} for name in sorted(_QUERY_FIELDS)}}
+        "properties": {name: {} for name in sorted(fields)}}
     return {"ports": [
         {"id": "run", "direction": "in", "mode": "action",
          "cardinality": "one", "type": {"type": "null"}},
