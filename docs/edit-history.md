@@ -66,10 +66,22 @@ entries, labels, navigation counts, redo or transition bytes. Returning exactly
 to the saved value is clean even when the original edit has been evicted.
 Each successful call replaces the single previous marker.
 
+`restore_saved()` returns `True` when it records one edit back to the last
+acknowledged snapshot, even if the original edit was evicted. Read `current`
+to display it. Like a changed `record()`, it replaces any redo branch. Undo
+returns to the unsaved presentation; redo restores the acknowledgement again.
+Without a current snapshot or marker, or when already clean, it returns `False`.
+An oversized transition raises `history_byte_limit`. Neither refusal changes
+the current snapshot, marker, retained edits or redo branch.
+
+Restore does not read or write `ViewStateStore`, request autosave or execute
+work. Keep the accepted storage revision separately: a clean local editor may
+still be behind another writer. Reconcile a revision conflict before saving.
+
 `is_dirty` includes the current group preview. Cancelling restores the prior
-comparison; committing creates one ordinary transition. `mark_saved` during an
-active group raises `group_active` without changing the preview, marker or
-history. End or cancel the group before recording an acknowledgement.
+comparison; committing creates one ordinary transition. During an active group,
+`mark_saved()` and `restore_saved()` raise `group_active` without changing the
+preview, marker or history. End or cancel the group first.
 
 The marker independently obeys `SNAPSHOT_LIMITS`: 1 MiB of encoded JSON,
 64 nested containers and 100,000 value occurrences. Invalid Unicode, non-finite
@@ -241,7 +253,7 @@ no snapshot contents in its message:
 | `history_byte_limit` | Reduce the proposed transition/label, or create a new history with a larger budget. A refused group is cleared; restore the displayed preview from `current` before starting another. |
 | `invalid_label` | Supply null or a valid Unicode string within 256 UTF-8 bytes. |
 | `missing_initial` | Supply an initial snapshot before starting a group. |
-| `group_active` | Finish or cancel the active group before navigating, starting another, resetting or marking a save. |
+| `group_active` | Finish or cancel the active group before navigating, starting another, resetting, marking or restoring a save. |
 | `no_group` | Begin a group before updating, ending or cancelling it. |
 | `unsupported_type`, `unsupported_key`, `non_finite_number`, `invalid_unicode`, `cyclic_value` | Supply plain JSON values with valid strings and string keys. |
 | `byte_limit`, `depth_limit`, `value_limit`, `number_limit` | Reduce the snapshot or integer size. |
@@ -265,9 +277,17 @@ workspace rollback here. The host must not map undo/redo to execution rollback
 or imply that an external side effect was undone.
 
 From the checkout, with the project importable in the active Python environment,
-run `python -m pytest tests/test_edit_history_saved.py tests/test_edit_history.py -q`.
+run `python -m pytest tests/test_edit_history_restore.py tests/test_edit_history_saved.py tests/test_edit_history.py -q`.
 The history tests include a real child process that writes a file once; recording,
 byte eviction, undo and redo leave that file unchanged. The guide's executable
 examples also run against an isolated installed wheel. The saved-marker host
 scenario writes and reads a scratch presentation before acknowledging it, then
 checks that marking and navigation cause no further file write or execution.
+
+For a standalone restore example, run this from the root of a fresh disposable
+source export without a `.git` file or directory at its root:
+`python -B -m pytest tests/test_edit_history_restore.py::test_restore_saved_after_eviction -q -o pythonpath=src`.
+The relative selector with the explicit `-o pythonpath=src` override prints
+`restored=10 undo=30 redo=10` and exports the acknowledged `presentation.json`
+without overwriting an existing file. Checkout runs, suite runs and focused
+runs without that override keep the presentation in pytest scratch.
