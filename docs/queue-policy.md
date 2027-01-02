@@ -41,6 +41,13 @@ Floats, booleans, negative clocks and timestamps later than `now` are refused wi
 The stateless policy detects future enqueue times; it cannot detect every clock
 regression between separate calls. The caller owns clock consistency.
 
+The durable scheduler passes its clock to `DurableQueueAdapter` for ordering and
+claim selection. The adapter samples it after reading the durable snapshot, so
+concurrent admission at a later time does not invalidate an earlier time sample.
+Direct adapter calls may still supply an explicit numeric `now`; future enqueue
+times remain invalid for both numeric times and clocks. Use the same clock domain
+for admission, selection and settlement.
+
 `Policy.max_items` defaults to 1024, with an absolute limit of 4096. Ordering
 consumes at most that limit plus one item before refusing an oversized iterable,
 including an infinite one. Validation includes ineligible items. Sorting takes
@@ -68,25 +75,30 @@ validates and freezes all IDs before invoking the injected port once per ID, wit
 a one-element tuple of selected IDs. It stops at the first refusal. It does not
 substitute another candidate to fill a batch.
 
-The port binds the raw queue function
-`claim(runtime, owner, ordered_ids, claimant, command_id, now, lease_seconds)`.
-That function returns a dictionary containing `receipt`, `snapshot` and `claims`;
-the port returns its `receipt` field. Convert the selected tuple to a list for
-the raw queue. For example, with an existing runtime, queue owner, claimant and
-caller-selected timestamp:
+The host supplies a claim adapter for its raw queue's atomic update operation.
+There is no `plaina.queue` module.
+A production adapter must bind the queue owner, claimant, command identity,
+timestamp and lease, and return the actual public `Receipt` for that update.
+
+This runnable helper example simulates acknowledgements only. It creates no
+queue, lease, execution or durable receipt:
 
 ```python
-from plaina import queue
 from plaina.queue_policy import release
 
+frozen = ("ordinary", "urgent")
+owner = {"workspace": "example", "object": "queue"}
 commands = {item_id: "run-42/" + item_id for item_id in frozen}
+calls = []
 
 def claim_selected(ids):
-    outcome = queue.claim(runtime, owner, list(ids), claimant,
-                          commands[ids[0]], now, lease_seconds=60)
-    return outcome["receipt"]
+    calls.append(ids)
+    return {"command_id": commands[ids[0]], "disposition": "accepted",
+            "refs": {"instance": owner}, "cursor": str(len(calls)), "error": None}
 
 result = release(frozen, claim_selected, command_ids=commands, owner=owner)
+assert result.claimed == ("ordinary", "urgent")
+assert calls == [("ordinary",), ("urgent",)]
 ```
 
 Use a new occurrence prefix for a deliberate new release. Keep the same command
@@ -101,13 +113,48 @@ unknown error codes, an accepted receipt with an error, and a rejected receipt
 with nonempty refs are invalid. A command already confirmed for another item
 cannot confirm a later item.
 
-Optional `command_ids` maps every planned item to a unique, nonempty command ID.
+Optional `command_ids` maps every planned item to a unique, nonempty built-in
+`str` command ID containing only Unicode scalar values (strict UTF-8 encodable).
+Supplementary characters and IDs longer than 256 characters are valid; the
+unrelated hint length limit does not apply. Lone high/low surrogates and manually
+assembled surrogate pairs are refused with the fixed, payload-free
+`ValueError("Command IDs must be strict-Unicode strings")`.
 Optional `owner` is the queue's public `Ref`. When supplied, each receipt must
 match the expected command, and an accepted receipt must have exactly
 `refs={"instance": owner}`. These inputs are copied and validated before any
-claim. Without these arguments, the adapter must check command and owner
+claim, across the whole batch: an invalid later expected identity prevents even
+the first claim. This visibly tightens compatibility for mappings previously
+accepted by the type/nonempty checks; correct such identities before release.
+Valid direct iterable contracts, count limits and release results are unchanged.
+Without these arguments, the adapter must check command and owner
 correlation itself; schema validity alone cannot establish them. A receipt
 cannot independently prove that the adapter submitted the selected item.
+
+For example, continuing with the simulated `claim_selected` adapter above:
+
+```python
+frozen = ("ordinary", "urgent")
+calls.clear()
+commands = {"ordinary": "run-43/ordinary", "urgent": "run-43/\ud800"}
+try:
+    release(frozen, claim_selected, command_ids=commands, owner=owner)
+except ValueError:
+    # Local preflight refusal: neither command was attempted.
+    assert calls == []
+    commands["urgent"] = "run-43/urgent-\U0001f680"
+
+# Correction sends nothing; explicitly release using the still-unused first ID.
+assert calls == []
+result = release(frozen, claim_selected, command_ids=commands, owner=owner)
+assert result.claimed == ("ordinary", "urgent")
+assert calls == [("ordinary",), ("urgent",)]
+```
+
+This local preflight refusal is not an unknown outcome and creates no
+`ClaimError`. Once a callback is invoked, a malformed acknowledgement (including
+a surrogate-containing command ID), identity mismatch or exception still means
+the attempted item's outcome is unknown; correcting an expected mapping does
+not reconcile that attempt.
 
 `ReleaseResult` exposes confirmed IDs, detached accepted receipts, remaining IDs,
 and the first rejection receipt if any. A rejection leaves all earlier claims
@@ -287,9 +334,14 @@ corrected requests, reopen/replay, retained value-only declarations and source
 digest refusal, as well as adjacent priorities above float precision, exact
 age boundaries, rational scores, deterministic ties, invalid clocks, eligibility,
 finite plans, late arrivals, complete receipt validation, identity mismatches,
-rejection and lost acknowledgements. The claim ports are simulated; these tests
-do not exercise durable queue storage or browser actions. Run the Runtime tests
-against an installed wheel in an isolated target directory on `PYTHONPATH` (see
+rejection and lost acknowledgements. Expected-command preflight tests include
+malformed later identities, valid Unicode scalars and long IDs. A real temporary
+Runtime/FileStore scenario delegates claims to revision-checked `state.compare_set`,
+compares complete SQLite rows and scratch effects after refusal, then verifies
+corrected updates and receipts after reopening. This establishes the helper
+boundary, not durable queue lease conformance. Other claim ports are simulated;
+these tests do not exercise durable queue storage or browser actions. Run the
+Runtime tests against an installed wheel in an isolated target directory on `PYTHONPATH` (see
 [development](development.md)); source-only checks do not supply artifact identity.
 
 To run the example from that checkout:

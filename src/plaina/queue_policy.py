@@ -143,6 +143,11 @@ def release(planned_ids: Iterable[str], claim: Callable[[tuple[str, ...]], dict]
         if type(command_ids) is not dict or set(command_ids) != set(frozen):
             raise ValueError("command_ids must map every planned ID to its command ID")
         _ids(command_ids.values())
+        try:
+            for command_id in command_ids.values():
+                command_id.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise ValueError("Command IDs must be strict-Unicode strings") from None
     if owner is not None:
         owner = deepcopy(owner)
         validate_record("Ref", owner)

@@ -342,6 +342,120 @@ def test_validate_identity_expectations_before_any_claim(expectations):
     assert calls == []
 
 
+INVALID_COMMAND_IDS = [
+    pytest.param("private-\ud800-tail", id="high-surrogate"),
+    pytest.param("private-\udfff-tail", id="low-surrogate"),
+    pytest.param("private-" + chr(0xD83D) + chr(0xDE80) + "-tail", id="surrogate-pair"),
+]
+COMMAND_UNICODE_ERROR = "Command IDs must be strict-Unicode strings"
+
+
+@pytest.mark.parametrize("bad_command", INVALID_COMMAND_IDS)
+def test_surrogate_ack_after_invocation_still_has_unknown_outcome(bad_command):
+    calls = []
+    effects = []
+    commands = {"a": "claim-a", "b": "claim-b", "c": "claim-c"}
+
+    def claim(ids):
+        calls.append(ids)
+        effects.extend(ids)
+        return ({**receipt("b"), "command_id": bad_command} if ids == ("b",)
+                else receipt(ids[0]))
+
+    with pytest.raises(ClaimError) as caught:
+        release(("a", "b", "c"), claim, command_ids=commands)
+    assert calls == [("a",), ("b",)]
+    assert effects == ["a", "b"]
+    assert caught.value.result.claimed == ("a",)
+    assert caught.value.result.receipts == (receipt("a"),)
+    assert caught.value.result.remaining == ("b", "c")
+    assert caught.value.result.refusal is None
+    assert caught.value.unknown_item == "b"
+    assert caught.value.__cause__.error["code"] == "invalid_utf8"
+
+
+@pytest.mark.parametrize("bad_command", INVALID_COMMAND_IDS)
+@pytest.mark.parametrize(("items", "bad_item"), [
+    (["first", "later"], "later"),
+    (["first", "middle", "last"], "middle"),
+    (["first", "middle", "last"], "last"),
+])
+def test_malformed_later_command_prevents_every_claim(tmp_path, items, bad_item, bad_command):
+    commands = {item: "claim-" + item for item in items}
+    commands[bad_item] = bad_command
+    owner = {"workspace": "w", "object": "owner"}
+    original = deepcopy((items, commands, owner))
+    effect = tmp_path / "effect.txt"
+    effect.write_bytes(b"untouched\n")
+    calls = []
+
+    def claim(ids):
+        calls.append(ids)
+        with effect.open("ab") as stream:
+            stream.write((ids[0] + "\n").encode("utf-8"))
+        return {**receipt(ids[0]), "command_id": commands[ids[0]],
+                "refs": {"instance": owner}}
+
+    with pytest.raises(ValueError) as caught:
+        release(items, claim, command_ids=commands, owner=owner)
+    assert type(caught.value) is ValueError
+    assert str(caught.value) == COMMAND_UNICODE_ERROR
+    assert calls == []
+    assert (items, commands, owner) == original
+    assert effect.read_bytes() == b"untouched\n"
+
+    commands[bad_item] = "corrected-\U0001f680-" + bad_item
+    assert calls == []
+    result = release(items, claim, command_ids=commands, owner=owner)
+    assert result.claimed == (("first", "later") if len(items) == 2
+                              else ("first", "middle", "last"))
+    assert result.remaining == () and result.refusal is None
+    assert result.receipts == tuple({**receipt(item), "command_id": commands[item],
+                                    "refs": {"instance": owner}} for item in items)
+    for accepted in result.receipts:
+        validate_record("Receipt", accepted)
+    assert calls == [(item,) for item in items]
+    assert effect.read_bytes() == (b"untouched\nfirst\nlater\n" if len(items) == 2
+                                   else b"untouched\nfirst\nmiddle\nlast\n")
+
+
+def test_scalar_and_long_expected_commands_and_empty_release():
+    commands = {"a": "claim-\u0000-\u00e9-\u6771\u4eac-\ud7ff-\ue000",
+                "b": "claim-\U0001f680-\U0010ffff", "c": "x" * 300}
+    expected = tuple({**receipt(item), "command_id": commands[item]} for item in ("a", "b", "c"))
+    calls = []
+
+    def claim(ids):
+        calls.append(ids)
+        return expected[len(calls) - 1]
+
+    result = release(iter(("a", "b", "c")), claim, command_ids=commands)
+    assert result.claimed == ("a", "b", "c")
+    assert result.receipts == expected
+    assert result.remaining == () and result.refusal is None
+    for accepted in result.receipts:
+        validate_record("Receipt", accepted)
+    assert calls == [("a",), ("b",), ("c",)]
+    calls.clear()
+    empty = release(iter(()), claim, command_ids={})
+    assert (empty.claimed, empty.remaining, empty.receipts, empty.refusal) == ((), (), (), None)
+    assert calls == []
+
+
+def test_expected_commands_reject_subclasses_and_non_mapping_before_claim():
+    class CommandString(str):
+        pass
+
+    for commands in (["claim-a", "claim-b"], {"a": "claim-a", "b": CommandString("claim-b")},
+                     {"a": "claim-a", "b": None}, {"a": "claim-a", "b": "claim-b", "extra": "claim-c"}):
+        original = deepcopy(commands)
+        calls = []
+        with pytest.raises(ValueError):
+            release(("a", "b"), lambda ids: calls.append(ids), command_ids=commands)
+        assert calls == []
+        assert commands == original
+
+
 def test_identity_expectations_are_frozen_and_valid_nested_refusal_is_retained():
     owner = {"workspace": "w", "object": "q"}
     commands = {"a": "claim-a", "b": "claim-b"}
@@ -576,6 +690,108 @@ def sqlite_rows(runtime):
         return {name: db.execute(
             'SELECT * FROM "' + name.replace('"', '""') + '" ORDER BY rowid').fetchall()
             for name in tables}
+
+
+@pytest.mark.parametrize("bad_command", INVALID_COMMAND_IDS)
+def test_command_preflight_preserves_real_workspace_then_corrected_release_persists(tmp_path, bad_command):
+    workspace = tmp_path / "workspace"
+    effect = tmp_path / "effect.txt"
+    effect.write_bytes(b"untouched\n")
+    items = ["first", "later"]
+    commands = {"first": "release-first-\U0001f680", "later": bad_command}
+    with open_workspace(workspace) as runtime:
+        assert isinstance(runtime.sources, FileStore)
+        root = page(runtime)
+        owner_definition = publish_leaf(runtime, runtime.sources,
+            "def execute(context, inputs):\n    return {}\n", [], state={
+                "schema": {"type": "object", "required": ["claimed"],
+                    "additionalProperties": False, "properties": {"claimed": {
+                        "type": "array", "items": {"type": "string"}}}},
+                "initial": {"claimed": []}})
+        owner = edit(runtime, root, [add("owner", owner_definition)])["refs"]["owner"]
+        before_owner = runtime.inspect(owner)
+        before_rows = sqlite_rows(runtime)
+        original = deepcopy((items, commands, owner))
+        calls, submitted, accepted, states = [], [], [], []
+
+        def claim(ids):
+            calls.append(ids)
+            current = runtime.inspect(owner)["body"]
+            request = {"id": commands[ids[0]], "op": "state.compare_set", "args": {
+                "instance": owner, "expected_revision": current["state_revision"],
+                "value": {"claimed": current["state"]["claimed"] + list(ids)}}}
+            submitted.append(deepcopy(request))
+            actual = runtime.invoke(request)
+            validate_record("Receipt", actual)
+            assert actual == {"command_id": commands[ids[0]], "disposition": "accepted",
+                              "refs": {"instance": owner}, "cursor": runtime.changes()["cursor"],
+                              "error": None}
+            accepted.append(deepcopy(actual))
+            states.append(runtime.inspect(owner)["body"])
+            with effect.open("ab") as stream:
+                stream.write((ids[0] + "\n").encode("utf-8"))
+            return actual
+
+        with pytest.raises(ValueError) as caught:
+            release(items, claim, command_ids=commands, owner=owner)
+        assert type(caught.value) is ValueError
+        assert str(caught.value) == COMMAND_UNICODE_ERROR
+        assert (items, commands, owner) == original
+        assert calls == submitted == accepted == states == []
+        assert sqlite_rows(runtime) == before_rows
+        assert runtime.inspect(owner) == before_owner
+        assert execution_records(runtime) == {}
+        assert effect.read_bytes() == b"untouched\n"
+
+        commands["later"] = "release-corrected-\u6771\u4eac-" + "x" * 300
+        assert sqlite_rows(runtime) == before_rows
+        assert calls == []
+        result = release(items, claim, command_ids=commands, owner=owner)
+        assert calls == [("first",), ("later",)]
+        assert result.claimed == ("first", "later")
+        assert result.remaining == () and result.refusal is None
+        assert result.receipts == tuple(accepted)
+        assert [request["id"] for request in submitted] == [
+            "release-first-\U0001f680", "release-corrected-\u6771\u4eac-" + "x" * 300]
+        assert [request["args"]["value"] for request in submitted] == [
+            {"claimed": ["first"]}, {"claimed": ["first", "later"]}]
+        assert [state["state"] for state in states] == [
+            {"claimed": ["first"]}, {"claimed": ["first", "later"]}]
+        revisions = [before_owner["body"]["state_revision"]] + [
+            state["state_revision"] for state in states]
+        assert len(set(revisions)) == 3
+        assert [request["args"]["expected_revision"] for request in submitted] == revisions[:2]
+        with closing(sqlite3.connect(runtime.workspace.database)) as db:
+            persisted = {identity: json.loads(body) for identity, body in db.execute(
+                "SELECT id, body FROM receipts")}
+            for actual in accepted:
+                assert persisted[actual["command_id"]] == actual
+            assert len(persisted) == len(before_rows["receipts"]) + 2
+            state_rows = db.execute(
+                "SELECT revision, body FROM cells WHERE object_id=? AND kind='state'",
+                (owner["object"],)).fetchall()
+            assert [(revision, json.loads(body)) for revision, body in state_rows] == [
+                (revisions[2], {"claimed": ["first", "later"]})]
+            history = db.execute(
+                "SELECT revision, body FROM revisions WHERE object_id=? AND kind='state' ORDER BY rowid",
+                (owner["object"],)).fetchall()
+            assert [(revision, json.loads(body)) for revision, body in history] == [
+                (revisions[0], {"claimed": []}),
+                (revisions[1], {"claimed": ["first"]}),
+                (revisions[2], {"claimed": ["first", "later"]})]
+        assert execution_records(runtime) == {}
+        assert effect.read_bytes() == b"untouched\nfirst\nlater\n"
+        after_owner = runtime.inspect(owner)
+        after_rows = sqlite_rows(runtime)
+
+    with open_workspace(workspace) as runtime:
+        assert runtime.inspect(owner) == after_owner
+        assert sqlite_rows(runtime) == after_rows
+        assert execution_records(runtime) == {}
+        for request, actual in zip(submitted, accepted):
+            assert runtime.invoke(request) == actual
+        assert sqlite_rows(runtime) == after_rows
+        assert effect.read_bytes() == b"untouched\nfirst\nlater\n"
 
 
 def rational_request(action="drain", empty=False):
